@@ -1,0 +1,70 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test, coverage, and static-analysis caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# Virtual environments and local environment files
+.venv/
+.runtime/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
+*.zip
+*.rar
+
+# IDE and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+~$*
+
+# SiteTune-STM runtime state: sessions, SQLite databases, Zarr scans, and training runs
+/data/
+.codex-remote-attachments/
+Ultralytics/
+
+# Raw STM acquisitions and session state, including copies outside data/.
+*.sxm
+*.3ds
+*.dat
+*.zarr
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+Nanonis-Session.ini
+
+# Track only the two weights shipped with the application.
+*.pt
+!/assets/molecule_obb.pt
+!/assets/yolo26n-obb.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.engine

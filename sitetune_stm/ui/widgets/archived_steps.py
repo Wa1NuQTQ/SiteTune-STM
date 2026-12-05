@@ -1,0 +1,247 @@
+"""Read-only step views for a single recorded manipulation."""
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
+
+from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
+from sitetune_stm.domain.iv_sweep import IVSweepStatus
+from sitetune_stm.science.coordinates import stm_to_pixel
+from sitetune_stm.ui.widgets.review_iv_plot import ReviewIVPlot, SourceCurveLabel
+from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
+
+
+def load_archived_steps(service, record_id):
+    view = service.view(record_id, repair_archive=False)
+    sweep = view.sweep
+    context = sweep.grid_context or {}
+    before_ids = list(context.get("attempt_scan_ids") or ())
+    before = view.scans.get("Before")
+    if before is not None:
+        before_ids.extend(a["scan_id"] for a in (before.stability or {}).get("attempts", ()) if a.get("scan_id"))
+    # Skipped map records can point to the previously surveyed tile, even when
+    # no preparation frame was acquired during this manipulation.
+    if sweep.coarse_scan_id != context.get("sample_map_source_scan_id"):
+        for name in ("Fifth", "Sixth", "StableReference", "StableFinal"):
+            if scan := view.scans.get(name):
+                before_ids.append(scan.id)
+        if not before_ids:
+            before_ids.append(sweep.coarse_scan_id)
+    post_ids = [a["scan_id"] for a in sweep.post_scan_attempts if a.get("scan_id")]
+    scans = {scan.id: scan for scan in view.scans.values() if scan is not None}
+
+    def frames(ids, adopted):
+        ordered = list(dict.fromkeys(key for key in ids if key and key != adopted))
+        if adopted:
+            ordered.append(adopted)
+        for key in ordered:
+            if key not in scans:
+                try:
+                    scans[key] = service.scans.get(key)
+                except (OSError, ValueError, KeyError) as error:
+                    view.image_errors[key] = str(error)
+                    scans[key] = None
+        return [(key, scans[key]) for key in ordered]
+
+    return (view, service.record_label(sweep), frames(before_ids, sweep.before_scan_id),
+            frames(post_ids, sweep.after_scan_id))
+
+
+class ArchivedSteps(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 10)
+        head = QHBoxLayout()
+        self.title = QLabel()
+        self.title.setObjectName("history_comparison_summary")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        head.addWidget(self.title, 1)
+        self.frames = QComboBox()
+        self.frames.setAccessibleName("归档扫描帧")
+        self.frames.currentIndexChanged.connect(self._draw_frame)
+        head.addWidget(self.frames)
+        self.to_live = QPushButton("返回实时实验")
+        self.to_map = QPushButton("返回地图")
+        head.addWidget(self.to_live)
+        head.addWidget(self.to_map)
+        layout.addLayout(head)
+        self.summary = QLabel()
+        self.summary.setObjectName("history_ai_title")
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.body = QStackedWidget()
+        layout.addWidget(self.body, 1)
+        images = QWidget()
+        columns = QHBoxLayout(images)
+        columns.setContentsMargins(0, 0, 0, 0)
+        self.panes = []
+        for _ in range(2):
+            panel = QWidget()
+            column = QVBoxLayout(panel)
+            column.setContentsMargins(0, 0, 0, 0)
+            label, canvas = QLabel(), STMCanvas()
+            column.addWidget(label)
+            column.addWidget(canvas, 1)
+            columns.addWidget(panel, 1)
+            self.panes.append((panel, label, canvas))
+        self.body.addWidget(images)
+        self.curve = ReviewIVPlot()
+        self.source_curve = SourceCurveLabel()
+        self.empty = QLabel()
+        self.body.addWidget(self.curve)
+        self.body.addWidget(self.source_curve)
+        self.body.addWidget(self.empty)
+        self.reset()
+
+    def reset(self, title=""):
+        self.view = None
+        self.available = []
+        self.key = ""
+        self.pre_frames = self.post_frames = ()
+        self.title.setText(title)
+        self.title.setToolTip("")
+        self.summary.clear()
+        self.summary.setToolTip("")
+        self.frames.hide()
+        self.body.setCurrentWidget(self.empty)
+
+    def set_record(self, payload):
+        self.view, label, self.pre_frames, self.post_frames = payload
+        r = self.view.sweep
+        grid = r.grid_context or {}
+        tile = grid.get("tile_id") or grid.get("cell_number")
+        prefix = f"格 {tile} · " if tile is not None and not grid.get("case_label") else ""
+        self.title.setText("回看 · " + prefix + label)
+        self.title.setToolTip(f"{r.created_at.astimezone():%Y-%m-%d %H:%M:%S} · {r.id}")
+        self.available = []
+        if self.pre_frames:
+            self.available.append("scan")
+        if (r.status is not IVSweepStatus.SKIPPED and
+                (r.local_target_bbox is not None or r.target_index >= 0 and r.coarse_scan_id != grid.get("sample_map_source_scan_id"))):
+            self.available.append("selection")
+        if r.selected_u is not None or r.tip_xy_readback_m is not None or r.physical_x is not None:
+            self.available.append("tip")
+        if (r.points or r.live_points or grid.get("source_curve_image") or r.start_attempted is True
+                or r.start_attempted is None and r.iv_status not in (None, IVSweepStatus.SKIPPED)):
+            self.available.append("iv")
+        if self.post_frames:
+            self.available.append("post")
+        if r.comparison is not None or r.human_result is not None:
+            self.available.append("judgment")
+        if self.available:
+            self.show_step(self.available[-1])
+        else:
+            self.summary.setText(r.error or r.stop_reason or "本次没有已归档的步骤")
+
+    def _image(self, index, title, image, scan, box=None):
+        panel, label, canvas = self.panes[index]
+        panel.show()
+        label.setText(title if image is not None else f"{title} · 无已保存图像")
+        canvas.clear()
+        if image is not None:
+            calibrated = scan is None or (scan.grid_context or {}).get("height_calibration") != "display_grayscale"
+            canvas.set_image(image, level=calibrated)
+            if box is not None:
+                canvas.add_bbox("target", (box.x, box.y, box.width, box.height), "#e9af34")
+        return canvas
+
+    def _draw_frame(self, index):
+        frames = self.post_frames if self.key == "post" else self.pre_frames
+        if self.view is None or self.key not in {"scan", "post"} or not 0 <= index < len(frames):
+            return
+        key, scan = frames[index]
+        side = int(self.key == "post")
+        image = scan.channels.get("Z") if scan is not None else None
+        self._image(side, "施压后复扫" if side else "施压前扫描", image, scan)
+        self.panes[side][1].setToolTip(key)
+
+    def show_step(self, key):
+        self.key = key
+        view, r = self.view, self.view.sweep
+        grid = r.grid_context or {}
+        self.body.setCurrentIndex(0)
+        self.panes[1][0].hide()
+        self.frames.hide()
+        self.summary.clear()
+        self.summary.setToolTip("")
+        before = view.scans.get("Before")
+        if key in {"scan", "post"}:
+            frames = self.post_frames if key == "post" else self.pre_frames
+            chosen = r.after_scan_id if key == "post" else r.before_scan_id
+            with QSignalBlocker(self.frames):
+                self.frames.clear()
+                for index, (scan_id, _) in enumerate(frames, 1):
+                    self.frames.addItem(f"第 {index} 帧" + (" · 采用帧" if scan_id == chosen else ""))
+                self.frames.setCurrentIndex(len(frames)-1)
+            self.frames.setVisible(len(frames) > 1)
+            if key == "post":
+                self._image(0, "施压前", view.before, before, r.local_target_bbox)
+            self._draw_frame(len(frames)-1)
+            if r.status in (IVSweepStatus.SKIPPED, IVSweepStatus.FAILED, IVSweepStatus.CANCELLED):
+                self.summary.setText(r.error or r.stop_reason or "本次实验已结束")
+        elif key == "selection":
+            if r.local_target_bbox is not None:
+                self._image(0, "选定目标", view.before, before, r.local_target_bbox)
+            else:
+                self._image(0, "选定目标", view.coarse, view.scans.get("Coarse"), r.target_bbox)
+            self.summary.setText(grid.get("target_scope") or f"{r.target_class_name} · 检测置信度 {r.detection_confidence:.0%}")
+        elif key == "tip":
+            canvas = self._image(0, "施压位置", view.before, before, r.local_target_bbox)
+            info = []
+            if (point := view.needle_points.get("Before")) is not None and canvas.image is not None:
+                geometry = r.bias_point_reference or {}
+                if all(geometry.get(key) is not None for key in ("center_px", "axis_pixel_unit", "axis_endpoints_px")):
+                    canvas.set_point_geometry(PixelPoint(*point), geometry)
+                else:
+                    canvas.predicted_point_item.setData([point[0]], [point[1]])
+                info.append("指定点（绿十字）")
+            if r.physical_x is not None and r.acquisition_method != "ppt_replay":
+                info.append(f"设定 XY　{r.physical_x*1e9:.3f}, {r.physical_y*1e9:.3f} nm")
+            if r.tip_xy_readback_m is not None:
+                x, y = r.tip_xy_readback_m
+                info.append(f"实测 XY　{x*1e9:.3f}, {y*1e9:.3f} nm")
+                if before is not None and canvas.image is not None:
+                    p = stm_to_pixel(PhysicalPoint(x, y), before.config)
+                    if 0 <= p.u < before.config.pixels_x and 0 <= p.v < before.config.pixels_y:
+                        canvas.set_selected_point(p.u, p.v)
+            else:
+                info.append("无设备 XY 回读")
+            self.summary.setText("　·　".join(info))
+        elif key == "iv":
+            if not (r.points or r.live_points) and grid.get("source_curve_image"):
+                self.source_curve.load_from_archive(view.archive)
+                self.body.setCurrentWidget(self.source_curve)
+                self.summary.setText("归档曲线原图")
+            elif r.points or r.live_points:
+                self.body.setCurrentWidget(self.curve)
+                self.curve.set_record(r)
+                self.summary.setText(f"实时 {len(r.live_points)} 点　·　积分 {len(r.points)} 点"
+                                     + (f"　·　突变候选 {r.candidate_voltage_v:.4g} V" if r.candidate_voltage_v is not None else ""))
+            else:
+                self.body.setCurrentWidget(self.empty)
+                self.summary.setText(r.error or "谱测没有保存采样点")
+        elif key == "judgment":
+            comp = r.comparison
+            box = None if comp is not None and comp.molecule_loss_mode else r.local_target_bbox
+            original = self._image(0, "施压前", view.before, before, box)
+            original.show_molecule_outlines(comp, "before")
+            if view.before is not None and (point := view.needle_points.get("Before")) is not None:
+                original.predicted_point_item.setData([point[0]], [point[1]])
+            aligned = view.aligned_after is not None
+            after = view.scans.get("After")
+            canvas = self._image(1, "施压后 · 已对齐" if aligned else "施压后",
+                                 view.aligned_after if aligned else view.after, after,
+                                 box if aligned else None)
+            canvas.show_molecule_outlines(comp, "after", aligned=aligned)
+            if canvas.image is not None and (point := view.needle_points.get("Changes" if aligned else "After")) is not None:
+                canvas.predicted_point_item.setData([point[0]], [point[1]])
+            if aligned and comp is not None:
+                for i, b in enumerate(comp.change_regions):
+                    canvas.add_bbox(str(i), (b.x, b.y, b.width, b.height), "#d04444")
+            result = (comp.regional_summary or comp.reason) if comp is not None else "未归档自动判定"
+            if comp is not None:
+                self.summary.setToolTip(comp.molecule_pair_details or comp.reason)
+            if r.human_result is not None:
+                label = r.human_result.loss_label if comp and comp.paired_molecule_mode else r.human_result.label
+                result += f"\n人工复核　{label}"
+            self.summary.setText(result)

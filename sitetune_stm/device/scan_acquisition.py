@@ -1,0 +1,268 @@
+"""One native Nanonis scan, from idle verification through frame readback."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, replace
+import logging
+from threading import Event
+import time
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from nanonis.ExperimentClient import NanonisExperimentClient
+from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, ScanConfig, ScanDirection
+from sitetune_stm.domain.values import finite_float, integer_at_least
+
+if TYPE_CHECKING:
+    from sitetune_stm.device.controller import NanonisService
+    from sitetune_stm.device.scan_preview import NativeScanPreview
+
+_logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class AcquiredScan:
+    config: ScanConfig
+    channels: dict[str, np.ndarray]
+    nanonis_channel_names: dict[str, str]
+    frame: tuple[float, float, float, float, float]
+    buffer: tuple[int, tuple[int, ...], int, int]
+
+
+class NativeScanAcquisition:
+    """Own one Start/Stop lifecycle while the service holds its operation lock."""
+
+    def __init__(
+        self, service: NanonisService, client: NanonisExperimentClient,
+        preview_factory: type[NativeScanPreview], transfer_timeout: float,
+    ):
+        self.client = client
+        self.service = service
+        self.preview_factory = preview_factory
+        self._call = service._scan_protocol_call
+        self.transfer_timeout = transfer_timeout
+        self.stage = "checking scan idle state"
+        self.start_attempted = False
+        self.stop_attempted = False
+        self.preview: NativeScanPreview | None = None
+
+    def run(
+        self, config: ScanConfig, direction: str, timeout_ms: int, cancel: Event | None,
+        on_preview: Callable[[ScanConfig, np.ndarray], None] | None,
+    ) -> AcquiredScan:
+        try:
+            channels = self._configure(config, cancel)
+            self.stage = "starting scan"
+            if cancel is not None and cancel.is_set():
+                raise CancelledError("扫描已取消，未启动扫描")
+            # The instrument may be scanning even if the Start reply is lost.
+            self.start_attempted = True
+            self._call(lambda: self.client.scan.Start(direction=direction))
+            _logger.info("Scan started at %s:%s; direction=%s; buffer=%sx%s; timeout_ms=%s",
+                         self.service.connection.host, self.service.connection.port, direction,
+                         config.pixels_x, config.pixels_y, timeout_ms)
+            self._wait_for_frame(config, channels, direction, timeout_ms, cancel, on_preview)
+            _logger.info("Scan stopped; reading frame data")
+            return self._read_completed_frame(config, channels)
+        except Exception as exc:
+            _logger.warning("Scan request failed while %s: %s", self.stage, exc)
+            if (self.start_attempted and not self.stop_attempted
+                    and self.client.ntcp is not None and self.client.ntcp.s is not None):
+                try:
+                    with self.client.temporary_response_timeout(self.transfer_timeout):
+                        self.client.scan.Stop()
+                except Exception:
+                    # Report the original acquisition failure.
+                    pass
+            if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+                self.service.disconnect()
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(f"Nanonis scan request timed out while {self.stage}: {exc}") from exc
+            raise
+        finally:
+            if self.preview is not None:
+                self.preview.close(wait=True)
+
+    def _configure(self, config, cancel):
+        scan = self.client.scan
+        if self._call(scan.StatusGet):
+            raise ValueError("Nanonis 正在扫描；未更改扫描设置或启动新扫描，请先完成或停止当前扫描")
+        self.stage = "resolving scan channels"
+        try:
+            indexes = self.client.scan_channel_indexes_for_signal_names(config.channels)
+        except ValueError as error:
+            if not _is_scan_channel_configuration_error(error):
+                self.service.disconnect()
+            raise
+        self.stage = "reading scan save properties"
+        properties = self._call(scan.PropsGet)
+        if cancel is not None and cancel.is_set():
+            raise CancelledError("扫描已取消，未更改扫描设置或启动扫描")
+        self.stage = "configuring scan frame"
+        self._call(lambda: scan.FrameSet(config.center_x, config.center_y, config.size_x, config.size_y, 0.0))
+        self._call(lambda: scan.BufferSet(channel_indexes=list(indexes), pixels=config.pixels_x, lines=config.pixels_y))
+        self.stage = "configuring scan save properties"
+        self._call(lambda: scan.PropsSet(
+            continuous_scan=2, bouncy_scan=2, autosave=1,
+            series_name=properties[3], comment=properties[4], modules_names=properties[5],
+        ))
+        self.stage = "verifying scan save properties"
+        actual = self._call(scan.PropsGet)
+        if tuple(actual[:3]) != (0, 0, 0) or actual[3:6] != properties[3:6]:
+            raise ValueError("扫描设置读回不一致：需要原生自动保存 All、单帧扫描且 basename/注释不变；尚未启动扫描")
+        return indexes
+
+    def _stop(self, stage):
+        self.stage = stage
+        self.stop_attempted = True
+        self._call(self.client.scan.Stop)
+
+    def _wait_for_frame(self, config, indexes, direction, timeout_ms, cancel, on_preview):
+        self.stage = "waiting for scan to start"
+        started = time.monotonic()
+        deadline = started + timeout_ms / 1000
+        start_deadline = min(deadline, started + self.service.connection.move_timeout_s)
+        observed_running = False
+        while True:
+            if cancel is not None and cancel.is_set():
+                self._stop("stopping cancelled scan")
+                _logger.info("Scan cancelled; Stop acknowledged; frame discarded")
+                raise CancelledError("扫描已取消；未保存未完成的扫描帧")
+            running = self._call(self.client.scan.StatusGet)
+            if running:
+                if (not observed_running and on_preview is not None and ANALYSIS_CHANNEL in config.channels
+                        and self.service.connection.version >= 10255
+                        and self.service.connection.iv_live_port not in (self.service.connection.port, self.service.connection.iv_stop_port)):
+                    self.preview = self.preview_factory(
+                        self.service.connection, config, indexes[config.channels.index(ANALYSIS_CHANNEL)], direction)
+                    self.preview.start()
+                observed_running = True
+                self.stage = "waiting for scan completion"
+                if self.preview is not None and on_preview is not None:
+                    image = self.preview.take()
+                    if image is not None:
+                        try:
+                            on_preview(config, image)
+                        except Exception:
+                            _logger.exception("Disabling partial scan display after callback failure")
+                            self.preview.close()
+                            on_preview = None
+            elif observed_running:
+                # Initial idle replies can still refer to the previous frame.
+                if self.preview is not None:
+                    self.preview.close()
+                return
+            remaining = (deadline if observed_running else start_deadline) - time.monotonic()
+            if remaining <= 0:
+                waiting_stage = self.stage
+                self._stop("stopping scan after its timeout")
+                self.stage = waiting_stage
+                if not observed_running:
+                    raise TimeoutError("扫描启动后未确认进入运行状态；已停止，未读取或接受扫描缓存")
+                raise TimeoutError(f"scan timed out after {timeout_ms} ms")
+            time.sleep(min(0.2 if observed_running else 0.05, remaining))
+
+    def _read_completed_frame(self, config, indexes):
+        data_direction = 1 if config.direction is ScanDirection.FORWARD else 0
+        channels = {}
+        names = {}
+        scan = self.client.scan
+        with self.client.temporary_response_timeout(self.transfer_timeout):
+            # Release scan-driven XY movement before the next positioning step.
+            self._stop("stopping completed scan")
+            for name, index in zip(config.channels, indexes, strict=True):
+                self.stage = f"reading {name} scan data"
+                names[name], channels[name] = self._read_channel(index, data_direction)
+            self.stage = "reading scan metadata"
+            frame = tuple(self._call(scan.FrameGet))
+            buffer = scan_buffer_tuple(self._call(scan.BufferGet))
+        config = _config_from_scan_readback(config, frame, buffer, indexes)
+        shape = (config.pixels_y, config.pixels_x)
+        for name, array in channels.items():
+            if array.shape != shape:
+                raise ValueError(f"Nanonis channel {name!r} returned {array.shape}; scan buffer reports {shape}")
+        return AcquiredScan(config, channels, names, frame, buffer)
+
+    def _read_channel(self, index, direction):
+        for attempt in range(2):
+            name, data, _ = self._call(lambda: self.client.scan.FrameDataGrab(index, direction))
+            array = np.asarray(data, dtype=np.float32)
+            if np.isfinite(array).all():
+                return str(name), array
+            if attempt == 0:
+                time.sleep(0.1)
+        raise ValueError(
+            f"Nanonis channel {name!r} returned an incomplete frame (non-finite pixels); "
+            "the scan may have been stopped early. The frame was not accepted and the queue will not continue"
+        )
+
+
+def scan_buffer_tuple(value: list) -> tuple[int, tuple[int, ...], int, int]:
+    return int(value[0]), tuple(int(item) for item in value[1]), int(value[2]), int(value[3])
+
+
+def _config_from_scan_readback(
+    requested: ScanConfig,
+    frame: tuple[float, ...],
+    buffer: tuple[int, tuple[int, ...], int, int],
+    channel_indexes: tuple[int, ...],
+) -> ScanConfig:
+    """Use hardware readback as the authoritative geometry for acquired data."""
+    if len(frame) != 5:
+        raise ValueError("Nanonis FrameGet must return five frame values")
+    center_x, center_y, size_x, size_y, angle = (
+        finite_float(value, f"scan frame {index}")
+        for index, value in enumerate(frame)
+    )
+    if size_x <= 0 or size_y <= 0:
+        raise ValueError("Nanonis returned non-positive scan frame dimensions")
+    if abs(angle) > 1e-4:
+        raise ValueError(
+            f"Rotated Nanonis scan frames are unsupported (angle={angle:g} degrees)"
+        )
+
+    channel_count, actual_indexes, pixels_x, pixels_y = buffer
+    expected_indexes = tuple(channel_indexes)
+    if (
+        channel_count != len(expected_indexes)
+        or len(set(actual_indexes)) != len(actual_indexes)
+        or set(actual_indexes) != set(expected_indexes)
+    ):
+        raise ValueError(
+            "Nanonis scan buffer channels do not match the channels requested "
+            f"(requested {expected_indexes}, read back {actual_indexes}; "
+            "channel order is not significant)"
+        )
+    pixels_x = integer_at_least(pixels_x, "scan buffer pixels", 1)
+    pixels_y = integer_at_least(pixels_y, "scan buffer lines", 1)
+
+    return ScanConfig(
+        center_x=center_x,
+        center_y=center_y,
+        size_x=size_x,
+        size_y=size_y,
+        pixels_x=pixels_x,
+        pixels_y=pixels_y,
+        channels=requested.channels,
+        direction=requested.direction,
+    )
+
+
+def _is_scan_channel_configuration_error(error: ValueError) -> bool:
+    return str(error).startswith(
+        (
+            "Signal is not assigned to an input slot:",
+            "Signal is not available:",
+        )
+    )
+
+
+def align_scan_config(config: ScanConfig) -> ScanConfig:
+    """Apply Nanonis' 16-pixel buffer granularity at the hardware boundary."""
+    pixels_x = max(16, (config.pixels_x // 16) * 16)
+    pixels_y = max(16, (config.pixels_y // 16) * 16)
+    if pixels_x == config.pixels_x and pixels_y == config.pixels_y:
+        return config
+    return replace(config, pixels_x=pixels_x, pixels_y=pixels_y)

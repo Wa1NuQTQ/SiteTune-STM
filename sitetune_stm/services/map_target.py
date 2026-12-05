@@ -1,0 +1,52 @@
+"""Keep a map molecule and its chosen axial end through a fresh STM scan."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from sitetune_stm.domain.annotation import BoundingBox
+from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan, ScanConfig
+from sitetune_stm.science.scan_stability import compare_scan_stability
+from sitetune_stm.science.pose_target import oriented_axis
+
+
+@dataclass(frozen=True)
+class MapTarget:
+    scan_id: str
+    config: ScanConfig
+    x: float
+    y: float
+    angle_deg: float
+    score: float
+    bbox: BoundingBox
+    # Keep the detected molecule's rectangle independent of the return-to-site matching radius.
+    obb_corners_px: tuple[tuple[float, float], ...] = ()
+
+
+def same_arm(source: Scan, fresh: Scan, planned: MapTarget, candidates):
+    """Translate the source center, require a unique nearby detection and resolve axis sign."""
+    if not candidates:
+        return None, "新前图未找到候选分子"
+    if source.config.direction != fresh.config.direction:
+        return None, "返场图与源格的快扫方向不同，无法核对所选端"
+    if source.channels[ANALYSIS_CHANNEL].shape != fresh.channels[ANALYSIS_CHANNEL].shape:
+        return None, "新前图的像素采样与源格不同"
+    # Registration measures before→after displacement and rejects periodic aliases.
+    # A shift larger than half a molecule width risks locking on an adjacent repeat.
+    radius = max(2., min(planned.bbox.width, planned.bbox.height) * .5)
+    motion = compare_scan_stability(source.channels[ANALYSIS_CHANNEL],
+                                    fresh.channels[ANALYSIS_CHANNEL], tolerance_px=radius)
+    if not motion.stable:
+        return None, f"源格与新前图无法锁定同一分子 · {motion.reason}"
+    center = np.array((planned.x + motion.dx_px, planned.y + motion.dy_px))
+    near = [(p, m) for p, m in candidates if np.linalg.norm(center - (p.x, p.y)) <= radius]
+    if len(near) != 1:
+        return None, "新前图找不到唯一的原分子"
+    prediction, molecule = near[0]
+    cosine = float(np.dot(oriented_axis(source.config, planned.angle_deg),
+                          oriented_axis(fresh.config, prediction.angle_deg)))
+    if abs(cosine) < math.cos(math.radians(30)):
+        return None, "新前图的主轴与原分子不一致"
+    return (prediction, molecule, 1 if cosine >= 0 else -1), ""
