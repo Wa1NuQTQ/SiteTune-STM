@@ -1,5 +1,5 @@
 """Plan removals on the 20 nm source image in its original pixel coordinates."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 
 import cv2
@@ -8,6 +8,7 @@ import numpy as np
 from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, ScanConfig
 from sitetune_stm.science.coordinates import pixel_to_stm, stm_to_pixel
+from sitetune_stm.science.corral_vacancy import CorralVacancy
 from sitetune_stm.science.scan_stability import compare_scan_stability
 from sitetune_stm.science.survey import survey_assembly_mask
 
@@ -162,11 +163,9 @@ def removal_candidates(molecules, keep_polygon):
 
 class _TiledBoxes:
     """Run the 7 nm model at its calibrated scale and keep each tile's central portion."""
-    geometry_kind = "oriented_box"
 
     def __init__(self, model):
         self.model = model
-        self.model_id = model.model_id
         self._recent = []
 
     def inspect(self, image):
@@ -176,8 +175,7 @@ class _TiledBoxes:
             if cached_image is image:
                 return result
         height, width = image.shape
-        # A bare patch can lack contrast. Give overlaps to the nearest usable window
-        # and mark uncovered pixels unknown for the before/after comparison.
+        # A bare patch can lack contrast. Give overlaps to the nearest usable window.
         owner = np.full(image.shape, -1, np.int32)
         nearest = np.full(image.shape, np.inf, np.float32)
         windows = []
@@ -212,19 +210,9 @@ class _TiledBoxes:
                     break
             else:
                 unique.append((quad, score))
-        result = unique, owner >= 0
         if not image.flags.writeable:
-            self._recent = [(image,result), *self._recent[:1]]
-        return result
-
-    def predict_instances(self, image):
-        from sitetune_stm.ai.molecule_obb import OrientedBoxInstance
-
-        for quad, score in self.inspect(image)[0]:
-            pixels = np.zeros(image.shape, dtype=np.uint8)
-            cv2.fillConvexPoly(pixels, np.rint(quad*16).astype(np.int32), 1, shift=4)
-            if pixels.any():
-                yield OrientedBoxInstance(pixels.astype(bool), score, quad, quad.mean(axis=0))
+            self._recent = [(image, unique), *self._recent[:1]]
+        return unique
 
 
 class CorralGeometry:
@@ -242,7 +230,7 @@ class CorralGeometry:
         self._check(scan)
         image = scan.channels["Z"]
         height, width = image.shape
-        return [CorralMolecule.from_box(quad, score) for quad, score in self.tiles.inspect(image)[0]
+        return [CorralMolecule.from_box(quad, score) for quad, score in self.tiles.inspect(image)
                 if np.all((quad > 0) & (quad < (width-1, height-1)))]
 
     def locate(self, reference, current, molecule, end_index, *, keep_polygon=(), tolerance_px=5., offset_nm=None):
@@ -282,92 +270,24 @@ class CorralGeometry:
                 raise ValueError("重新定位的分子或提取点已进入保留轮廓。")
         return matches[0]
 
-    def _compare_field(self, before, after, target_center=None):
-        from sitetune_stm.services.comparison_service import ComparisonService
+    def compare(self, before, after, molecule, *, pickup=None, tolerance_px=5.):
+        return CorralVacancy(before, after, tolerance_px=tolerance_px).check(molecule, point=pickup)
 
-        self._check(before)
-        self._check(after)
-        if before.config != after.config:
-            raise ValueError("围栏前后图的物理视野或采样不一致。")
-        comparison = ComparisonService(None, molecule_model=self.tiles, molecular_field_nm=SOURCE_NM,
-                                       check_assembly_shaft=True)
-        coverage = tuple(self.tiles.inspect(scan.channels["Z"])[1] for scan in (before, after))
-        masks = None if all(mask.all() for mask in coverage) else coverage
-        return comparison.compare(before, after, None, target_center=target_center, valid_masks=masks)
-
-    def compare(self, before, after, molecule):
-        result = self._compare_field(before, after, PixelPoint(*molecule.center))
-        quality = dict(result.scan_quality or {})
-        decision, reason = _removal_decision(quality, molecule, result.reason)
-        quality["corral_verification"] = {"decision": decision, "reason": reason, "method": "assembly-vacancy-v2"}
-        return replace(result, scan_quality=quality)
-
-    def verify_pattern(self, reference, latest, targets, outline):
+    def verify_pattern(self, reference, latest, targets, *, tolerance_px=5.):
         """Recheck all intended vacancies and protected molecules on the same final scan."""
-        comparison = self._compare_field(reference, latest)
-        report = (comparison.scan_quality or {}).get("molecules", {})
-        pairs = {p["before"]: p for p in report.get("pairs", [])}
-        boxes = [CorralMolecule.from_box(p["contour"], p["score"]) for p in report.get("before", ())]
-        planned = []
-        for target in targets:
-            center = target["molecule"]["center"]
-            # Both predictions refer to the exact same original source scan.
-            match = [i for i, box in enumerate(boxes) if math.dist(box.center, center) <= 1.]
-            if len(match) != 1 or match[0] in planned or match[0] not in pairs:
-                return {"decision":"uncertain", "reason":"无法将所有计划分子对应到原始组装图。"}
-            planned.append(match[0])
-        keep_region = set(range(len(boxes))) - set(removal_candidates(boxes, outline)) if outline else set()
-        if not planned or not pairs or (outline and not keep_region):
-            return {"decision":"uncertain", "reason":"缺少可核对的保留分子或计划空位。"}
-        shape = np.array(reference.channels["Z"].shape[::-1])
-        complete = {i for i, box in enumerate(boxes)
-                    if np.all((np.asarray(box.corners) > 0) & (np.asarray(box.corners) < shape-1))}
-        # Unticked, fully visible molecules outside the outline were also left in place by design.
-        protected = sorted((keep_region | complete) - set(planned))
-        retained = [i for i in protected if i in pairs and pairs[i]["status"] == "present"
-                    and pairs[i]["match_state"] == "matched" and pairs[i].get("movement_px") is not None
-                    and pairs[i]["movement_px"] <= .5*math.dist(boxes[i].center, boxes[i].ends[0])]
-        vacant = [i for i in planned if pairs[i]["status"] == "missing" and pairs[i]["match_state"] == "unmatched"]
-        evidence = {"vacancies": [boxes[i].center for i in vacant], "protected_count": len(protected),
-                    "retained_count": len(retained), "planned_count": len(planned)}
-        if len(retained) == len(protected) and len(vacant) == len(planned) and not report.get("unassigned_after"):
+        analysis = CorralVacancy(reference, latest, tolerance_px=tolerance_px)
+        protected = [obj for obj in self.detect(reference)
+                     if all(math.dist(obj.center, target.center) > 1 for target in targets)]
+        vacancies = [target.center for target in targets if analysis.check(target)["decision"] == "removed"]
+        states = [analysis.check(obj)["decision"] for obj in protected]
+        retained = states.count("present")
+        evidence = {"vacancies": vacancies, "protected_count": len(protected),
+                    "retained_count": retained, "planned_count": len(targets)}
+        all_vacant = bool(targets) and len(vacancies) == len(targets)
+        if all_vacant and retained == len(protected):
             return dict(evidence, decision="matched", reason="最终复扫确认全部计划空位及保留分子。")
-        if any(pairs.get(i, {}).get("status") in {"partial","missing"} for i in protected):
-            return dict(evidence, decision="changed", reason="计划保留的分子发生缺失。")
-        if len(vacant) == len(planned) and not report.get("unassigned_after"):
+        if "removed" in states:
+            return dict(evidence, decision="changed", reason="计划保留的分子原位出现空缺。")
+        if all_vacant:
             return dict(evidence, decision="uncertain", reason="目标已确认移除，保留分子仍待核对。")
-        return dict(evidence, decision="uncertain", reason="最终图尚未同时确认全部空位及保留分子。")
-
-
-def _removal_decision(quality, molecule, reason):
-    report = quality.get("molecules", {})
-    target = report.get("target_before")
-    pairs = report.get("pairs", ())
-    item = next((p for p in pairs if p["before"] == target), None)
-    if item is None:
-        return "uncertain", reason
-    center = np.array(molecule.center)
-    half_length = np.linalg.norm(center-molecule.ends[0])
-    neighbors = []
-    for other in pairs:
-        if other is item:
-            continue
-        nearby = np.linalg.norm(np.array(other["before_center"])-center) <= 4*half_length
-        if other["status"] in {"partial","missing"} or other.get("possible_relocation"):
-            return "paused", "目标外分子发生缺失或疑似移位。"
-        if (other.get("movement_px") or 0) > half_length/2:
-            return "paused", "目标外分子的位置发生明显改变。"
-        if nearby:
-            neighbors.append(other)
-    if item.get("possible_relocation") or item["status"] == "partial" or (item.get("movement_px") or 0) > half_length/2:
-        return "paused", "目标只缺少一部分或可能移到邻位。"
-    if report.get("unassigned_after"):
-        return "uncertain", "后图有未配对的新分子，无法排除移位。"
-    stable_neighbors = sum(p["status"] == "present" and p["match_state"] == "matched" for p in neighbors)
-    if not neighbors or stable_neighbors < min(2, len(neighbors)):
-        return "uncertain", "目标附近缺少可核对的稳定邻居。"
-    if item["status"] == "missing" and item["match_state"] == "unmatched":
-        return "removed", "确认目标原位空缺，已核对邻近分子。"
-    if item["status"] == "present" and item["match_state"] == "matched":
-        return "present", "目标仍在原位，邻近分子保留。"
-    return "uncertain", item.get("reason", reason)
+        return dict(evidence, decision="uncertain", reason="最终复扫未确认全部计划空位。")

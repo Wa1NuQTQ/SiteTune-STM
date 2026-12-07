@@ -63,13 +63,11 @@ class ComparisonService:
     def __init__(self, classifier: ClassifierAdapter | None, *, target_match_distance: float = 64.0,
                  unchanged_similarity_threshold: float = .90, changed_similarity_threshold: float = .70,
                  classification_confidence_threshold: float = .50,
-                molecule_model=None, require_molecule_masks: bool = False, molecular_field_nm: float = 7.,
-                check_assembly_shaft: bool = False) -> None:
+                molecule_model=None, require_molecule_masks: bool = False, molecular_field_nm: float = 7.) -> None:
         self.classifier = classifier
         self.molecule_model = molecule_model
         self.molecular_field_nm = finite_float(molecular_field_nm, "分子比较视野")
         self.require_molecule_masks = require_molecule_masks
-        self.check_assembly_shaft = check_assembly_shaft
         self.target_match_distance = finite_float(target_match_distance, "target_match_distance")
         self.unchanged_similarity_threshold = finite_float(unchanged_similarity_threshold, "unchanged_similarity_threshold")
         self.changed_similarity_threshold = finite_float(changed_similarity_threshold, "changed_similarity_threshold")
@@ -199,8 +197,7 @@ class ComparisonService:
         pixel_size_nm = (cfg.size_x_nm / (cfg.pixels_x - 1), cfg.size_y_nm / (cfg.pixels_y - 1))
         return molecule_change.compare_molecules(
             old_instances, new_instances, instance_index, pair, valid, evidence,
-            target_site=target_site, target_center=target_center, pixel_size_nm=pixel_size_nm,
-            check_shaft=self.check_assembly_shaft)
+            target_site=target_site, target_center=target_center, pixel_size_nm=pixel_size_nm)
 
     def _compare_regions(self, before, after, frames, target, target_mask, target_site, channel,
                          after_detections, evidence):

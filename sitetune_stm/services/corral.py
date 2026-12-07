@@ -369,15 +369,12 @@ class CorralService:
                         comparisons = []
 
                         def verify(number, after):
-                            comparison = self.geometry.compare(before, after, molecule)
-                            verdict = (comparison.scan_quality or {}).get("corral_verification", {})
-                            decision = verdict.get("decision", "uncertain")
-                            msg = verdict.get("reason") or comparison.reason
+                            verdict = self.geometry.compare(before, after, molecule, pickup=point,
+                                                            tolerance_px=self.tolerance_px)
+                            decision = verdict["decision"]
                             comparisons.append(decision)
-                            report = (comparison.scan_quality or {}).get("molecules", {})
-                            record("result", msg, before_scan_id=before.id, after_scan_id=after.id,
-                                   decision=decision, evidence=verdict, target_before=report.get("target_before"),
-                                   molecule_pairs=report.get("pairs", []))
+                            record("result", verdict["reason"], before_scan_id=before.id, after_scan_id=after.id,
+                                   pickup_px=(point.u, point.v), decision=decision, evidence=verdict)
                             # One further stable candidate may resolve an ambiguous image pair.
                             return decision != "uncertain" or len(comparisons) >= 2 or number >= self.scans.STABILITY_MAX_FRAMES
 
@@ -391,7 +388,8 @@ class CorralService:
                             record("finish", "已暂停，请检查原区复扫结果", state="paused")
                             return "paused"
                 _cancelled(stop)
-                pattern = self.geometry.verify_pattern(source, before, plan["targets"], outline)
+                pattern = self.geometry.verify_pattern(source, before, [molecule for molecule, _ in targets],
+                                                       tolerance_px=self.tolerance_px)
                 matched = pattern["decision"] == "matched"
                 state = "completed" if matched else "paused"
                 record("pattern", pattern["reason"], state=state, evidence=pattern,

@@ -128,27 +128,7 @@ def _affected_end(strips, noise):
     return None
 
 
-def _assembly_shaft_vacancy(ref, post, support, features, core, valid, neighbors, background_limit, amplitude):
-    """A missing bridge can leave bright shared junctions at both ends."""
-    shaft = features & core
-    core_support = support & core
-    if shaft.sum() < 12 or (valid & core_support).sum() < .95 * core_support.sum():
-        return False
-    if np.percentile(np.abs(post[shaft]), 90) > max(background_limit, .18 * amplitude):
-        return False
-    if np.median(np.abs(ref[shaft] - post[shaft])) < .45 * amplitude:
-        return False
-    bright = valid & (np.abs(post) > max(2 * background_limit, .32 * amplitude))
-    count, labels = cv2.connectedComponents(bright.astype("uint8"), connectivity=8)
-    if count <= 1:
-        return True
-    anchored = np.unique(labels[neighbors & bright])
-    residual = bright & features & ~np.isin(labels, anchored)
-    # A resolved fragment on the former arm prevents a whole-removal claim.
-    return residual.sum() < max(4, .08 * features.sum())
-
-
-def _loss_in_frame(old, new, reference, aligned, valid, noise, occupied, other_after, *, check_shaft=False):
+def _loss_in_frame(old, new, reference, aligned, valid, noise, occupied, other_after):
     """Search orientation at the measured site, then test for coherent lost contrast.
 
     Resampling uses a compact square centered on the old molecule and never
@@ -358,18 +338,7 @@ def _loss_in_frame(old, new, reference, aligned, valid, noise, occupied, other_a
     whole_loss = bool(boxes) and loss_fraction >= .83 and retained_fraction < .12
     sectional_loss = any(s["lost_fraction"] >= .25 for s in strips.values())
     partial_loss = bool(boxes) and sectional_loss and loss_fraction >= .10 and retained_fraction >= .24
-    shaft_vacant = False
-    if check_shaft and new is None and not whole_loss and retained_fraction < .50 and metric > .30:
-        valid_support = sample(validity, mx, my) >= .999
-        background_contrast = float(np.percentile(np.abs(aligned[outer] - background-delta_bg), 90))
-        background_limit = max(.035, 3 * variance, 1.5 * background_contrast)
-        raw_after = sample(aligned, mx, my) - (background+delta_bg)
-        neighbors = sample(other_after.astype("uint8"), mx, my, cv2.INTER_NEAREST).astype(bool)
-        if valid_support[disc].mean() >= .94:
-            shaft_vacant = _assembly_shaft_vacancy(
-                ref, raw_after, support, features, np.abs(local_axis) <= .34,
-                valid_support, neighbors, background_limit, amplitude)
-    if new is None and (whole_loss or partial_loss or shaft_vacant):
+    if new is None and (whole_loss or partial_loss):
         # A missed detection can move beyond the local fit. Test new contrast
         # elsewhere against the original Z pattern, without assigning an identity.
         gain = polarity * (aligned - reference - delta_bg)
@@ -393,9 +362,6 @@ def _loss_in_frame(old, new, reference, aligned, valid, noise, occupied, other_a
                 details["possible_relocation"] = {"center_px": location.tolist(), "rotation_deg": turn,
                                                   "retained_fraction": fraction, "normalized_difference": error}
                 return "uncertain", "后图另一处出现相符的形貌，无法排除移位或漏检", [], details
-    if shaft_vacant:
-        details["vacancy_basis"] = "assembly_shaft"
-        return "missing", "分子中段已空缺，共享节点由相邻分子保留", [BoundingBox(x, y, w, h)], details
     if whole_loss:
         # For whole-object loss, reject a displaced/rotated lobe still visible
         # in the immediate neighborhood outside the original footprint.
@@ -444,33 +410,8 @@ def _loss_in_frame(old, new, reference, aligned, valid, noise, occupied, other_a
     return "uncertain", "实例漏检或局部结构不足以确定缺失", [], details
 
 
-def _post_box_already_visible(obj, pair, valid):
-    rows, cols = np.nonzero(obj.mask & valid)
-    needed = max(24, .90 * obj.area)
-    if obj.clipped or len(rows) < needed:
-        return False
-    height, width = valid.shape
-    noise = pair.background_noise
-    # Allow residual local registration error, bounded to two pixels and
-    # well below the size of one molecule.
-    for dy in (0, -1, 1, -2, 2):
-        for dx in (0, -1, 1, -2, 2):
-            y, x = rows + dy, cols + dx
-            inside = np.flatnonzero((y >= 0) & (y < height) & (x >= 0) & (x < width))
-            keep = inside[valid[y[inside], x[inside]]]
-            if len(keep) < needed:
-                continue
-            before, after = pair.before[y[keep], x[keep]], pair.after[rows[keep], cols[keep]]
-            if np.percentile(np.abs(after - before), 90) > max(.035, 3.5 * noise):
-                continue
-            low, high = np.percentile([before, after], [10, 90], axis=1)
-            if (high - low).min() >= max(.08, 4 * noise) and np.corrcoef(before, after)[0, 1] >= .95:
-                return True
-    return False
-
-
 def compare_molecules(old, new_raw, target, pair, valid, evidence, *,
-                      target_site=None, target_center=None, pixel_size_nm=None, check_shaft=False):
+                      target_site=None, target_center=None, pixel_size_nm=None):
     width, height = valid.shape[::-1]
     report = evidence["scan_quality"]["molecules"]
     if pixel_size_nm is not None:
@@ -490,13 +431,6 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *,
     matches, ambiguous = _pair_locations(old, after)
     unassigned = [j for j, inst in enumerate(after) if inst is not None and j not in matches.values()
                   and (valid & inst.mask).any()]
-    if check_shaft:
-        # A newly detected box can cover structure that was visible all along.
-        # Keep truly new or insufficiently sampled structures as relocation candidates.
-        already_visible = [j for j in unassigned if _post_box_already_visible(after[j], pair, valid)]
-        if already_visible:
-            report["previously_visible_after"] = already_visible
-            unassigned = [j for j in unassigned if j not in already_visible]
     quality = evidence["scan_quality"]
     report.update(target_after=None if target in ambiguous else matches.get(target), unassigned_after=unassigned)
     union = np.zeros(valid.shape, dtype=np.uint16)
@@ -516,8 +450,7 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *,
             status, reason, boxes, metrics = _loss_in_frame(
                 obj, after[j] if j is not None else None, pair.before, pair.after,
                 valid, pair.background_noise, (union - obj.mask) > 0,
-                (after_union - after[j].mask > 0) if j is not None else (after_union > 0),
-                check_shaft=check_shaft)
+                (after_union - after[j].mask > 0) if j is not None else (after_union > 0))
             # Nearby fragments or a distant unassigned intact molecule of the
             # same size can be relocated material. A disappeared mask alone
             # cannot distinguish migration from physical disappearance.
