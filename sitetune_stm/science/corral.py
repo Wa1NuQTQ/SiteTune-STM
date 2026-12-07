@@ -254,7 +254,7 @@ class CorralGeometry:
         if reference.id != current.id:
             result = compare_scan_stability(reference.channels["Z"], current.channels["Z"], tolerance_px)
             if not result.stable:
-                raise ValueError(f"相对原组装图位置不稳定，请重扫概览并核对裸金点。{result.reason}")
+                raise ValueError(f"相对原组装图位置不稳定，请重扫围栏概览。{result.reason}")
             displacement = np.array((result.dx_px, result.dy_px))
         center = np.asarray(molecule.center) + displacement
         desired_end = np.asarray(molecule.ends[end_index]) + displacement
@@ -289,7 +289,8 @@ class CorralGeometry:
         self._check(after)
         if before.config != after.config:
             raise ValueError("围栏前后图的物理视野或采样不一致。")
-        comparison = ComparisonService(None, molecule_model=self.tiles, molecular_field_nm=SOURCE_NM)
+        comparison = ComparisonService(None, molecule_model=self.tiles, molecular_field_nm=SOURCE_NM,
+                                       check_assembly_shaft=True)
         coverage = tuple(self.tiles.inspect(scan.channels["Z"])[1] for scan in (before, after))
         masks = None if all(mask.all() for mask in coverage) else coverage
         return comparison.compare(before, after, None, target_center=target_center, valid_masks=masks)
@@ -298,7 +299,7 @@ class CorralGeometry:
         result = self._compare_field(before, after, PixelPoint(*molecule.center))
         quality = dict(result.scan_quality or {})
         decision, reason = _removal_decision(quality, molecule, result.reason)
-        quality["corral_verification"] = {"decision": decision, "reason": reason}
+        quality["corral_verification"] = {"decision": decision, "reason": reason, "method": "assembly-vacancy-v2"}
         return replace(result, scan_quality=quality)
 
     def verify_pattern(self, reference, latest, targets, outline):
@@ -333,6 +334,8 @@ class CorralGeometry:
             return dict(evidence, decision="matched", reason="最终复扫确认全部计划空位及保留分子。")
         if any(pairs.get(i, {}).get("status") in {"partial","missing"} for i in protected):
             return dict(evidence, decision="changed", reason="计划保留的分子发生缺失。")
+        if len(vacant) == len(planned) and not report.get("unassigned_after"):
+            return dict(evidence, decision="uncertain", reason="目标已确认移除，保留分子仍待核对。")
         return dict(evidence, decision="uncertain", reason="最终图尚未同时确认全部空位及保留分子。")
 
 
@@ -358,10 +361,13 @@ def _removal_decision(quality, molecule, reason):
             neighbors.append(other)
     if item.get("possible_relocation") or item["status"] == "partial" or (item.get("movement_px") or 0) > half_length/2:
         return "paused", "目标只缺少一部分或可能移到邻位。"
-    if report.get("unassigned_after") or not neighbors or any(p["status"] != "present" for p in neighbors):
-        return "uncertain", "有未能配对的新分子，或目标附近缺少可核对的稳定邻居。"
+    if report.get("unassigned_after"):
+        return "uncertain", "后图有未配对的新分子，无法排除移位。"
+    stable_neighbors = sum(p["status"] == "present" and p["match_state"] == "matched" for p in neighbors)
+    if not neighbors or stable_neighbors < min(2, len(neighbors)):
+        return "uncertain", "目标附近缺少可核对的稳定邻居。"
     if item["status"] == "missing" and item["match_state"] == "unmatched":
-        return "removed", "目标原位完整空缺，邻近分子保留。"
+        return "removed", "确认目标原位空缺，已核对邻近分子。"
     if item["status"] == "present" and item["match_state"] == "matched":
         return "present", "目标仍在原位，邻近分子保留。"
     return "uncertain", item.get("reason", reason)

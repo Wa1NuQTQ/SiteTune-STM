@@ -19,6 +19,7 @@ from sitetune_stm.science.corral import (
     molecule_pickup_point,
     removal_candidates,
 )
+from sitetune_stm.science.corral_surface import CorralCleanSites
 from sitetune_stm.science.scan_grid import validate_grid_frame
 from sitetune_stm.services.experiment_service import ExperimentService
 
@@ -136,13 +137,11 @@ class CorralService:
                              progress=on_progress, role=ScanRole.INITIAL, reference=overview.workpoint,
                              on_preview=on_preview)
 
-    def _check_pair(self, overview, source, clean_nm):
+    def _check_pair(self, overview, source):
         base = self._live_scan(overview, "overview")
         ctx = self._live_scan(source, "source")
         if ctx["map_acquisition_id"] != base["map_acquisition_id"] or ctx.get("overview_scan_id") != overview.id:
-            raise ValueError("组装区与裸金位置须来自同一张概览")
-        if (not _point_in_frame(clean_nm, overview.config) or _point_in_frame(clean_nm, source.config)):
-            raise ValueError("清针点须位于本概览内、组装操作区外的裸金位置")
+            raise ValueError("组装区须来自当前概览")
 
     def detect(self, source):
         if self._detected_scan_id != source.id:
@@ -150,9 +149,9 @@ class CorralService:
             self._detected_scan_id = source.id
         return self._detected_molecules
 
-    def create_plan(self, overview, source, targets, clean_nm, recipe, *, outline=(), offset_nm=None):
+    def create_plan(self, overview, source, targets, recipe, *, outline=(), offset_nm=None):
         self.store.assert_idle()
-        self._check_pair(overview, source, clean_nm)
+        self._check_pair(overview, source)
         outline = tuple(outline) if outline is not None else ()
         targets = list(targets)
         if not targets or not isinstance(recipe, CorralRecipe):
@@ -179,7 +178,8 @@ class CorralService:
         for obj, end in targets:
             molecule_pickup_point(source, obj, end, offset_nm, neighbors=observed, keep_polygon=outline)
         return self.store.create({"overview_id": overview.id, "source_id": source.id,
-            "clean_nm": list(clean_nm), "outline": [list(p) for p in outline], "recipe": asdict(recipe),
+            "coordinate_id": overview.grid_context["coordinate_id"],
+            "outline": [list(p) for p in outline], "recipe": asdict(recipe),
             "offset_nm": float(offset_nm) if offset_nm is not None else None,
             "cell_id": (source.grid_context or {}).get("corral_cell_id"),
             "targets": [{"molecule": asdict(m), "end_index": end} for m, end in targets]})
@@ -295,7 +295,7 @@ class CorralService:
         overview, source = lookup(plan["overview_id"]), lookup(plan["source_id"])
         if overview is None or source is None:
             raise ValueError("本会话没有计划中指定的原始扫描")
-        self._check_pair(overview, source, plan["clean_nm"])
+        self._check_pair(overview, source)
         recipe = CorralRecipe(**plan["recipe"])
         offset_nm = plan.get("offset_nm")
         outline = plan.get("outline") or ()
@@ -323,10 +323,16 @@ class CorralService:
 
         try:
             with self.device.corral_access():
+                sites = CorralCleanSites(overview, source.config,
+                                         self.store.used_clean_sites(self.device.corral_coordinate_id))
                 before = scan("baseline")
                 for target, (reference, end_index) in enumerate(targets, 1):
                     for attempt, depth in enumerate(recipe.pickup_pm, 1):
                         _cancelled(stop)
+                        clean_xy = sites.next_site()
+                        if clean_xy is None:
+                            record("finish", "没有未用过的裸金清针点，请换区重扫概览", state="paused")
+                            return "paused"
                         molecule, end = self.geometry.locate(
                             source, before, reference, end_index, keep_polygon=outline,
                             tolerance_px=self.tolerance_px, offset_nm=offset_nm,
@@ -351,11 +357,12 @@ class CorralService:
                             raise
                         record("pickup", "提取动作完成，反馈已恢复", readback=pickup)
                         _cancelled(stop)
-                        self._check_pair(overview, source, plan["clean_nm"])
+                        self._check_pair(overview, source)
                         state = self._ready(before, imaging)
-                        xy = tuple(v * 1e-9 for v in plan["clean_nm"])
-                        record("clean", "移至裸金清针", xy_m=xy, depth_pm=recipe.clean_pm)
-                        cleaned = self._contact(xy, recipe.clean_pm, recipe, imaging, state, stop)
+                        x_nm, y_nm = (value * 1e9 for value in clean_xy)
+                        record("clean", f"移至裸金清针 · ({x_nm:.2f}, {y_nm:.2f}) nm",
+                               xy_m=clean_xy, depth_pm=recipe.clean_pm)
+                        cleaned = self._contact(clean_xy, recipe.clean_pm, recipe, imaging, state, stop)
                         in_contact = False
                         record("clean", "清针动作完成，成像工作点已恢复", readback=cleaned)
                         _cancelled(stop)

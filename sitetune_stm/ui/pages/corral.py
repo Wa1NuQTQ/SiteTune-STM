@@ -9,7 +9,7 @@ from time import monotonic
 import cv2
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame,
@@ -220,7 +220,7 @@ class CorralPage(QWidget):
     busy_changed = Signal(bool)
     records_changed = Signal()
     progress = Signal(str)
-    overview_ready = Signal(object, object, bool)
+    overview_ready = Signal(object, object)
     source_ready = Signal(str, object)
     scan_preview = Signal(object)
     run_started = Signal(str, str)
@@ -254,7 +254,6 @@ class CorralPage(QWidget):
         self.predictions = {}
         self.targets = {}
         self.used_sources = set()
-        self.clean_nm = None
         self._plan_frame_id = None
         self._section = "corral_scan"
 
@@ -357,9 +356,6 @@ class CorralPage(QWidget):
         self.map_title = QLabel("样本地图")
         toolbar.addWidget(self.map_title)
         toolbar.addStretch()
-        self.pick_clean = _button("选裸金点", self._clean_mode)
-        self.pick_clean.setCheckable(True)
-        toolbar.addWidget(self.pick_clean)
         toolbar.addWidget(_button("全图", self.scan_canvas.fit))
         layout.addLayout(toolbar)
         layout.addWidget(self.scan_canvas, 1)
@@ -482,7 +478,7 @@ class CorralPage(QWidget):
         self.settings_button = _button("实验设置…", self.settings_dialog.open)
         actions.addWidget(self.settings_button)
         self.confirm = QCheckBox("已核对配方")
-        self.confirm.setToolTip("核对裸金点、Z 方向和本轮提取配方。")
+        self.confirm.setToolTip("核对 Z 方向和本轮提取配方。裸金清针点由软件选取。")
         actions.addWidget(self.confirm)
         self.start = _button("开始构筑", self._run)
         self.start.setProperty("role", "primary")
@@ -545,9 +541,6 @@ class CorralPage(QWidget):
         self.navigation_changed.emit()
         if self.cancel is None:
             self.status.clear()
-        section = self.current_section()
-        if section not in {"corral_scan", "corral_plan"}:
-            self.pick_clean.setChecked(False)
         self._draw_overview()
         self._sync()
 
@@ -593,7 +586,7 @@ class CorralPage(QWidget):
         self._sync()
 
     def _clear_live(self):
-        self.overview = self.clean_nm = None
+        self.overview = None
         self.cells.clear()
         self._manual_cell_count = 0
         self.recommended_cells.clear()
@@ -601,7 +594,6 @@ class CorralPage(QWidget):
         self.live_sources.clear()
         self.used_sources.clear()
         self.targets.clear()
-        self.pick_clean.setChecked(False)
         self.scan_canvas.clear_live()
         self._render_map(fit=True)
         self._refresh_plan()
@@ -667,7 +659,7 @@ class CorralPage(QWidget):
         tolerance, factory = self.stability_tolerance.value(), self.factory
         if not self._confirm_scan(
             f"中心 ({center[0]:g}, {center[1]:g}) nm · 100 × 100 nm",
-            "只扫描概览。" if only_overview else "先扫概览，再自动实扫建议的 20 × 20 nm 格。",
+            "只扫描概览。" if only_overview else "扫完概览后，自动实扫并打开优先推荐的 20 × 20 nm 格。",
         ):
             return
         self._clear_live()
@@ -680,12 +672,12 @@ class CorralPage(QWidget):
                 center, operator_confirmed=True, cancel_event=stop,
                 on_progress=self.progress.emit, on_preview=self._preview_scan)
             suggested = service.suggest_cells(overview)
-            self.overview_ready.emit(overview, suggested, not only_overview)
-            if not only_overview:
-                self._acquire_cells(service, overview, suggested, stop)
-            return len(suggested) if not only_overview else 0
+            self.overview_ready.emit(overview, suggested)
+            selected = () if only_overview else suggested[:1]
+            self._acquire_cells(service, overview, selected, stop)
+            return len(selected)
 
-        self._job(work, self._scan_done)
+        self._job(work, lambda count: self._scan_done(count, open_first=not only_overview))
 
     def _confirm_scan(self, detail, action):
         text = f"{detail}\n{action}\n512 × 512 px · 每个视野 2–5 帧"
@@ -698,12 +690,10 @@ class CorralPage(QWidget):
     def _preview_scan(self, _number, config, image):
         self.scan_preview.emit(Scan(config, {ANALYSIS_CHANNEL: image}))
 
-    def _overview_captured(self, overview, suggested, scan_suggested):
+    def _overview_captured(self, overview, suggested):
         self.overview = self.saved_overview = overview
         self.cells = dict(suggested)
         self.recommended_cells = set(self.cells)
-        if scan_suggested:
-            self.selected_cells.update(self.recommended_cells)
         self.scan_canvas.clear_live()
         self._render_map(fit=True)
 
@@ -739,7 +729,19 @@ class CorralPage(QWidget):
                 on_progress=lambda text: self.progress.emit(f"局部格 {index}/{len(cells)} · {text}"))
             self.source_ready.emit(key, scan)
 
-    def _scan_done(self, count):
+    def _scan_done(self, count, *, open_first=False):
+        if count and open_first:
+            scan_id = next(iter(self.live_sources.values()))
+            if self.checkpoint is not None:
+                self.select_section("corral_plan")
+                self._focus_map_source(scan_id, True)
+                # The scan job releases the shared busy state when this callback returns.
+                QTimer.singleShot(0, self._predict)
+                self.status.setText("已采用建议格")
+            else:
+                self._focus_map_source(scan_id, True)
+                self.status.setText("已采用建议格 · 开始标注")
+            return
         self.status.setText(f"已实扫 {count} 格 · 双击地图格开始标注" if count else "点建议格选取，或在空白处补一个 20 nm 格")
 
     def _source_captured(self, key, scan):
@@ -750,19 +752,12 @@ class CorralPage(QWidget):
         if previous:
             self.targets.pop(previous, None)
         self.scan_canvas.clear_live()
-        if previous is not None and self.scan_canvas.selected_scan_id == previous:
+        if len(self.live_sources) == 1 or (previous is not None and self.scan_canvas.selected_scan_id == previous):
             self._render_map(prefer=scan.id)
             self.scan_canvas.select(scan.id)
         else:
             self._render_map()
         self._invalidate_confirmation()
-
-    def _clean_mode(self, checked):
-        if checked:
-            self.status.setText("点击作业格外的裸金表面")
-        else:
-            self.status.clear()
-        self._sync()
 
     def _map_source_at(self, nm):
         return max((scan for scan in self.map_sources.values() if self._contains(scan.config, nm)),
@@ -770,7 +765,7 @@ class CorralPage(QWidget):
 
     def _map_clicked(self, x_nm, y_nm, double):
         section = self.current_section()
-        if section == "corral_scan" or (section == "corral_plan" and self.pick_clean.isChecked()):
+        if section == "corral_scan":
             self._scan_clicked(x_nm, y_nm, double)
             return
         scan = self._map_source_at((x_nm, y_nm))
@@ -796,31 +791,19 @@ class CorralPage(QWidget):
             return
         if not self._contains(self.overview.config, nm):
             return
-        if self.pick_clean.isChecked():
-            if double:
-                return
-            if any(self._contains(self.cells[k], nm) for k in self.selected_cells | set(self.live_sources)):
-                self.status.setText("裸金点须在所有作业格外")
-                return
-            self.clean_nm = nm
-            self.pick_clean.setChecked(False)
-            self.status.setText("裸金点已记录")
-        else:
-            hits = (key for key, cfg in self.cells.items() if self._contains(cfg, nm))
-            key = min(hits, key=lambda k: (k not in self.live_sources, k not in self.selected_cells, k),
-                      default=None)
-            if key in self.live_sources:
-                self._focus_map_source(self.live_sources[key], double)
-                self._sync()
-                return
-            if double:
-                return
-            if key in self.selected_cells:
-                self.selected_cells.remove(key)
-                if key not in self.recommended_cells:
-                    del self.cells[key]
-            elif not self._select_scan_cell(key, nm):
-                return
+        hits = (key for key, cfg in self.cells.items() if self._contains(cfg, nm))
+        key = min(hits, key=lambda k: (k not in self.live_sources, k not in self.selected_cells, k), default=None)
+        if key in self.live_sources:
+            self._focus_map_source(self.live_sources[key], double)
+            return
+        if double:
+            return
+        if key in self.selected_cells:
+            self.selected_cells.remove(key)
+            if key not in self.recommended_cells:
+                del self.cells[key]
+        elif not self._select_scan_cell(key, nm):
+            return
         self._invalidate_confirmation()
         self._draw_overview()
         self._sync()
@@ -837,9 +820,6 @@ class CorralPage(QWidget):
                                              MAP_PIXELS, MAP_PIXELS, (ANALYSIS_CHANNEL,))
         else:
             cell = self.cells[key]
-        if self.clean_nm is not None and self._contains(cell, self.clean_nm):
-            self.status.setText("此格覆盖当前裸金点，请先改选裸金点")
-            return False
         limit = SOURCE_NM - CELL_EDGE_TOLERANCE_NM
         for other in self.selected_cells | self.live_sources.keys():
             cfg = self.cells[other]
@@ -956,7 +936,6 @@ class CorralPage(QWidget):
             else:
                 colors[scan_id] = states.get(row.get("state"), "#75b4bc")
         self.scan_canvas.set_overlays(colors)
-        self.scan_canvas.set_preview_point(self.clean_nm)
         sites = []
         if section in {"corral_plan", "corral_run"}:
             for scan, entries in self._planned_fields():
@@ -1158,7 +1137,7 @@ class CorralPage(QWidget):
         if not self.start.isEnabled():
             return
         fields = tuple(self._queued_fields())
-        overview, clean = self.overview, self.clean_nm
+        overview = self.overview
         factory, checkpoint = self.factory, self.checkpoint
         offset, tolerance = self.offset.value(), self.stability_tolerance.value()
         recipe = CorralRecipe(hold_s=self.hold.value(), pickup_pm=self._depths())
@@ -1176,7 +1155,7 @@ class CorralPage(QWidget):
             for index, (source, targets) in enumerate(fields, 1):
                 if stop.is_set():
                     raise CancelledError("围栏任务已停止")
-                run_id = service.create_plan(overview, source, targets, clean, recipe, offset_nm=offset)
+                run_id = service.create_plan(overview, source, targets, recipe, offset_nm=offset)
                 self.run_started.emit(run_id, source.id)
                 try:
                     state = service.run(
@@ -1247,14 +1226,8 @@ class CorralPage(QWidget):
         self.scan_source.setVisible(located)
         self.scan_source.setEnabled(live and located and bool(self.selected_cells or focused))
         self.scan_source.setText("重扫当前格" if focused and not self.selected_cells else "实扫所选 20 nm 格")
-        self.pick_clean.setVisible(located and section in {"corral_scan", "corral_plan"})
-        self.pick_clean.setEnabled(live and located)
-        self.pick_clean.setText("更改裸金点" if self.clean_nm is not None else "选裸金点")
-        self.pick_clean.setToolTip(f"({self.clean_nm[0]:.2f}, {self.clean_nm[1]:.2f}) nm"
-                                   if self.clean_nm is not None else "在作业格外选一个裸金点")
         self.open_cell.setText({"corral_plan": "打开此格", "corral_run": "查看此格"}.get(section, "标注此格"))
-        self.open_cell.setEnabled((idle or section == "corral_run") and not self.pick_clean.isChecked()
-                                  and self.scan_canvas.selected_scan_id in self.map_sources)
+        self.open_cell.setEnabled((idle or section == "corral_run") and self.scan_canvas.selected_scan_id in self.map_sources)
         self.label_source.setEnabled(idle and bool(self.sources))
         self.plan_source.setEnabled(idle and bool(self.map_sources))
         self.settings_button.setEnabled(idle)
@@ -1272,7 +1245,7 @@ class CorralPage(QWidget):
         except ValueError as exc:
             failure = str(exc)
         ready = (live and located and bool(planned) and all(self._can_execute(scan.id) for scan, _ in planned)
-                 and self.clean_nm is not None and self.hold.value() > 0 and not failure)
+                 and self.hold.value() > 0 and not failure)
         self.start.setEnabled(ready and self.confirm.isChecked())
         self.confirm.setEnabled(bool(ready))
         self.confirm.setVisible(self.connected and located)
@@ -1289,7 +1262,7 @@ class CorralPage(QWidget):
         depths = "、".join(f"{v:g}" for v in self._depths())
         self.recipe_text.setText(f"{depths} pm")
         self.grid_numbers.setText(f"建议 {len(self.recommended_cells)} 格 · 已选 {len(self.selected_cells)} · 已扫 {len(self.live_sources)}"
-                                  if located else "100 × 100 nm 概览 · 自动实扫建议格")
+                                  if located else "100 × 100 nm 概览 · 自动实扫首个建议格")
         self.grid_legend.setVisible(located)
         molecules = self.predictions.get(key)
         count = sum(len(items) for _, items in planned)
@@ -1309,8 +1282,6 @@ class CorralPage(QWidget):
                 text += " · 落点不可用"
             elif not located:
                 text += " · 离线试排"
-            elif self.clean_nm is None:
-                text += " · 请选择裸金点"
             elif self.hold.value() <= 0:
                 text += " · 请设置停留时间"
         self.count.setToolTip(failure or text)

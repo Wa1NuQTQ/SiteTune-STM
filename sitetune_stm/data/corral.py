@@ -50,7 +50,20 @@ class CorralStore:
         with self.database.connect() as db:
             reset = db.execute("SELECT checked_at FROM corral_coordinate_reset WHERE id=1").fetchone()
         if reset and scanned_at <= datetime.fromisoformat(reset[0]):
-            raise ValueError("仪器状态已经人工核对，请重扫概览并重新指定裸金位置。")
+            raise ValueError("仪器状态已经人工核对，请重扫概览。")
+
+    def used_clean_sites(self, coordinate_id: str) -> tuple[tuple[float, float], ...]:
+        # Retain previously issued coordinates on reconnect within the same session.
+        with self.database.connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT json_extract(e.event_json, '$.xy_m')
+                   FROM corral_events e JOIN corral_runs r ON r.id=e.run_id
+                   WHERE json_extract(e.event_json, '$.stage')='clean'
+                     AND json_array_length(e.event_json, '$.xy_m')=2
+                     AND (r.session_id=? OR json_extract(r.plan_json, '$.coordinate_id')=?)""",
+                (self.session_id, coordinate_id),
+            )
+            return tuple(tuple(json.loads(row[0])) for row in rows)
 
     def claim(self, run_id: str):
         """One process may start a plan once. A crash leaves the claim visible."""

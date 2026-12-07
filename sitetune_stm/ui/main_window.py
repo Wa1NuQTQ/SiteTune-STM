@@ -872,8 +872,17 @@ class MainWindow(QMainWindow):
         eligible = self._annotation_scans(scans)
         self.annotation_page.set_scans(eligible, self.annotation_service, selected_id=selected_id)
         self._set_modeling_scans(eligible)
-        self._select_page(self.modeling_page)
         self._refresh_model_status()
+        acquired_local = any(
+            (scan.grid_context or {}).get("sample_map_kind") == "local"
+            and (scan.grid_context or {}).get("device_source") == "nanonis"
+            and (scan.preparation or {}).get("adopted") is True
+            for scan in batch
+        )
+        if result.complete and acquired_local and self.experiment_service is not None:
+            self._select_page(self.manipulation_page)
+        else:
+            self._select_page(self.modeling_page)
         if result.cancelled:
             self.statusBar().showMessage(f"扫描已停止，共保存 {len(batch)} 张完整扫描")
         elif result.failure is not None:

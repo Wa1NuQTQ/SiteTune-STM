@@ -24,3 +24,7 @@ python -m sitetune_stm --actual-build 13520 --version-evidence "已核对 Nanoni
 ```
 
 连接地址和端口选项见 `python -m sitetune_stm --help`。
+
+I–V 模式随仓库提供已训练的 YOLO26n OBB 权重。初扫和局部实扫完成后，界面进入「实验操纵」，可直接使用识别结果开始实验。
+
+量子围栏默认实扫并打开第一个推荐格。选好要移除的分子后，软件在概览图的平坦裸金候选区自动选择未用过的清针点，并记录每次使用的坐标。
