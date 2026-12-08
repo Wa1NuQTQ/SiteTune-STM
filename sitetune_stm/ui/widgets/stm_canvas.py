@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QGraphicsPolygonItem, QGraphicsRectItem, QLabel, Q
 
 from sitetune_stm.domain.experiment import molecule_pair_description
 from sitetune_stm.science.leveling import height_display_levels, subtract_plane
+from sitetune_stm.ui.widgets.category_picker import class_color
 
 
 class STMCanvas(QWidget):
@@ -242,7 +243,7 @@ class STMCanvas(QWidget):
     def show_molecule_outlines(self, comparison, frame: str, *, aligned=False):
         """Display per-frame observations. Only the registered view maps After back to Before."""
         self.clear_molecule_outlines()
-        if self._image is None or comparison is None or not comparison.molecule_loss_mode:
+        if self._image is None or comparison is None or not comparison.molecule_mode:
             return
         evidence = (comparison.scan_quality or {}).get("molecules", {})
         target = evidence.get(f"target_{frame}")
@@ -252,14 +253,22 @@ class STMCanvas(QWidget):
             if comparison.alignment_matrix is None:
                 return
             inverse = cv2.invertAffineTransform(np.asarray(comparison.alignment_matrix, dtype=float))
+        excluded = set(evidence.get(f"excluded_{frame}", ()))
         for index, instance in enumerate(evidence.get(frame, ())):
             points = np.asarray(instance.get("contour", ()), dtype=float)
             if points.ndim != 2 or points.shape[1] != 2 or len(points) < 3:
                 continue
             if aligned:
                 points = points @ inverse[:, :2].T + inverse[:, 2]
-            color = "#ffcc56" if index == target else "#53b8bb"
+            pair = pairs.get(index)
+            category = instance.get("category") or (pair or {}).get(f"{frame}_category")
+            if comparison.classification_mode:
+                color = class_color(str(category)) if category is not None else "#b8b4d9"
+            else:
+                color = "#ffcc56" if index == target else "#53b8bb"
             pen = pg.mkPen(color, width=2 if index == target else 1)
+            if index in excluded:
+                pen.setStyle(Qt.PenStyle.DashLine)
             if comparison.paired_molecule_mode:
                 # Hover anywhere within the observed footprint; panning remains with the view.
                 item = QGraphicsPolygonItem(QPolygonF([QPointF(x, y) for x, y in points]))
@@ -267,10 +276,15 @@ class STMCanvas(QWidget):
                 item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                 label = "前图" if frame == "before" else "后图"
                 tooltip = f"{label} {index + 1}：未取得配对结论"
-                if pair := pairs.get(index):
+                if pair:
                     tooltip = molecule_pair_description(pair, evidence.get("target_before"))
+                elif index in excluded:
+                    tooltip = f"{label} {index + 1}：可见范围不足，已排除"
                 elif frame == "after" and index in evidence.get("unassigned_after", ()):
                     tooltip = f"后图 {index + 1}：未配对"
+                if comparison.classification_mode:
+                    frame_class = f"类别 {category}" if category is not None else "无类别记录"
+                    tooltip = f"{label} {index + 1} · {frame_class}\n{tooltip}"
                 item.setToolTip(tooltip)
             else:
                 loop = np.vstack((points, points[0]))

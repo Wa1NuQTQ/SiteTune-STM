@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from sitetune_stm.services.history_service import HistoryService, IVSweepView, target_result
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.experiment import ResultOutcome
 from sitetune_stm.domain.iv_sweep import IVSweepRecord, IVSweepStatus
@@ -31,6 +32,7 @@ from sitetune_stm.domain.workpoint import compare_imaging_workpoints
 from sitetune_stm.science.image_change import transform_box
 from sitetune_stm.science.iv_review import alignment_transform, jump_marker_position
 from sitetune_stm.ui.pages.sample_map import RESULT_COLORS
+from sitetune_stm.ui.widgets.category_picker import class_color
 from sitetune_stm.ui.widgets.review_iv_plot import ReviewIVPlot, SourceCurveLabel
 from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
 
@@ -77,7 +79,7 @@ class HistoryPage(QWidget):
         self.session_summary = QLabel()
         self.session_summary.setTextFormat(Qt.TextFormat.RichText)
         self.session_summary.setWordWrap(True)
-        self.session_summary.setToolTip("只统计结论明确的记录，优先采用人工复核。形貌变化而缺失未证实的记录不计入缺失率。")
+        self.session_summary.setToolTip("按判据分别统计结论明确的记录，优先采用人工复核。")
         self.views = QStackedWidget()
         root.addWidget(self.views, 1)
 
@@ -382,9 +384,9 @@ class HistoryPage(QWidget):
             if paired_summary:
                 text = paired_summary.splitlines()[0]
                 if record.human_result:
-                    text += f"　人工：{record.human_result.loss_label}"
+                    text += f"　人工：{comp.review_label(record.human_result)}"
             else:
-                region = "目标分子" if comp and comp.molecule_loss_mode else "目标臂"
+                region = "目标分子" if comp and comp.molecule_mode else "目标臂"
                 text = f"{region} {self.TARGET_LABELS[target_result(record)]}"
             self.map_record_summary.setText(f"{self._record_label(record)}  ·  {text}")
 
@@ -431,6 +433,8 @@ class HistoryPage(QWidget):
                     if record.human_result is None:
                         continue
                     name = "仅人工判读的目标变化率"
+                elif record.comparison.classification_mode:
+                    name = "目标分子类别变化率"
                 else:
                     name = "目标分子缺失率" if record.comparison.molecule_loss_mode else "原判据目标变化率"
                 by_method.setdefault(name, Counter())[outcomes[record.id]] += 1
@@ -632,7 +636,7 @@ class HistoryPage(QWidget):
                 comp = record.comparison
                 if record.status is IVSweepStatus.COMPLETE and comp and comp.paired_molecule_mode:
                     if record.human_result:
-                        state = record.human_result.loss_label
+                        state = comp.review_label(record.human_result)
                     elif summary := comp.regional_summary:
                         state = summary.splitlines()[0].removeprefix("目标分子：")
                 item = QListWidgetItem(f"{location}　·　{state}\n{self._record_label(record)}")
@@ -793,7 +797,7 @@ class HistoryPage(QWidget):
         review_label = (human_result.label if human_result is not None else
                         "已核查" if sweep.reviewed_at is not None else
                         "待复核" if sweep.needs_review else "未复核")
-        self.reaction_summary.setText(f"人工：{human_result.loss_label if pairing and human_result else review_label}")
+        self.reaction_summary.setText(f"人工：{comparison.review_label(human_result) if pairing and human_result else review_label}")
         self.reaction_summary.setToolTip(
             f"{sweep.reviewed_at.astimezone():%Y-%m-%d %H:%M:%S}" if sweep.reviewed_at is not None else ""
         )
@@ -818,8 +822,8 @@ class HistoryPage(QWidget):
         self.acknowledge_button.setVisible(sweep.status is IVSweepStatus.FAILED and bool(sweep.review_reasons))
         self.acknowledge_button.setEnabled(sweep.needs_review)
         for outcome, button in self.review_buttons.items():
-            button.setText(outcome.loss_label if pairing else button.property("change_label"))
-            button.setToolTip(outcome.loss_label if pairing else outcome.label)
+            button.setText(comparison.review_label(outcome) if pairing else button.property("change_label"))
+            button.setToolTip(comparison.review_label(outcome) if comparison else outcome.label)
             button.setChecked(human_result == outcome)
             button.setEnabled(complete)
         return issues
@@ -868,7 +872,7 @@ class HistoryPage(QWidget):
         sweep = view.sweep
         comparison = sweep.comparison
         transform = alignment_transform(comparison)
-        molecule_mode = comparison is not None and comparison.molecule_loss_mode
+        molecule_mode = comparison is not None and comparison.molecule_mode
         focus_box = sweep.local_target_bbox
         if molecule_mode:
             molecules = (comparison.scan_quality or {}).get("molecules", {})
@@ -887,30 +891,36 @@ class HistoryPage(QWidget):
         quality = (comparison.scan_quality or {}) if comparison is not None else {}
         oriented_boxes = quality.get("molecules", {}).get("geometry") == "oriented_box"
         outline_label = "预测旋转框" if oriented_boxes else "轮廓"
+        class_view = comparison is not None and comparison.classification_mode
         for name, key in (("Before", "before_regions_px"), ("After", "after_regions_px")):
             canvas = self.canvases[name]
-            if canvas.image is not None and quality.get(key):
+            if not class_view and canvas.image is not None and quality.get(key):
                 self.image_labels[name].setToolTip(self.image_labels[name].toolTip() + "\n蓝框：已排除的异常扫线")
                 for index, bounds in enumerate(quality[key]):
                     canvas.add_bbox(f"scanline-{index}", tuple(bounds), color="#50c8ff")
         if transform is not None and view.after is not None:
             if sweep.local_target_bbox is not None and not molecule_mode:
                 self._add_after_box("target", sweep.local_target_bbox, transform, "#d4a72c")
-            for index, box in enumerate(comparison.change_regions):
-                self._add_after_box(f"change-{index}", box, transform, "#d04444")
-            mark_hint = (f"{outline_label}来自这张后图。红框标出缺失部位在后图的对应位置。"
-                         if molecule_mode else "黄色框：目标；红框：变化区域。按已保存配准投影到原始后图。")
+            if not class_view:
+                for index, box in enumerate(comparison.change_regions):
+                    self._add_after_box(f"change-{index}", box, transform, "#d04444")
+            if comparison.classification_mode:
+                mark_hint = f"{outline_label}来自这张后图。悬停查看对应分子的前后类别。"
+            elif molecule_mode:
+                mark_hint = f"{outline_label}来自这张后图。红框标出缺失部位在后图的对应位置。"
+            else:
+                mark_hint = "黄色框：目标；红框：变化区域。按已保存配准投影到原始后图。"
             self.image_labels["After"].setToolTip(self.image_labels["After"].toolTip() + "\n" + mark_hint)
         if comparison is not None and view.aligned_after is not None:
             changes = self.canvases["Changes"]
             box = None if molecule_mode else view.sweep.local_target_bbox
             if box is not None:
                 changes.add_bbox("target", (box.x, box.y, box.width, box.height), color="#d4a72c")
-            if comparison.change_regions:
+            if comparison.change_regions and not class_view:
                 mark_hint = "红框标出缺失部位在对齐后图的对应位置。" if molecule_mode else "红框：变化区域；黄色框：目标"
                 self.image_labels["Changes"].setToolTip(self.image_labels["Changes"].toolTip() + "\n" + mark_hint)
-            for i, box in enumerate(comparison.change_regions):
-                changes.add_bbox(f"change-{i}", (box.x, box.y, box.width, box.height), color="#d04444")
+                for i, box in enumerate(comparison.change_regions):
+                    changes.add_bbox(f"change-{i}", (box.x, box.y, box.width, box.height), color="#d04444")
 
         has_alignment = view.aligned_after is not None
         self._target_box = focus_box
@@ -927,14 +937,21 @@ class HistoryPage(QWidget):
     def _update_image_legend(self, view: IVSweepView) -> None:
         sweep = view.sweep
         comparison = sweep.comparison
-        molecule_mode = comparison is not None and comparison.molecule_loss_mode
+        molecule_mode = comparison is not None and comparison.molecule_mode
         quality = (comparison.scan_quality or {}) if comparison is not None else {}
         oriented_boxes = quality.get("molecules", {}).get("geometry") == "oriented_box"
         outline_label = "预测旋转框" if oriented_boxes else "轮廓"
         legend = []
         if any(view.needle_points.get(k) is not None for k in ("Before", "After")):
             legend.append('<span style="color:#d04338">●</span> 登记点')
-        if molecule_mode and quality.get("molecules", {}).get("before"):
+        class_view = comparison is not None and comparison.classification_mode
+        if class_view:
+            legend.extend(f'<span style="color:{class_color(c)}">▱</span> {c} 类' for c in DBPE_MOLECULE_CLASSES)
+            legend.append("粗线：目标")
+            molecules = quality.get("molecules", {})
+            if molecules.get("excluded_before") or molecules.get("excluded_after"):
+                legend.append("虚线：未纳入比较")
+        elif molecule_mode and quality.get("molecules", {}).get("before"):
             symbol = "▱" if oriented_boxes else "◯"
             legend.append(f'<span style="color:#a06f07">{symbol}</span> 目标分子　<span style="color:#25898b">{symbol}</span> 其他分子')
             if comparison.paired_molecule_mode:
@@ -943,17 +960,17 @@ class HistoryPage(QWidget):
                     legend.append('<span style="color:#da7a1b">□</span> 端部表观减弱')
         elif sweep.local_target_bbox is not None and not molecule_mode:
             legend.append('<span style="color:#a06f07">□</span> 目标')
-        if view.aligned_after is not None and comparison.change_regions:
-            mark_label = "缺失部位" if molecule_mode else "变化"
+        if view.aligned_after is not None and comparison.change_regions and not class_view:
+            mark_label = "缺失部位" if comparison.molecule_loss_mode else "变化"
             legend.append(f'<span style="color:#c33737">□</span> {mark_label}')
-        if quality.get("before_regions_px") or quality.get("after_regions_px"):
+        if not class_view and (quality.get("before_regions_px") or quality.get("after_regions_px")):
             legend.append('<span style="color:#1485af">─</span> 坏扫线')
         self.image_legend.setText("&ensp;".join(legend))
 
     def _show_comparison(self, view: IVSweepView, issues: list[str]) -> None:
         sweep = view.sweep
         comparison = sweep.comparison
-        molecule_mode = comparison is not None and comparison.molecule_loss_mode
+        molecule_mode = comparison is not None and comparison.molecule_mode
         pairing = comparison is not None and comparison.paired_molecule_mode
         coordinates = []
         if sweep.selected_u is not None:
@@ -970,6 +987,8 @@ class HistoryPage(QWidget):
         elif molecule_mode:
             result_text = comparison.regional_summary or comparison.reason
             scope = "STM 形貌与缺失" if pairing else "整分子及其局部缺失"
+            if comparison.classification_mode:
+                scope = "整颗分子的前后类别"
         else:
             result_text = self._comparison_label(comparison)
         headline, _, outside = result_text.partition("\n")

@@ -18,7 +18,7 @@ import numpy as np
 
 from sitetune_stm.ai.molecule_masks import MaskInstance, normalized_image
 from sitetune_stm.data.molecule_masks import EllipseMark
-from sitetune_stm.data.molecule_rectangles import MORPHOLOGIES, RectangleMark, training_selection
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, MORPHOLOGIES, RectangleMark, training_selection
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.pose import PosePrediction
 from sitetune_stm.domain.scan import MAP_PIXELS
@@ -270,7 +270,8 @@ class MoleculeOBBModel:
         return instances
 
 
-def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_updates=MIN_UPDATES):
+def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_updates=MIN_UPDATES,
+              training_classes=DBPE_MOLECULE_CLASSES):
     _check_stop(stop)
     if type(min_updates) is not int or min_updates < 1:
         raise ValueError("YOLO 训练的优化步数必须是正整数。")
@@ -279,11 +280,11 @@ def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_u
         raise FileNotFoundError(f"缺少本地 YOLO26n-OBB 权重 · {weights}")
     examples = list(examples)
     grids = {i: marks for i, (_, marks) in enumerate(examples)}
-    selected, classes = training_selection(grids)
+    selected, classes = training_selection(grids, classes=training_classes)
     if not classes:
         raise ValueError("请先完成至少一帧含已分类分子的标注。")
     on_status(f"训练分子类别 · {len(classes)} 类 · 使用 {len(selected)}/{len(grids)} 个完成格")
-    examples = [examples[i] for i in selected]
+    examples = [(examples[i][0], marks) for i, marks in selected.items()]
     with TemporaryDirectory(prefix="sitetune-obb-") as tmp:
         root = Path(tmp)
         padding = _write_dataset(examples, root, stop, on_status, classes=classes)

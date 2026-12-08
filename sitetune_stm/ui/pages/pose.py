@@ -21,8 +21,9 @@ from PySide6.QtWidgets import (
 from sitetune_stm.ai.corral_training import training_crops
 from sitetune_stm.config import application_root
 from sitetune_stm.data.molecule_masks import MaskStore
-from sitetune_stm.data.molecule_rectangles import RectangleMark, RectangleStore, training_selection
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, RectangleMark, RectangleStore, training_selection
 from sitetune_stm.data.pose_store import PoseStore
+from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan
 from sitetune_stm.science.corral import SOURCE_NM
 from sitetune_stm.ui.background import run_in_thread
@@ -50,6 +51,7 @@ class PosePage(QWidget):
     def __init__(self, *, corral: bool = False):
         super().__init__()
         self.corral = corral
+        self._training_scope = DEFAULT_CLASS_NAMES if corral else DBPE_MOLECULE_CLASSES
         self.obb_weights = application_root() / "assets/yolo26n-obb.pt"
         self.store: RectangleStore | None = None
         self.pose_store: PoseStore | None = None
@@ -316,7 +318,7 @@ class PosePage(QWidget):
     def _sync_training_state(self):
         labels, _ = self.store.training_snapshot()
         self._completed_frames = len(labels)
-        labels, self._training_classes = training_selection(labels)
+        labels, self._training_classes = training_selection(labels, classes=self._training_scope)
         self._training_grids = len(labels)
         self._training_marks = sum(map(len, labels.values()))
         self.summary.setToolTip("")
@@ -822,7 +824,7 @@ class PosePage(QWidget):
             counts += f"   草稿 · {drafts} 帧"
         self.count_label.setText(counts)
         hint = ("标完整格分子后点「完成本帧」。训练只用完成的局部图。" if self.corral else
-                "仅使用类别标全的完成帧。当前可训练类别：" + ("、".join(self._training_classes) or "暂无"))
+                "I–V 训练使用 1 类完整分子和 2 类脱溴分子。当前已标：" + ("、".join(self._training_classes) or "暂无"))
         self.count_label.setToolTip(hint)
         self.train_button.setToolTip(hint)
         self.train_button.setText("训练围栏定位" if self.corral else "训练定位与类别")
@@ -836,8 +838,7 @@ class PosePage(QWidget):
             return
         store = self.store
         try:
-            saved, fingerprint = store.training_snapshot()
-            saved, _ = training_selection(saved)
+            saved, fingerprint = store.training_snapshot(classes=self._training_scope)
             if not any(saved.values()):
                 raise ValueError("请先完成至少一帧含有分子的矩形标注")
             examples = []
@@ -868,7 +869,8 @@ class PosePage(QWidget):
             data = examples
             if self.corral:
                 data = training_crops(examples, cancel=cancel)
-            train_obb(data, path, cancel, self.progress.emit, weights=weights, on_loss=self.loss_changed.emit)
+            train_obb(data, path, cancel, self.progress.emit, weights=weights,
+                      on_loss=self.loss_changed.emit, training_classes=self._training_scope)
             if not cancel.is_set():
                 MoleculeOBBModel(path)
 
@@ -882,7 +884,7 @@ class PosePage(QWidget):
                 elif error is not None:
                     self._show_training_error(f"训练失败 · {error}")
                 elif store is self.store:
-                    store.publish(path, fingerprint)
+                    store.publish(path, fingerprint, classes=self._training_scope)
                     published = True
                     self._sync_training_state()
             except (OSError, ValueError) as exc:

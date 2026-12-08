@@ -12,6 +12,7 @@ from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 
 # Stable YOLO class order in morphology-aware checkpoints.
 MORPHOLOGIES = ("intact", "damaged")
+DBPE_MOLECULE_CLASSES = ("1", "2")
 
 
 @dataclass(frozen=True)
@@ -74,12 +75,12 @@ class RectangleMark:
                      for a, b in ((1, 1), (-1, 1), (-1, -1), (1, -1)))
 
 
-def training_selection(grids):
-    """A class-training frame must account for every annotated molecule."""
-    selected = {key: marks for key, marks in grids.items()
+def training_selection(grids, *, classes=DEFAULT_CLASS_NAMES):
+    """Keep fully classified frames, including backgrounds with no in-scope molecules."""
+    selected = {key: [mark for mark in marks if mark.category in classes] for key, marks in grids.items()
                 if all(getattr(mark, "category", None) in DEFAULT_CLASS_NAMES for mark in marks)}
     present = {mark.category for marks in selected.values() for mark in marks}
-    return selected, tuple(name for name in DEFAULT_CLASS_NAMES if name in present)
+    return selected, tuple(name for name in classes if name in present)
 
 
 class RectangleStore:
@@ -137,13 +138,15 @@ class RectangleStore:
         marks, completed = self.read_labels()
         return {key: marks[key] for key in sorted(completed)}
 
-    def training_snapshot(self):
+    def training_snapshot(self, *, classes=None):
         """A completed rectangle grid supersedes that grid's former ellipse targets."""
         from sitetune_stm.data.molecule_masks import MaskStore
 
         ellipses, completed, _ = MaskStore(self.root.parent).read_labels()
         training = {key: ellipses[key] for key in sorted(completed)}
         training.update(self.completed_grids())
+        if classes is not None:
+            training, _ = training_selection(training, classes=classes)
         geometry = {}
         typed = False
         for key, values in training.items():
@@ -165,20 +168,25 @@ class RectangleStore:
             geometry[key] = sorted(boxes)
         # Preserve the exact v1 fingerprint for geometry-only archives.
         snapshot = {"classes": MORPHOLOGIES, "grids": geometry} if typed else geometry
+        if classes is not None:
+            snapshot = {"training_classes": classes, "grids": geometry}
         fingerprint = sha256(json.dumps(snapshot, sort_keys=True, allow_nan=False).encode()).hexdigest()
         return training, fingerprint
 
     def new_checkpoint(self):
         return self.root / "runs" / uuid4().hex / "molecule_obb.pt"
 
-    def publish(self, checkpoint: Path, fingerprint: str):
+    def publish(self, checkpoint: Path, fingerprint: str, *, classes=None):
         path = Path(checkpoint)
         if (path != self.root / "runs" / path.parent.name / "molecule_obb.pt"
                 or UUID(path.parent.name).hex != path.parent.name or not path.is_file() or not path.stat().st_size):
             raise ValueError("YOLO 旋转框权重文件无效。")
-        if self.training_snapshot()[1] != fingerprint:
+        if self.training_snapshot(classes=classes)[1] != fingerprint:
             raise ValueError("已完成格的标注发生变化，请重新训练。")
-        write_json(self.active, {"run": path.parent.name, "annotations": fingerprint})
+        record = {"run": path.parent.name, "annotations": fingerprint}
+        if classes is not None:
+            record["training_classes"] = list(classes)
+        write_json(self.active, record)
 
     @property
     def checkpoint(self) -> Path | None:
@@ -186,11 +194,15 @@ class RectangleStore:
             record = json.loads(self.active.read_text(encoding="utf-8"))
             run_id = UUID(record["run"]).hex
             fingerprint = record["annotations"]
+            classes = record.get("training_classes")
+            if classes is not None and (not isinstance(classes, list) or not classes
+                                        or any(name not in DEFAULT_CLASS_NAMES for name in classes)):
+                raise ValueError("训练类别无效。")
         except FileNotFoundError:
             return None
         except (ValueError, AttributeError, KeyError, TypeError) as exc:
             raise ValueError("YOLO 旋转框模型索引无效。") from exc
-        if fingerprint != self.training_snapshot()[1]:
+        if fingerprint != self.training_snapshot(classes=classes)[1]:
             return None
         path = self.root / "runs" / run_id / "molecule_obb.pt"
         if not path.is_file() or not path.stat().st_size:

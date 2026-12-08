@@ -8,8 +8,9 @@ import cv2
 import numpy as np
 
 from sitetune_stm.ai.preprocessing import has_image_contrast
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 from sitetune_stm.domain.annotation import BoundingBox
-from sitetune_stm.domain.experiment import ComparisonResult, ImageChangeOutcome, PixelPoint
+from sitetune_stm.domain.experiment import MOLECULE_CLASS_METHOD, ComparisonResult, ImageChangeOutcome, PixelPoint
 from sitetune_stm.domain.molecule import Classification, Detection
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan
 from sitetune_stm.domain.values import finite_float
@@ -60,6 +61,11 @@ class ComparisonService:
     def compares_molecules(self) -> bool:
         return self.require_molecule_masks or self.molecule_model is not None
 
+    @property
+    def supports_class_comparison(self) -> bool:
+        categories = getattr(self.molecule_model, "categories", ())
+        return all(name in categories for name in DBPE_MOLECULE_CLASSES)
+
     def __init__(self, classifier: ClassifierAdapter | None, *, target_match_distance: float = 64.0,
                  unchanged_similarity_threshold: float = .90, changed_similarity_threshold: float = .70,
                  classification_confidence_threshold: float = .50,
@@ -94,7 +100,7 @@ class ComparisonService:
         molecular = self.compares_molecules
         evidence = dict(target_detected=False, before_class=None, before_confidence=None,
                         after_class=None, after_confidence=None, dino_similarity=None,
-                        comparison_method=(molecule_change.METHOD if molecular else
+                        comparison_method=(MOLECULE_CLASS_METHOD if molecular else
                                            ARM_COMPARISON_METHOD if target_mask is not None else COMPARISON_METHOD),
                         difference_threshold=None if molecular else DIFFERENCE_THRESHOLD,
                         structure_threshold=None if molecular else STRUCTURE_THRESHOLD,
@@ -127,18 +133,21 @@ class ComparisonService:
         if isinstance(frames, ComparisonResult):
             return frames
         if molecular:
-            return self._compare_molecules(before, after, frames, target, target_center, target_site, evidence)
+            return self._compare_molecules(before, after, frames, target, target_center, evidence)
         return self._compare_regions(before, after, frames, target, target_mask, target_site, channel,
                                      after_detections, evidence)
 
-    def _compare_molecules(self, before, after, frames, target, target_center, target_site, evidence):
-        """Detect individual molecules, align the field and compare matched shapes."""
+    def _compare_molecules(self, before, after, frames, target, target_center, evidence):
+        """Register the two fields to identify corresponding molecules, then compare their classes."""
         reference, moving = frames.raw
         if any(frames.rescan) or any(frames.severe):
             return _uncertain(evidence, "扫描存在需补扫的图像异常", retry_post=frames.can_retry_after)
         if self.molecule_model is None:
             evidence.setdefault("scan_quality", {}).update(reason_code="missing_molecule_model", retry_post_scan=False)
             return _uncertain(evidence, "本会话缺少用于比较分子变化的模型")
+        if not self.supports_class_comparison:
+            evidence.setdefault("scan_quality", {}).update(reason_code="missing_molecule_classes", retry_post_scan=False)
+            return _uncertain(evidence, "当前模型不能同时识别 1 类和 2 类分子")
         sizes = [(s.config.size_x_nm, s.config.size_y_nm) for s in (before, after)]
         side_nm = self.molecular_field_nm
         if any(abs(side-side_nm) > .10001 for size in sizes for side in size):
@@ -148,7 +157,7 @@ class ComparisonService:
         for cfg in (before.config, after.config):
             pitch_ratio = (cfg.size_x_nm/(cfg.pixels_x-1)) / (cfg.size_y_nm/(cfg.pixels_y-1))
             if not .98 <= pitch_ratio <= 1.02:
-                return _uncertain(evidence, "分子旋转比较需要等距采样")
+                return _uncertain(evidence, "分子位置配对需要等距采样")
         field_only = target is None and target_center is None
         if target_center is None and not field_only:
             return _uncertain(evidence, "缺少施压前选定的分子中心")
@@ -189,7 +198,7 @@ class ComparisonService:
             mask = old_instances[instance_index].mask.astype(np.uint8)
             _, top, _, height = cv2.boundingRect(mask)
             target_rows = (top, top + height)
-        aligned = frames.align(mask, target_rows, evidence)
+        aligned = frames.align(mask, target_rows, evidence, require_full_target=False)
         if isinstance(aligned, ComparisonResult):
             return aligned
         pair, valid, _ = aligned
@@ -197,7 +206,7 @@ class ComparisonService:
         pixel_size_nm = (cfg.size_x_nm / (cfg.pixels_x - 1), cfg.size_y_nm / (cfg.pixels_y - 1))
         return molecule_change.compare_molecules(
             old_instances, new_instances, instance_index, pair, valid, evidence,
-            target_site=target_site, target_center=target_center, pixel_size_nm=pixel_size_nm)
+            before_valid=frames.valid[0], after_valid=frames.valid[1], pixel_size_nm=pixel_size_nm)
 
     def _compare_regions(self, before, after, frames, target, target_mask, target_site, channel,
                          after_detections, evidence):
@@ -572,11 +581,13 @@ class _PreparedFrames:
     def can_retry_after(self):
         return not (self.rescan[0] or self.severe[0])
 
-    def align(self, mask, target_rows, evidence):
+    def align(self, mask, target_rows, evidence, *, require_full_target=True):
         """Register on background, then exclude mismatched scan bands from comparison."""
         background = cv2.dilate(mask, np.ones((17, 17), np.uint8)) == 0
         try:
-            pair = align_frames(*self.raw, self.leveled, self.valid, mask > 0, background)
+            # Class comparison checks each matched molecule's visible support after registration.
+            required = mask > 0 if require_full_target else np.zeros(mask.shape, bool)
+            pair = align_frames(*self.raw, self.leveled, self.valid, required, background)
         except RegistrationRejected as error:
             evidence.update(error.evidence)
             return _uncertain(evidence, str(error), retry_post=self.can_retry_after)

@@ -872,8 +872,8 @@ class ManipulationPage(QWidget):
         plan_note = blocker
         if not blocker and self.experiment_service is not None:
             comparison = self.experiment_service.comparison_service
-            if comparison.require_molecule_masks and comparison.molecule_model is None:
-                plan_note = "本会话缺少用于比较分子变化的模型。本次可采集，分子缺失需人工判断。"
+            if comparison.compares_molecules and not comparison.supports_class_comparison:
+                plan_note = "自动比较需要同时识别 1、2 类的模型。本次可采集，变化结果需人工判断。"
         self.plan_summary.setText(plan_note)
         self.plan_summary.setVisible(bool(plan_note))
         self.start_button.setToolTip(blocker)
@@ -1026,12 +1026,12 @@ class ManipulationPage(QWidget):
         self.judgment_canvas.set_image(after.channels[ANALYSIS_CHANNEL], level=True)
         self._judgment_scan_id = after.id
         comparison = record.comparison
-        if comparison is not None and comparison.molecule_loss_mode:
+        if comparison is not None and comparison.molecule_mode:
             before = data["before"]
             self.manipulation_judgment_before.set_image(before.channels[ANALYSIS_CHANNEL], level=True)
             self.manipulation_judgment_before.show_molecule_outlines(comparison, "before")
             self.judgment_canvas.show_molecule_outlines(comparison, "after")
-        if comparison is not None and comparison.alignment_matrix is not None:
+        if comparison is not None and not comparison.classification_mode and comparison.alignment_matrix is not None:
             transform = np.asarray(comparison.alignment_matrix)
             for i, box in enumerate(comparison.change_regions):
                 corners = np.array([[x, y, 1.] for x in (box.x, box.x + box.width)
@@ -1057,7 +1057,7 @@ class ManipulationPage(QWidget):
             return
         full = comparison.regional_summary or comparison.outcome.label
         labels = full.splitlines()[0].split(" · ", 1)[0]
-        if comparison.molecule_loss_mode:
+        if comparison.molecule_mode:
             labels = full
         elif (record.bias_point_reference or {}).get("map_tile"):
             labels = labels.replace("目标：", "目标臂：", 1)

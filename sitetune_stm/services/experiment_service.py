@@ -14,6 +14,7 @@ from time import monotonic
 from uuid import uuid4
 
 from sitetune_stm.data.repositories import IVSweepRepository
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.molecule import Molecule
 from sitetune_stm.services.map_target import MapTarget, same_arm
@@ -55,7 +56,7 @@ from sitetune_stm.services.scan_service import (
 from sitetune_stm.services.tip_recovery_service import TipRecoveryService
 from sitetune_stm.services.bias_point_service import BiasPointService
 from sitetune_stm.science.bias_point import PointLocalizationError
-from sitetune_stm.science.coordinates import pixel_to_stm
+from sitetune_stm.science.coordinates import molecule_in_view, pixel_to_stm, scan_outline
 from sitetune_stm.science.scan_grid import GRID_SIDE_M, validate_grid_frame
 
 
@@ -355,7 +356,14 @@ class ExperimentService:
         candidates = []
         if self.pose_model is not None:
             predict = getattr(self.pose_model, "predict_poses", None) or self.pose_model.predict
-            for prediction in predict(scan.channels[ANALYSIS_CHANNEL]):
+            image = scan.channels[ANALYSIS_CHANNEL]
+            field = scan_outline(image.shape)
+            for prediction in predict(image):
+                if getattr(self.pose_model, "categories", ()) and prediction.category not in DBPE_MOLECULE_CLASSES:
+                    continue
+                corners = getattr(prediction, "corners", ())
+                if len(corners) and not molecule_in_view(corners, field):
+                    continue
                 placement = arm_placement(config, prediction, 0.)
                 if placement is None:
                     continue
@@ -363,7 +371,7 @@ class ExperimentService:
                 molecule = Molecule(box, prediction.score, "pose", "分子", prediction.score, None)
                 target = MapTarget(scan.id, config, prediction.x, prediction.y,
                                    prediction.angle_deg, prediction.score, box,
-                                   obb_corners_px=getattr(prediction, "corners", ()))
+                                   obb_corners_px=corners)
                 candidates.append((target, molecule))
         else:
             spacing = (config.size_x_nm / (config.pixels_x - 1), config.size_y_nm / (config.pixels_y - 1))
@@ -379,11 +387,7 @@ class ExperimentService:
                 target = MapTarget(scan.id, config, center.u, center.v, math.degrees(math.atan2(uy, ux)),
                                    molecule.detection_confidence, molecule.bbox)
                 candidates.append((target, molecule))
-        def rank(item):
-            target = item[0]
-            return (-target.score, math.hypot(target.x - (config.pixels_x - 1) / 2,
-                                              target.y - (config.pixels_y - 1) / 2))
-        return sorted(candidates, key=rank)
+        return candidates
 
     def map_targets(self, scan: Scan, target_class: str = "分子") -> tuple[MapTarget, ...]:
         return tuple(target for target, _ in self._map_candidates(scan, target_class))

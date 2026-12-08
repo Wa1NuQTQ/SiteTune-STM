@@ -222,7 +222,7 @@ class ArchivedSteps(QWidget):
                 self.summary.setText(r.error or "谱测没有保存采样点")
         elif key == "judgment":
             comp = r.comparison
-            box = None if comp is not None and comp.molecule_loss_mode else r.local_target_bbox
+            box = None if comp is not None and comp.molecule_mode else r.local_target_bbox
             original = self._image(0, "施压前", view.before, before, box)
             original.show_molecule_outlines(comp, "before")
             if view.before is not None and (point := view.needle_points.get("Before")) is not None:
@@ -235,13 +235,13 @@ class ArchivedSteps(QWidget):
             canvas.show_molecule_outlines(comp, "after", aligned=aligned)
             if canvas.image is not None and (point := view.needle_points.get("Changes" if aligned else "After")) is not None:
                 canvas.predicted_point_item.setData([point[0]], [point[1]])
-            if aligned and comp is not None:
+            if aligned and comp is not None and not comp.classification_mode:
                 for i, b in enumerate(comp.change_regions):
                     canvas.add_bbox(str(i), (b.x, b.y, b.width, b.height), "#d04444")
             result = (comp.regional_summary or comp.reason) if comp is not None else "未归档自动判定"
             if comp is not None:
                 self.summary.setToolTip(comp.molecule_pair_details or comp.reason)
             if r.human_result is not None:
-                label = r.human_result.loss_label if comp and comp.paired_molecule_mode else r.human_result.label
+                label = comp.review_label(r.human_result) if comp else r.human_result.label
                 result += f"\n人工复核　{label}"
             self.summary.setText(result)

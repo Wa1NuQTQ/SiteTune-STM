@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QStac
 
 from sitetune_stm.domain.experiment import PixelPoint
 from sitetune_stm.science.coordinates import pixel_to_stm
-from sitetune_stm.science.pose_target import arm_placement
+from sitetune_stm.services.map_target import closest_placement
 from sitetune_stm.ui.background import run_in_thread
 from sitetune_stm.ui.widgets.sample_map import MapPreview, SampleMap, prepare_preview
 
@@ -560,9 +560,9 @@ class SampleMapPage(QWidget):
                 candidates = self._targets.get(f.scan_id, ())
                 if self.mode == "experiment" and (not candidates or f.attempted):
                     continue
-                for target in candidates:
-                    cfg = f.display_config
-                    if self.mode == "modeling":
+                cfg = f.display_config
+                if self.mode == "modeling":
+                    for target in candidates:
                         center = _nm(PixelPoint(target.x, target.y), cfg)
                         angle = math.radians(target.angle_deg)
                         dx = math.cos(angle) * cfg.size_x_nm / max(cfg.pixels_x - 1, 1)
@@ -575,19 +575,21 @@ class SampleMapPage(QWidget):
                                      (center[0]+length*dx, center[1]+length*dy)))
                         if target.obb_corners_px:
                             axes.extend(_obb_outline_nm(target.obb_corners_px, cfg))
+                    continue
+                chosen = closest_placement(candidates, self._offset)
+                if chosen is None:
+                    continue
+                target, point = chosen
+                if not f.acquired:
+                    points.append(_nm(point, cfg))
+                    offline += 1
+                else:
+                    self._eligible[f.scan_id] = target
+                    if f.scan_id not in self._excluded:
+                        points.append(_nm(point, cfg))
+                        colors[f.scan_id] = "#80d9ca"
                     else:
-                        placement = arm_placement(cfg, target, self._offset)
-                        if placement is not None and not f.acquired:
-                            points.append(_nm(placement[0], cfg))
-                            offline += 1
-                        elif placement is not None:
-                            self._eligible[f.scan_id] = target
-                            if f.scan_id not in self._excluded:
-                                points.append(_nm(placement[0], cfg))
-                                colors[f.scan_id] = "#80d9ca"
-                            else:
-                                colors[f.scan_id] = "#708393"
-                        break
+                        colors[f.scan_id] = "#708393"
         self.map.set_overlays(colors, axes, centers, points)
         if self.mode == "experiment":
             selected = [target for key, target in self._eligible.items() if key not in self._excluded]

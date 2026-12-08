@@ -2,11 +2,45 @@ from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
 from sitetune_stm.domain.scan import ScanConfig, ScanDirection
+
+
+# Visibility is measured on the original floating-point box, before raster clipping.
+MIN_VISIBLE_MOLECULE_FRACTION = .90
+AXIS_END_INSET_FRACTION = .05
+
+
+def scan_outline(image_shape: tuple[int, int]) -> np.ndarray:
+    height, width = image_shape
+    return np.float32([[-.5, -.5], [width - .5, -.5],
+                       [width - .5, height - .5], [-.5, height - .5]])
+
+
+def molecule_in_view(contour, field: np.ndarray) -> bool:
+    """Allow a clipped corner while keeping the molecule's axial span observable."""
+    points = np.asarray(contour, dtype=np.float32)
+    if (points.ndim != 2 or points.shape[1] != 2 or len(points) < 3 or len(field) < 3
+            or not np.isfinite(points).all()):
+        return False
+    if len(points) != 4 or not cv2.isContourConvex(points):
+        points = cv2.boxPoints(cv2.minAreaRect(points))
+    area = cv2.contourArea(points)
+    if area <= 0:
+        return False
+    visible, _ = cv2.intersectConvexConvex(points, field)
+    if visible < MIN_VISIBLE_MOLECULE_FRACTION * area:
+        return False
+    following = np.roll(points, -1, axis=0)
+    lengths = np.linalg.norm(following - points, axis=1)
+    short_edge = int(np.argmin(lengths[:2] + lengths[2:]))
+    tips = ((points + following) * .5)[short_edge::2]
+    probes = tips + AXIS_END_INSET_FRACTION * (tips[::-1] - tips)
+    return all(cv2.pointPolygonTest(field, tuple(point), False) >= 0 for point in probes)
 
 
 def bbox_pixel_bounds(

@@ -12,6 +12,8 @@ from sitetune_stm.domain.scan import Scan
 from sitetune_stm.domain.scan import ScanConfig
 from sitetune_stm.domain.values import METRES_TO_NANOMETRES, finite_float
 
+MOLECULE_CLASS_METHOD = "molecule-class-pair-v3"
+
 
 @dataclass(frozen=True)
 class ConfirmedScanConfig:
@@ -151,6 +153,9 @@ class ImageChangeOutcome(str, Enum):
 
 
 _MOLECULE_APPEARANCE = {
+    "outside_common_field": "超出共同视野",
+    "class_changed": "类别变化",
+    "class_retained": "类别相同",
     "preserved": "原有形貌保留",
     "partial_loss": "局部缺失",
     "whole_loss": "整体缺失",
@@ -161,7 +166,7 @@ _MOLECULE_APPEARANCE = {
 
 
 def molecule_pair_label(pair: dict) -> str:
-    match = {"matched": "已配对", "unmatched": "未配对", "ambiguous": "配对有歧义"}
+    match = {"excluded": "已排除", "matched": "已配对", "unmatched": "未配对", "ambiguous": "配对有歧义"}
     return (f"{match.get(pair.get('match_state'), '配对未定')} · "
             f"{_MOLECULE_APPEARANCE.get(pair.get('appearance'), '证据不足')}")
 
@@ -173,7 +178,8 @@ def molecule_pair_description(pair: dict, target: int | None) -> str:
         source += f" → 后图 {after + 1}"
     text, reason = molecule_pair_label(pair), pair.get("reason")
     before_category, after_category = pair.get("before_category"), pair.get("after_category")
-    if before_category is not None and after_category is not None and before_category != after_category:
+    if (before_category is not None and after_category is not None
+            and (before_category != after_category or pair.get("appearance") == "class_retained")):
         text += f" · 类别 {before_category} → {after_category}"
     return f"{source}：{text}" + (f" · {reason}" if reason and reason not in text else "")
 
@@ -220,8 +226,23 @@ class ComparisonResult:
         return (self.comparison_method or "").startswith("molecule-loss-")
 
     @property
+    def classification_mode(self) -> bool:
+        return self.comparison_method in ("molecule-class-pair-v1", "molecule-class-pair-v2", MOLECULE_CLASS_METHOD)
+
+    @property
+    def molecule_mode(self) -> bool:
+        return self.molecule_loss_mode or self.classification_mode
+
+    @property
     def paired_molecule_mode(self) -> bool:
-        return (self.comparison_method or "").startswith("molecule-loss-paired-")
+        return self.classification_mode or (self.comparison_method or "").startswith("molecule-loss-paired-")
+
+    def review_label(self, outcome: ResultOutcome) -> str:
+        if self.classification_mode:
+            return {ResultOutcome.TARGET_CHANGED: "仅目标分子类别变化", ResultOutcome.OTHER_CHANGED: "仅其他分子类别变化",
+                    ResultOutcome.BOTH_CHANGED: "两者类别均变化", ResultOutcome.UNCHANGED: "均未见类别变化",
+                    ResultOutcome.CHANGED: "有类别变化", ResultOutcome.UNCERTAIN: "无法判断"}[outcome]
+        return outcome.loss_label if self.paired_molecule_mode else outcome.label
 
     @property
     def molecule_pair_details(self) -> str:
@@ -241,6 +262,25 @@ class ComparisonResult:
             report = (self.scan_quality or {}).get("molecules", {})
             pairs = report.get("pairs", ())
             target = next((p for p in pairs if p["before"] == report.get("target_before")), None)
+            if self.classification_mode:
+                states = {ImageChangeOutcome.CHANGED: "类别变化", ImageChangeOutcome.UNCHANGED: "未见类别变化",
+                          ImageChangeOutcome.UNCERTAIN: "无法判断"}
+                if "field_outcome" in report and target is None:
+                    scope = {"molecule-class-pair-v2": "共同视野内完整分子",
+                             MOLECULE_CLASS_METHOD: "共同视野内可比较分子"}.get(self.comparison_method, "全视野")
+                    return f"{scope}（未指定目标）：{states[self.outcome]}"
+                result = states[self.target_change]
+                if (self.target_change is not ImageChangeOutcome.UNCERTAIN and target
+                        and target.get("before_category") and target.get("after_category")):
+                    result += f"（{target['before_category']} → {target['after_category']}）"
+                elif self.target_change is ImageChangeOutcome.UNCERTAIN and self.target_reason:
+                    result += f" · {self.target_reason}"
+                outside = states[self.outside_change]
+                if self.outside_change is ImageChangeOutcome.UNCERTAIN and self.outside_reason:
+                    outside += f" · {self.outside_reason}"
+                label = {"molecule-class-pair-v2": "其他完整入镜分子",
+                         MOLECULE_CLASS_METHOD: "其他可比较分子"}.get(self.comparison_method, "其他分子")
+                return f"目标分子：{result}\n{label}：{outside}"
             if target is None and "field_outcome" in report:
                 counts = Counter(_MOLECULE_APPEARANCE.get(p.get("appearance"), "证据不足") for p in pairs)
                 details = "、".join(f"{label} {count}" for label, count in counts.items())

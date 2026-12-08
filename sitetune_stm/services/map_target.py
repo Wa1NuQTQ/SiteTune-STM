@@ -9,7 +9,7 @@ import numpy as np
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan, ScanConfig
 from sitetune_stm.science.scan_stability import compare_scan_stability
-from sitetune_stm.science.pose_target import oriented_axis
+from sitetune_stm.science.pose_target import arm_placement, oriented_axis
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,24 @@ class MapTarget:
     bbox: BoundingBox
     # Keep the detected molecule's rectangle independent of the return-to-site matching radius.
     obb_corners_px: tuple[tuple[float, float], ...] = ()
+
+
+def closest_placement(candidates, offset_nm):
+    """Choose the feasible signed-offset site nearest the center of this local scan (nm)."""
+    best = None
+    best_rank = (math.inf, math.inf)
+    for target in candidates:
+        cfg = target.config
+        placement = arm_placement(cfg, target, offset_nm)
+        if placement is None:
+            continue
+        point, _, _ = placement
+        dx_nm = (point.u - (cfg.pixels_x - 1) / 2) * cfg.size_x_nm / (cfg.pixels_x - 1)
+        dy_nm = (point.v - (cfg.pixels_y - 1) / 2) * cfg.size_y_nm / (cfg.pixels_y - 1)
+        rank = (math.hypot(dx_nm, dy_nm), -target.score)
+        if rank < best_rank:
+            best, best_rank = (target, point), rank
+    return best
 
 
 def same_arm(source: Scan, fresh: Scan, planned: MapTarget, candidates):
