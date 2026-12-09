@@ -466,9 +466,8 @@ class Scan:
         fwd_line_time   : forward time per line
         bwd_line_time   : backward time per line
         const_param     : defines which speed parameter to keep constant
-                          0: No change (leave setting as is)
-                          1: keeps linear speed constant
-                          2: keeps time per line constant
+                          0: keeps linear speed constant
+                          1: keeps time per line constant
         speed_ratio     : defines the backward tip speed relative to the
                           forward tip speed
 

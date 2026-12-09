@@ -7,6 +7,9 @@ import numpy as np
 
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL
 from sitetune_stm.domain.workpoint import compare_imaging_workpoints
+from sitetune_stm.science.corral_neighbor import explain_neighbor_gain
+from sitetune_stm.science.corral_registration import register_corral_translation
+from sitetune_stm.science.corral_tracking import track_retained_bridge
 from sitetune_stm.science.leveling import subtract_plane
 from sitetune_stm.science.scan_stability import scanline_artifact_mask
 
@@ -28,7 +31,10 @@ def _frame(scan):
         return None
     span = float(high-low)
     image = ((image-low)/span).astype(np.float32)
-    return cv2.GaussianBlur(image, (0, 0), .8), valid, span
+    weights = cv2.GaussianBlur(valid.astype(np.float32), (0, 0), .8)
+    smoothed = cv2.GaussianBlur(np.where(valid, image, np.float32(0)), (0, 0), .8)
+    np.divide(smoothed, weights, out=smoothed, where=weights > 0)
+    return smoothed, valid, span
 
 
 def _longest_run(mask):
@@ -37,14 +43,42 @@ def _longest_run(mask):
     return int(np.max(ends-starts+1, initial=0))
 
 
+def observed_ridge_at_pickup(scan, point, corners):
+    """Check the actual detector-derived retry point on the measured post-frame Z."""
+    frame = _frame(scan)
+    if frame is None:
+        return False
+    image, valid, _ = frame
+    quad = np.asarray(corners)
+    edges = np.roll(quad, -1, axis=0) - quad
+    lengths = np.linalg.norm(edges, axis=1)
+    axis = edges[lengths.argmax()] / lengths.max()
+    normal = np.array((-axis[1], axis[0]))
+    pickup = np.array((point.u, point.v))
+    # Sample both flanks at the same longitudinal position as the command point.
+    ridge = quad.mean(axis=0) + axis * ((pickup-quad.mean(axis=0)) @ axis)
+    width = lengths.min()
+    centers = np.stack([pickup, ridge, ridge-.65*width*normal, ridge+.65*width*normal])
+    offsets = np.stack(np.meshgrid([-1., 0., 1.], [-1., 0., 1.]), axis=-1).reshape(9, 2)
+    coordinates = (centers[:, None] + offsets).astype(np.float32)
+    if np.any(cv2.remap(valid.astype(np.float32), coordinates, None, cv2.INTER_LINEAR) < .9999):
+        return False
+    z = np.median(cv2.remap(image, coordinates, None, cv2.INTER_LINEAR), axis=1)
+    background = float(np.mean(z[2:]))
+    return z[0]-background >= max(.12, .65*(z[1]-background))
+
+
 class CorralVacancy:
     """Compare a narrow height profile along the original molecular axis."""
 
-    METHOD = "axial-z-vacancy-v1"
+    METHOD = "axial-z-vacancy-registered-v5"
 
-    def __init__(self, before, after, tolerance_px=5.):
+    def __init__(self, before, after, tolerance_px=5., *, detect=None):
         self.reason = ""
-        self.tolerance_px = float(tolerance_px)
+        self.registration = None
+        self._scans = (before, after)
+        self._detect = detect
+        self._detections = {}
         workpoint = compare_imaging_workpoints(before.workpoint, after.workpoint)
         self.workpoint_status = workpoint["status"]
         if before.config != after.config:
@@ -53,7 +87,8 @@ class CorralVacancy:
         if self.workpoint_status in {"mismatch", "feedback_inactive"}:
             self.reason = "前后图的成像工作点或反馈状态不一致"
             return
-        if not math.isfinite(self.tolerance_px) or self.tolerance_px < 0:
+        tolerance_px = float(tolerance_px)
+        if not math.isfinite(tolerance_px) or tolerance_px < 0:
             raise ValueError("空位检查的允许位移必须是非负有限值")
         first, second = _frame(before), _frame(after)
         if first is None or second is None:
@@ -64,11 +99,51 @@ class CorralVacancy:
         cfg = before.config
         self.pixel_nm = np.array([cfg.size_x_nm/(cfg.pixels_x-1), cfg.size_y_nm/(cfg.pixels_y-1)])
 
+    def molecules(self, frame):
+        """Cache original-coordinate detections for the local and final checks."""
+        if frame not in self._detections:
+            self._detections[frame] = tuple(self._detect(self._scans[frame])) if self._detect else ()
+        return self._detections[frame]
+
+    def register(self, targets, *, occupancy_outline=None):
+        """Fit the background once for this pair and sample the post image on the pre grid."""
+        if self.reason or self.registration is not None:
+            return
+        excluded = np.zeros(self.before.shape, dtype=np.uint8)
+        self._targets = tuple(targets)
+        for target in self._targets:
+            quad = np.asarray(target.corners, dtype=float)
+            if quad.shape != (4, 2) or not np.isfinite(quad).all():
+                self.reason = "目标坐标无效"
+                return
+            center = quad.mean(axis=0)
+            # Omit the bridge and its immediate surroundings from the registration evidence.
+            quad = center + 1.6 * (quad - center)
+            cv2.fillConvexPoly(excluded, np.rint(quad).astype(np.int32), 1)
+        if occupancy_outline is not None:
+            # Several rods may already have been removed from the same ring.
+            cv2.fillPoly(excluded, [np.rint(occupancy_outline).astype(np.int32)], 1)
+        self.registration = register_corral_translation(
+            self.before, self.after, before_valid=self.before_valid,
+            after_valid=self.after_valid, excluded_before=excluded.astype(bool))
+        if not self.registration["verified"]:
+            self.reason = self.registration["reason"]
+            return
+        dx, dy = self.registration["shift_px"]
+        # For pre(x,y), read post(x+dx,y+dy). Require every interpolation contributor to be valid.
+        matrix = np.float64([[1, 0, dx], [0, 1, dy]])
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        size = (self.before.shape[1], self.before.shape[0])
+        self.after = cv2.warpAffine(self.after, matrix, size, flags=flags)
+        coverage = cv2.warpAffine(self.after_valid.astype(np.float32), matrix, size, flags=flags)
+        self.after_valid = coverage >= .9999
+
     def _result(self, decision, reason, **evidence):
         return {"decision": decision, "reason": reason, "method": self.METHOD,
-                "workpoint_status": self.workpoint_status, **evidence}
+                "workpoint_status": self.workpoint_status, "registration": self.registration, **evidence}
 
-    def check(self, molecule, point=None):
+    def check(self, molecule, point=None, *, track_present=False, occupancy_outline=None):
+        self.register((molecule,), occupancy_outline=occupancy_outline)
         if self.reason:
             return self._result("uncertain", self.reason)
         center = np.asarray(molecule.center, dtype=float)
@@ -77,6 +152,12 @@ class CorralVacancy:
         pickup = center if point is None else np.array((point.u, point.v), dtype=float)
         if not all(np.isfinite(p).all() for p in (center, ends, corners, pickup)):
             return self._result("uncertain", "目标坐标无效")
+        shift = np.asarray(self.registration["shift_px"])
+        height, width = self.before.shape
+        limits = np.array([width-1, height-1])
+        corners_after = corners + shift
+        if not all(np.all((quad >= 0) & (quad <= limits)) for quad in (corners, corners_after)):
+            return self._result("uncertain", "平移校正后，目标未完整落在前后图的共同视野内")
         axis = ends[1] - ends[0]
         half_length = float(np.linalg.norm(axis)/2)
         if half_length < 4:
@@ -93,14 +174,12 @@ class CorralVacancy:
         if abs(cross_offset) > half_width:
             return self._result("uncertain", "实际落点偏离目标长轴")
         center = center + cross_offset*normal
-        # Bound tolerance by geometry. A search spanning the next molecule
-        # cannot establish whether the selected bridge is still present.
-        if self.tolerance_px > .4 * half_length:
-            return self._result("uncertain", "允许位移相对分子长度过大，无法核对原位")
-        margin = math.ceil(self.tolerance_px)
-        radius = math.ceil(max(1.7*half_length, 2.4*half_width) + margin)
+        # Only the residual registration error matters at the matched site.
+        margin = math.ceil(self.registration["uncertainty_px"])
+        if margin > .4 * half_length:
+            return self._result("uncertain", "背景配准的剩余误差相对分子长度过大，无法核对原位")
+        radius = math.ceil(math.hypot(1.55*half_length, 2.15*half_width) + margin)
         cx, cy = center
-        height, width = self.before.shape
         x0, x1 = max(0, math.floor(cx)-radius), min(width, math.ceil(cx)+radius+1)
         y0, y1 = max(0, math.floor(cy)-radius), min(height, math.ceil(cy)+radius+1)
         if not (x0 <= cx < x1 and y0 <= cy < y1):
@@ -160,29 +239,75 @@ class CorralVacancy:
         step_nm = float(along[1]-along[0]) * scale_nm
         evidence = {
             "target_center_px": center.tolist(), "pickup_px": pickup.tolist(),
+            "target_corners_after_px": corners_after.tolist(),
             "drift_margin_px": margin, "retained_fraction": float(kept.sum()/bright.sum()),
             "drop_length_nm": run * step_nm,
             "distance_nm": ((along-axial_offset)*scale_nm).tolist(),
             "relative_z_before": [float(z*self.before_span) if valid else None for z, valid in zip(previous, measured)],
             "relative_z_after": [float(z*self.before_span) if valid else None for z, valid in zip(current, measured)],
         }
-        if kept.sum() >= .85*bright.sum():
-            if point is not None:
-                lost_end = measured & pickup_near & (previous-current >= .45*contrast)
-                if (not pickup_near_molecule or not pickup_near.any() or measured[pickup_near].mean() < .85
-                        or _longest_run(lost_end)*step_nm >= .10):
-                    return self._result("uncertain", "分子中段仍在，但实际落点附近需要复核", **evidence)
+        retained = kept.sum() >= .85*bright.sum()
+        present = retained
+        if retained and point is not None:
+            if not pickup_near_molecule or not pickup_near.any() or measured[pickup_near].mean() < .85:
+                return self._result("uncertain", "分子中段仍在，但实际落点附近需要复核", **evidence)
+            lost_end = measured & pickup_near & (previous-current >= .45*contrast)
+            present = _longest_run(lost_end)*step_nm < .10
+        if present and not track_present:
             return self._result("present", "目标原位的分子中段仍然可见", **evidence)
         if run < .65*middle.sum():
-            return self._result("uncertain", "中段没有足够长的连续降高", **evidence)
+            # The shaft may have shifted away from the original pickup. A fitted ridge is
+            # only a candidate until another stable scan and current-frame detection agree.
+            if (point is not None and self.workpoint_status == "matched" and run == 0
+                    and kept.sum() >= .50*bright.sum() and pickup_near_molecule
+                    and pickup_near.any() and measured[pickup_near].all()):
+                tracked = track_retained_bridge(
+                    self.before, self.after * (self.after_span/self.before_span),
+                    self.before_valid, self.after_valid, molecule, pickup, self.pixel_nm)
+                if tracked is not None:
+                    tracked["post_corners_px"] = (np.asarray(tracked["aligned_corners_px"]) + shift).tolist()
+                    tracked["post_pickup_px"] = (np.asarray(tracked["tracked_pickup_px"]) + shift).tolist()
+                    return self._result("uncertain", "复扫显示完整亮脊偏离原落点，待核对同一分子及所选端",
+                                        retained_bridge=tracked, **evidence)
+            reason = "分子中段仍在，但实际落点附近需要复核" if retained else "中段没有足够长的连续降高"
+            return self._result("uncertain", reason, **evidence)
 
         # Resolved new height near the former bridge can be redeposited or
         # displaced material. Do not equate an empty original site with removal.
         nearby = (np.abs(u) <= 1.55) & (np.abs(v) <= 2.15) & safe
         gain = nearby & (new - cv2.dilate(old, kernel) >= max(.35*contrast, .12))
-        _, _, stats, _ = cv2.connectedComponentsWithStats(gain.astype(np.uint8), connectivity=8)
-        gain_area = int(np.max(stats[1:, cv2.CC_STAT_AREA], initial=0))
-        evidence["nearby_gain_px"] = gain_area
-        if gain_area >= max(6, .18 * int(middle.sum())*len(across)):
-            return self._result("paused", "目标原位变暗，但附近出现新的亮结构", **evidence)
+        if occupancy_outline is not None:
+            # Both images are now on the pre-scan grid. A brightening outside
+            # the protected wall cannot fill a vacancy in its interior.
+            interior = np.zeros(gain.shape, dtype=np.uint8)
+            polygon = np.asarray(occupancy_outline) - (x0, y0)
+            cv2.fillPoly(interior, [np.rint(polygon).astype(np.int32)], 1)
+            gain &= interior.astype(bool)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(gain.astype(np.uint8), connectivity=8)
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        threshold = max(6, math.ceil(.18 * int(middle.sum()) * len(across)))
+        significant = np.flatnonzero(areas >= threshold)
+        evidence.update(nearby_gain_px=int(np.max(areas, initial=0)), nearby_gain_threshold_px=threshold)
+        rotations = []
+        if significant.size:
+            before_molecules = self.molecules(0)
+            after_molecules = self.molecules(1)
+            valid_full = self.before_valid & self.after_valid
+            for index in significant:
+                rotation = None
+                if before_molecules and after_molecules:
+                    rotation = explain_neighbor_gain(
+                        self.before, self.after, valid_full, before_molecules, after_molecules,
+                        shift, molecule, self._targets, labels == index + 1, (x0, y0), margin,
+                    )
+                if rotation is None:
+                    evidence.update(neighbor_rotations=rotations, unexplained_gain_px=int(areas[index]))
+                    return self._result("paused", "目标原位变暗，附近新增亮结构无法归属于已识别邻居的转动，请复核", **evidence)
+                rotations.append(rotation)
+            evidence["neighbor_rotations"] = rotations
+        neighborhood_area = (2*1.55*half_length) * (2*2.15*half_width)
+        if np.count_nonzero(nearby) < .85 * neighborhood_area:
+            return self._result("uncertain", "目标原位变暗，但共同视野内可核对的邻域不足", **evidence)
+        if rotations:
+            return self._result("removed", "目标中段已降至背景，邻近增亮与已配对邻居的转动相符，确认原位空缺", **evidence)
         return self._result("removed", "沿分子朝向的高度连续降到邻近背景，确认原位空缺", **evidence)

@@ -12,6 +12,7 @@ import zarr
 
 from sitetune_stm.data.repositories.scans import ScanRepository
 from sitetune_stm.domain.scan import ScanConfig, ScanRole
+from sitetune_stm.science.scan_grid import is_molecule_annotation_config
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,12 @@ class MapFrame:
     display_center_nm: tuple[float, float] | None = None
     tile_id: str | None = None
     acquired: bool = False
+
+    @property
+    def annotation_scan_id(self) -> str | None:
+        if self.tile_scan_id or (self.kind == "overview" and is_molecule_annotation_config(self.config)):
+            return self.scan_id
+        return None
 
     @property
     def display_config(self) -> ScanConfig:
@@ -258,7 +265,8 @@ class SampleMapService:
             map_id, kind = context.get("map_acquisition_id"), context.get("sample_map_kind")
             records = before_records.get(scan_id, ())
             anchor = scan_id
-            if role is ScanRole.INITIAL and map_id and kind in {"overview", "local"}:
+            if (map_id and (role is ScanRole.INITIAL and kind in {"overview", "local"}
+                            or role is ScanRole.APPLICATION and kind == "local")):
                 key = f"map:{map_id}"
                 label = context.get("display_group") or f"样本地图 · {at_label}"
                 if kind == "overview":

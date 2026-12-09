@@ -7,7 +7,8 @@ from sitetune_stm.domain.bias_spectroscopy import NativeIVConfig
 from sitetune_stm.domain.scan import ScanConfig
 from sitetune_stm.domain.tip_recovery import TipRecoveryPlan
 from sitetune_stm.domain.workpoint import ManipulationWorkpoints
-from sitetune_stm.services.scan_service import ScanService
+from sitetune_stm.science.scan_grid import GRID_SIDE_M
+from sitetune_stm.services.scan_service import ScanService, iv_frame_duration_s
 
 
 def _same_frame(actual: ScanConfig, expected: ScanConfig) -> bool:
@@ -32,8 +33,34 @@ class MapRunAuthorization:
     workpoints: ManipulationWorkpoints | None
     recovery: TipRecoveryPlan | None
     stability_tolerance_px: float
+    overview: ScanConfig | None = None
+    _region_planned: bool = field(init=False, default=False)
     _active_cell: int = field(init=False, default=0)
     _frame_numbers: dict[tuple[int, str], int] = field(init=False, default_factory=dict)
+
+    def install_frames(self, frames: tuple[ScanConfig, ...]) -> None:
+        """Authorize the derived 7 nm cells inside this Start's frozen region."""
+        if self.overview is None or self.frames or self._region_planned:
+            raise ValueError("本次区域的局部格计划已确定，不能替换")
+        frames = tuple(frames)
+        centers = set()
+        for frame in frames:
+            if (any(not math.isclose(size, GRID_SIDE_M, rel_tol=1e-6, abs_tol=1e-15)
+                    for size in (frame.size_x, frame.size_y))
+                    or (frame.pixels_x, frame.pixels_y, frame.channels, frame.direction) != (
+                        self.overview.pixels_x, self.overview.pixels_y,
+                        self.overview.channels, self.overview.direction)
+                    or not _inside(self.overview, frame.center_x - frame.size_x / 2,
+                                   frame.center_y - frame.size_y / 2)
+                    or not _inside(self.overview, frame.center_x + frame.size_x / 2,
+                                   frame.center_y + frame.size_y / 2)):
+                raise ValueError("局部格的范围或采样超出本次设定区域")
+            center = (round(frame.center_x * 1e12), round(frame.center_y * 1e12))
+            if center in centers:
+                raise ValueError("本次区域包含重复局部格")
+            centers.add(center)
+        self.frames = frames
+        self._region_planned = True
 
     def select_cell(self, index: int) -> None:
         if not 0 <= index < len(self.frames):
@@ -41,12 +68,20 @@ class MapRunAuthorization:
         self._active_cell = index
 
     def check(self, action: str, payload: dict) -> None:
-        frame = self.frames[self._active_cell]
+        if action == "overview_scan":
+            if self.overview is None or self._region_planned:
+                raise ValueError("概览扫描超出本次启动计划")
+            self._check_scan(action, payload, self.overview)
+            return
+        frame = self.frames[self._active_cell] if self.frames else self.overview
+        if frame is None or (not self.frames and action not in {
+                "set_workpoint", "open_native_iv_module", "configure_native_iv"}):
+            raise ValueError("尚未确定本次区域的局部格计划")
         if action in {"wide_scan", "rescan", "tip_baseline_scan"}:
             self._check_scan(action, payload, frame)
         elif action in {"tip_recovery_move", "tip_condition", "tip_verification_scan"}:
             self._check_recovery(action, payload, frame)
-        elif action in {"configure_native_iv", "native_start"}:
+        elif action in {"open_native_iv_module", "configure_native_iv", "native_start"}:
             if payload["config"] != self.iv_config:
                 raise ValueError("I–V 参数超出本次启动计划，已停止队列")
         elif action == "move_tip":
@@ -73,7 +108,9 @@ class MapRunAuthorization:
             raise ValueError(f"未知设备操作：{action}")
 
     def _check_scan(self, action: str, payload: dict, frame: ScanConfig) -> None:
-        limit = ScanService.STABILITY_MAX_FRAMES
+        if payload.get("frame_duration_s") != iv_frame_duration_s(frame):
+            raise ValueError("单帧扫描用时超出本次 I–V 计划")
+        limit = ScanService.POST_MAX_FRAMES if action == "rescan" else ScanService.STABILITY_MAX_FRAMES
         number = payload.get("frame_number")
         if action == "tip_baseline_scan" and self.recovery is None:
             raise ValueError("修针后基准扫描未纳入本次计划")

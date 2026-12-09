@@ -71,7 +71,8 @@ def fit(root: Path):
     if updates < job["min_updates"] or not trainer.last.is_file():
         raise RuntimeError("YOLO 训练没有完成所设优化步数或生成最终权重。")
     meta = {"format": _CATEGORY_FORMAT, "classes": classes, "padding": job["padding"], "optimizer_updates": updates,
-            "epochs": epochs, "training_views": job["views"], "input_pixels": _INPUT}
+            "epochs": epochs, "training_views": job["views"], "input_pixels": _INPUT,
+            "corral_full_frame": job.get("corral_full_frame", False)}
     result = root / "molecule_obb.pt"
     if not strip_optimizer(trainer.last, str(result), updates={"sitetune_obb": meta}):
         raise ValueError("无法保存 YOLO 分子模型。")

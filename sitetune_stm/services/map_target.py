@@ -25,22 +25,25 @@ class MapTarget:
     obb_corners_px: tuple[tuple[float, float], ...] = ()
 
 
+def placement_rank(target, offset_nm):
+    """Rank by signed-offset site distance in nm, then confidence; infeasible sites sort last."""
+    cfg = target.config
+    placement = arm_placement(cfg, target, offset_nm)
+    if placement is None:
+        return (math.inf, -target.score)
+    point, _, _ = placement
+    dx_nm = (point.u - (cfg.pixels_x - 1) / 2) * cfg.size_x_nm / (cfg.pixels_x - 1)
+    dy_nm = (point.v - (cfg.pixels_y - 1) / 2) * cfg.size_y_nm / (cfg.pixels_y - 1)
+    return (math.hypot(dx_nm, dy_nm), -target.score)
+
+
 def closest_placement(candidates, offset_nm):
     """Choose the feasible signed-offset site nearest the center of this local scan (nm)."""
-    best = None
-    best_rank = (math.inf, math.inf)
-    for target in candidates:
-        cfg = target.config
-        placement = arm_placement(cfg, target, offset_nm)
-        if placement is None:
-            continue
-        point, _, _ = placement
-        dx_nm = (point.u - (cfg.pixels_x - 1) / 2) * cfg.size_x_nm / (cfg.pixels_x - 1)
-        dy_nm = (point.v - (cfg.pixels_y - 1) / 2) * cfg.size_y_nm / (cfg.pixels_y - 1)
-        rank = (math.hypot(dx_nm, dy_nm), -target.score)
-        if rank < best_rank:
-            best, best_rank = (target, point), rank
-    return best
+    target = min(candidates, key=lambda item: placement_rank(item, offset_nm), default=None)
+    if target is None:
+        return None
+    placement = arm_placement(target.config, target, offset_nm)
+    return (target, placement[0]) if placement is not None else None
 
 
 def same_arm(source: Scan, fresh: Scan, planned: MapTarget, candidates):

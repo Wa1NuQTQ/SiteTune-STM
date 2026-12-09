@@ -41,7 +41,7 @@ from sitetune_stm.domain.iv_sweep import (
     PreparedIVBatch,
 )
 from sitetune_stm.domain.workpoint import ManipulationWorkpoints, Workpoint
-from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan, ScanConfig
+from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan, ScanConfig
 from sitetune_stm.domain.tip_recovery import TipRecoveryPlan
 from sitetune_stm.science.coordinates import stm_to_pixel
 from sitetune_stm.services.experiment_service import ExperimentService, MapTarget
@@ -192,7 +192,10 @@ class ManipulationPage(QWidget):
         self.canvas.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        scan_layout.addWidget(self.canvas, 1)
+        scan_content = QHBoxLayout()
+        scan_content.addWidget(self.canvas, 1)
+        scan_content.addWidget(self.region_group, alignment=Qt.AlignmentFlag.AlignTop)
+        scan_layout.addLayout(scan_content, 1)
         self.preview_tabs.addWidget(self.scan_panel)
         self.selection_panel, self.selection_summary, self.selection_canvas = self._add_image_stage(
             "等待识别分子", "manipulation_detections")
@@ -266,6 +269,8 @@ class ManipulationPage(QWidget):
             return self._planning_map is not None
         if self.browsing_archive:
             return key in self.archive_steps.available
+        if key == "scan" and not self._running:
+            return True
         return key in self._stages and self._stages[key][1] in self._available_stages
 
     def select_section(self, key: str) -> None:
@@ -300,7 +305,7 @@ class ManipulationPage(QWidget):
         self._map_pinned = False
         self.follow_live_button.hide()
         self._leave_archive()
-        panel = self._active_stage_panel or self._planning_map
+        panel = (self._active_stage_panel or self.scan_panel) if self._running else self.scan_panel
         if panel is not None:
             self.preview_tabs.setCurrentWidget(panel)
         self.navigation_changed.emit()
@@ -316,7 +321,8 @@ class ManipulationPage(QWidget):
             return
         token = self._archive_request = object()
         self.archive_steps.reset("正在读取操纵记录…")
-        self.archive_steps.to_live.setVisible(self._running)
+        self.archive_steps.to_live.setVisible(True)
+        self.archive_steps.to_live.setText("返回实时实验" if self._running else "设置新实验")
         self.workspace.setCurrentWidget(self.archive_steps)
         self.navigation_changed.emit()
 
@@ -349,7 +355,7 @@ class ManipulationPage(QWidget):
     def attach_planning_map(self, map_page: QWidget) -> None:
         self._planning_map = map_page
         self.preview_tabs.addWidget(map_page)
-        self._show_planning_map()
+        self.select_section("scan")
 
     def _show_planning_map(self) -> None:
         if self._planning_map is not None:
@@ -403,11 +409,13 @@ class ManipulationPage(QWidget):
         settings_layout.addWidget(done, alignment=Qt.AlignmentFlag.AlignRight)
         self.settings_button = QPushButton("实验设置…")
         self.settings_button.clicked.connect(self.settings_dialog.open)
+        self.region_group = self._build_region_group()
         self.iv_parameters = IVParameters()
         self._add_settings_tab("I–V", self.iv_parameters)
         self._add_settings_tab("工作点", self._build_workpoint_group())
         self._add_settings_tab("针尖恢复", self._build_tip_recovery_group())
         self._configuration_inputs = (
+            self.region_center_x, self.region_center_y, self.region_width, self.region_height,
             self.center_offset, self.iv_tip_lift, self.target_category, self.stability_tolerance,
             self.tip_recovery_enabled, *self._tip_recovery_fields,
             *(widget for pair in self._workpoint_inputs.values() for widget in pair),
@@ -461,19 +469,45 @@ class ManipulationPage(QWidget):
             recovery.validate_frames(frames)
         return config, workpoints, recovery
 
+    def _build_region_group(self) -> QGroupBox:
+        group = QGroupBox("扫描区域")
+        group.setMaximumWidth(280)
+        form = QFormLayout(group)
+        for name, label, initial, minimum in (
+            ("region_center_x", "中心 X", 0., -1_000_000.),
+            ("region_center_y", "中心 Y", 0., -1_000_000.),
+            ("region_width", "宽度", 21., 7.),
+            ("region_height", "高度", 21., 7.),
+        ):
+            field = CompactDoubleSpinBox()
+            field.setObjectName(name)
+            field.setDecimals(3)
+            field.setRange(minimum, 1_000_000.)
+            field.setSuffix(" nm")
+            field.setValue(initial)
+            field.setKeyboardTracking(False)
+            setattr(self, name, field)
+            form.addRow(label, field)
+        return group
+
+    def read_region_config(self) -> ScanConfig:
+        return ScanConfig.from_nanometres(
+            self.region_center_x.value(), self.region_center_y.value(),
+            self.region_width.value(), self.region_height.value(), MAP_PIXELS, MAP_PIXELS,
+            (ANALYSIS_CHANNEL, "Current"))
+
     def _start_blocker(self) -> str:
         if self._tip_recipe_reading:
             return "正在读取针尖配方"
         if self._device_busy:
             return "请等待当前任务完成"
         try:
-            self._read_plan_parameters(tuple(target.config for target in self._map_queue))
+            region = self.read_region_config()
+            self._read_plan_parameters((region,))
         except (TypeError, ValueError) as error:
             return f"参数待完善：{error}"
         if not self._model_ready or self.experiment_service is None:
             return "请先在「分子标注与训练」训练模型"
-        if not self._map_queue:
-            return "请在地图中选入可施压的实扫格"
         if not self._connected:
             return "连接 STM 后可开始实验"
         return ""
@@ -774,8 +808,7 @@ class ManipulationPage(QWidget):
         self._current_cell = ""
         self.step_label.setText("待开始")
         self.step_changed.emit("待开始")
-        if self._planning_map is not None:
-            self.preview_tabs.setCurrentWidget(self._planning_map)
+        self.preview_tabs.setCurrentWidget(self.scan_panel)
         self.navigation_changed.emit()
 
     def _reset_cell_views(self, *, keep_judgment: bool = False) -> None:
@@ -835,7 +868,8 @@ class ManipulationPage(QWidget):
         return self.iv_parameters.config()
 
     def _update_enabled(self, *_args) -> None:
-        self.archive_steps.to_live.setVisible(self._running)
+        self.archive_steps.to_live.setVisible(True)
+        self.archive_steps.to_live.setText("返回实时实验" if self._running else "设置新实验")
         self.follow_live_button.setVisible(self.map_pinned)
         editable = not self._device_busy and not self._running and not self._tip_recipe_reading
         self.review_button.setEnabled(editable or (self._running and self._review_batch_id is not None))
@@ -849,6 +883,7 @@ class ManipulationPage(QWidget):
         for widget in (self.center_offset, self.offset_label, self.settings_button):
             widget.setVisible(not self._running)
         self.settings_button.setEnabled(editable)
+        self.region_group.setVisible(not self._running)
         self.step_label.setVisible(self._running)
         for widget in self._tip_recovery_fields:
             widget.setEnabled(editable and self.tip_recovery_enabled.isChecked())
@@ -874,6 +909,9 @@ class ManipulationPage(QWidget):
             comparison = self.experiment_service.comparison_service
             if comparison.compares_molecules and not comparison.supports_class_comparison:
                 plan_note = "自动比较需要同时识别 1、2 类的模型。本次可采集，变化结果需人工判断。"
+        if not plan_note:
+            region = self.read_region_config()
+            plan_note = f"区域 {region.size_x_nm:g} × {region.size_y_nm:g} nm · 只扫描分子组装区内的 7 × 7 nm 局部格"
         self.plan_summary.setText(plan_note)
         self.plan_summary.setVisible(bool(plan_note))
         self.start_button.setToolTip(blocker)
@@ -909,8 +947,14 @@ class ManipulationPage(QWidget):
         if kind == "map_cell":
             self._reset_stage_views()
             self._current_cell = f"格 {data['tile_id']}（{data['index'] + 1}/{data['total']}）"
-            self.cell_started.emit(data["scan_id"])
+            if data["scan_id"]:
+                self.cell_started.emit(data["scan_id"])
             self._enter_stage(self.scan_panel)
+        elif kind == "overview_ready":
+            self.result_summary.setText(f"概览筛选完成 · {len(data['tiles'])} 个 7 × 7 nm 局部格符合组装覆盖条件")
+            if self._planning_map is not None:
+                self._planning_map.follow_acquisition(f"map:{data['map_acquisition_id']}")
+                self._planning_map.invalidate()
         elif kind == "map_skip":
             self.result_summary.setText(f"{self._current_cell} · 已跳过 · {data['reason']}")
         elif kind == "post_start":
@@ -957,11 +1001,12 @@ class ManipulationPage(QWidget):
             self._enter_stage(self.scan_panel)
             grid = data.get("grid_context") or {}
             number = data["frame_number"]
-            if number == 1 and grid.get("cell_number", 1) == 1:
+            if number == 1:
                 self._clear_scan_preview()
             self._frame_id = frame_id
             self._partial_image = None
-            cell = f"位置 {grid.get('position_number', 1)} · 格 {grid['cell_number']} · " if grid else ""
+            cell = (f"格 {grid.get('tile_id', grid.get('cell_number'))} · "
+                    if grid.get("cell_number") is not None else "区域概览 · ")
             direction = "向上" if data["direction"] == "up" else "向下"
             self._frame_title = f"{cell}第 {number} 帧 · {direction}扫描"
             self._show_scan_preview(len(self._scan_previews))
@@ -976,6 +1021,8 @@ class ManipulationPage(QWidget):
                 self._partial_image = None
                 self._scan_previews.append(_ScanPreview(self._frame_title + " · 已完成", scan))
                 self._show_scan_preview(self._scan_preview_index)
+                if self._planning_map is not None:
+                    self._planning_map.invalidate()
 
     def _show_detections(self, data) -> None:
         scan = data["scan"]
@@ -1074,12 +1121,10 @@ class ManipulationPage(QWidget):
             self._update_enabled()
             return
         try:
-            queue = self._map_queue
-            config = queue[0].config
+            region = self.read_region_config()
             category = self.target_category.currentText() or "分子"
             offset_nm = self.current_offset_nm
-            planned_frames = tuple(target.config for target in queue)
-            iv_config, workpoints, tip_recovery = self._read_plan_parameters(planned_frames)
+            iv_config, workpoints, tip_recovery = self._read_plan_parameters((region,))
             stability_tolerance_px = self.stability_tolerance.value()
             self._store_point_settings()
         except Exception as error:
@@ -1106,10 +1151,11 @@ class ManipulationPage(QWidget):
         self.result_summary.style().unpolish(self.result_summary)
         self.result_summary.style().polish(self.result_summary)
         self.result_summary.setToolTip("")
-        _logger.info("启动自动操纵：%d 格；类别=%s；扫描=%s；I–V=%s；工作点=%s",
-                     len(queue), category, config, iv_config, workpoints)
+        _logger.info("启动区域自动操纵：类别=%s；区域=%s；I–V=%s；工作点=%s",
+                     category, region, iv_config, workpoints)
 
-        authorization = MapRunAuthorization(planned_frames, iv_config, workpoints, tip_recovery, stability_tolerance_px)
+        authorization = MapRunAuthorization((), iv_config, workpoints, tip_recovery,
+                                            stability_tolerance_px, overview=region)
 
         def confirm_operation(action: str, payload: dict) -> bool:
             # Permission belongs only to this explicit Start. A cancelled,
@@ -1127,10 +1173,13 @@ class ManipulationPage(QWidget):
             self.stage_update.emit(run_token, experiment_service, kind, payload)
 
         def run_queue():
-            return experiment_service.run_map_queue(
-                queue, category, iv_config, offset_nm=offset_nm, operator_confirmed=True,
+            if self._stop_requested:
+                raise ExperimentCancelled("本轮区域实验已停止")
+            return experiment_service.run_region_experiment(
+                region, category, iv_config, offset_nm=offset_nm, operator_confirmed=True,
                 workpoints=workpoints, stability_tolerance_px=stability_tolerance_px, tip_recovery=tip_recovery,
-                confirm_operation=confirm_operation, cell_started=authorization.select_cell, stage_ready=stage_ready,
+                confirm_operation=confirm_operation, cells_ready=authorization.install_frames,
+                cell_started=authorization.select_cell, stage_ready=stage_ready,
                 progress=lambda progress: stage_ready("progress", progress),
                 target_ready=lambda target: stage_ready("target", target),
                 point_ready=lambda record: self.point_ready_signal.emit(run_token, experiment_service, record),
@@ -1185,8 +1234,8 @@ class ManipulationPage(QWidget):
             )
         if action == "open_native_iv_module":
             return "确认打开原生谱测模块", "打开 Nanonis Bias Spectroscopy 窗口，不启动谱测。"
-        if action in {"wide_scan", "rescan", "tip_baseline_scan"}:
-            titles = {"wide_scan": "施压前稳定扫描", "tip_baseline_scan": "修针后基准扫描",
+        if action in {"overview_scan", "wide_scan", "rescan", "tip_baseline_scan"}:
+            titles = {"overview_scan": "区域概览扫描", "wide_scan": "施压前稳定扫描", "tip_baseline_scan": "修针后基准扫描",
                       "rescan": f"操纵后复扫 · 第 {payload.get('post_attempt', 1)} 帧"}
             config = align_scan_config(payload["config"])
             direction = {"up": "下→上", "down": "上→下"}[payload["scan_direction"]]
@@ -1450,7 +1499,8 @@ class ManipulationPage(QWidget):
             self.iv_batch_saved.emit(result)
         else:
             self.result_summary.setText(f"已完成 · {grid_summary}图像与格子记录已保存" if result.grid_cells
-                                       else "本视野未识别所选类别，已保存扫描图像，未执行操纵。")
+                                       else self._last_progress.removeprefix("判断 · ")
+                                       or "本轮区域未产生可操纵目标，扫描图像已保存。")
             self.iv_records_changed.emit()
         self._update_enabled()
 

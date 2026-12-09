@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from sitetune_stm.ai.corral_training import training_crops
+from sitetune_stm.ai.corral_training import training_views
 from sitetune_stm.config import application_root
 from sitetune_stm.data.molecule_masks import MaskStore
 from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, RectangleMark, RectangleStore, training_selection
@@ -26,6 +26,7 @@ from sitetune_stm.data.pose_store import PoseStore
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan
 from sitetune_stm.science.corral import SOURCE_NM
+from sitetune_stm.science.scan_grid import is_molecule_annotation_config
 from sitetune_stm.ui.background import run_in_thread
 from sitetune_stm.ui.widgets.category_picker import CategoryPicker, class_color
 from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
@@ -225,13 +226,12 @@ class PosePage(QWidget):
     def _local_square(scan: Scan) -> bool:
         cfg = scan.config
         return (ANALYSIS_CHANNEL in scan.channels
-                and (scan.grid_context or {}).get("sample_map_kind") != "overview"
                 and cfg.pixels_x == cfg.pixels_y
                 and abs(cfg.size_x_nm - 7.0) < 0.1 and abs(cfg.size_y_nm - 7.0) < 0.1)
 
     @classmethod
     def is_local(cls, scan: Scan) -> bool:
-        return cls._local_square(scan) and scan.config.pixels_x in (256, MAP_PIXELS)
+        return ANALYSIS_CHANNEL in scan.channels and is_molecule_annotation_config(scan.config)
 
     def can_open(self, scan: Scan) -> bool:
         if self.corral:
@@ -866,11 +866,13 @@ class PosePage(QWidget):
         def work():
             from sitetune_stm.ai.molecule_obb import MoleculeOBBModel, train_obb
 
-            data = examples
+            data, corral_full_frame = examples, False
             if self.corral:
-                data = training_crops(examples, cancel=cancel)
-            train_obb(data, path, cancel, self.progress.emit, weights=weights,
-                      on_loss=self.loss_changed.emit, training_classes=self._training_scope)
+                data, corral_full_frame = training_views(examples, cancel=cancel)
+                if corral_full_frame:
+                    self.progress.emit("小窗裁切会遗漏分子，使用完整 20 nm 实扫图训练")
+            train_obb(data, path, cancel, self.progress.emit, weights=weights, on_loss=self.loss_changed.emit,
+                      corral_full_frame=corral_full_frame, training_classes=self._training_scope)
             if not cancel.is_set():
                 MoleculeOBBModel(path)
 

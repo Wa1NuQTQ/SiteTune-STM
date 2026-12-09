@@ -110,6 +110,7 @@ def _has_dino_backbone(directory: Path) -> bool:
 
 
 def build_services(root: Path, config: AppConfig) -> ApplicationServices:
+    nanonis = build_device_service(config)
     data_root = root / config.data_dir
     # Keep existing experiments attached to their original SQLite database.
     legacy_database = data_root / "restolo.db"
@@ -122,7 +123,6 @@ def build_services(root: Path, config: AppConfig) -> ApplicationServices:
         SessionRepository(database), scans, annotations, models, iv_sweeps=iv_sweeps
     )
     sessions.open_or_create_default()
-    nanonis = build_device_service(config)
     from sitetune_stm.data.corral import CorralStore
 
     nanonis.corral_guard = lambda: CorralStore(database, sessions.current_id).assert_idle()
@@ -152,6 +152,7 @@ def build_services(root: Path, config: AppConfig) -> ApplicationServices:
 
 def build_device_service(config: AppConfig) -> NanonisService:
     """Compose a disconnected device for both desktop and read-only diagnostics."""
+    config.require_supported_endpoint()
     return NanonisService(
         NanonisConnection(
             host=config.host, port=config.port, version=config.nanonis_version,

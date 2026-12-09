@@ -8,7 +8,8 @@ import numpy as np
 from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, ScanConfig
 from sitetune_stm.science.coordinates import pixel_to_stm, stm_to_pixel
-from sitetune_stm.science.corral_vacancy import CorralVacancy
+from sitetune_stm.science.corral_region import boundary_outline, find_boundary, mapped_region, region_center, region_occupants
+from sitetune_stm.science.corral_vacancy import CorralVacancy, observed_ridge_at_pickup
 from sitetune_stm.science.scan_stability import compare_scan_stability
 from sitetune_stm.science.survey import survey_assembly_mask
 
@@ -140,6 +141,37 @@ def molecule_pickup_point(scan, molecule, end_index, offset_nm, *, neighbors=(),
     return point
 
 
+def region_pickup(scan, obj, outline, offset_nm, *, neighbors=()):
+    """Choose the inward axial offset and keep it on this rod and inside the ring."""
+    polygon = np.asarray(outline, dtype=np.float32)
+    if cv2.pointPolygonTest(polygon, tuple(obj.center), False) <= 0:
+        raise ValueError("边界或圈外分子不能作为清除目标。")
+    toward = region_center(outline) - obj.center
+    axis = np.subtract(obj.ends[1], obj.ends[0])
+    length = np.linalg.norm(axis)
+    sides = np.linalg.norm(np.asarray(obj.corners) - np.roll(obj.corners, 1, axis=0), axis=1)
+    if length <= 0 or sides.min() <= 0 or length < 1.2*sides.min():
+        raise ValueError("分子的主轴不明确。")
+    projection = float(toward @ axis / length)
+    # A subpixel tie has no resolved inward preference. Use the end farther
+    # from neighboring rods. Otherwise never substitute the outward end.
+    ends = (0, 1) if abs(projection) <= .5 else (int(projection > 0),)
+    best = None
+    for end in ends:
+        point = molecule_pickup_point(scan, obj, end, offset_nm)
+        xy = (float(point.u), float(point.v))
+        if (cv2.pointPolygonTest(polygon, xy, False) <= 0 or
+                cv2.pointPolygonTest(np.asarray(obj.corners, np.float32), xy, True) < -1e-4):
+            continue
+        clearance = min((-cv2.pointPolygonTest(np.asarray(other.corners, np.float32), xy, True)
+                         for other in neighbors if other != obj), default=math.inf)
+        if clearance > 0 and (best is None or clearance > best[0]):
+            best = (clearance, end, point)
+    if best is None:
+        raise ValueError("朝内偏移后的落点超出分子或围栏，或与邻近分子重叠。")
+    return best[1], best[2]
+
+
 def removal_candidates(molecules, keep_polygon):
     """Protect every molecule touching the keep region, including along a concave edge."""
     contour = np.asarray(keep_polygon, dtype=np.float32)
@@ -162,24 +194,27 @@ def removal_candidates(molecules, keep_polygon):
 
 
 class _TiledBoxes:
-    """Run the 7 nm model at its calibrated scale and keep each tile's central portion."""
+    """Run at the trained view size, keeping the central portion of each tile."""
 
     def __init__(self, model):
         self.model = model
         self._recent = []
 
-    def inspect(self, image):
+    def inspect(self, image, *, with_coverage=False):
         from sitetune_stm.ai.molecule_masks import MoleculeImageQualityError
 
-        for cached_image, result in self._recent:
+        for cached_image, result, coverage in self._recent:
             if cached_image is image:
-                return result
+                return (result, coverage) if with_coverage else result
         height, width = image.shape
         # A bare patch can lack contrast. Give overlaps to the nearest usable window.
         owner = np.full(image.shape, -1, np.int32)
         nearest = np.full(image.shape, np.inf, np.float32)
         windows = []
-        for x, y, tile in corral_windows(image.shape):
+        views = corral_windows(image.shape)
+        if getattr(self.model, "corral_full_frame", False):
+            views = ((0, 0, width),)
+        for x, y, tile in views:
             try:
                 boxes = self.model.predict_rectangles(image[y:y+tile, x:x+tile])
             except MoleculeImageQualityError:
@@ -210,9 +245,34 @@ class _TiledBoxes:
                     break
             else:
                 unique.append((quad, score))
+        coverage = owner >= 0
         if not image.flags.writeable:
-            self._recent = [(image, unique), *self._recent[:1]]
-        return unique
+            self._recent = [(image, unique, coverage), *self._recent[:1]]
+        return (unique, coverage) if with_coverage else unique
+
+
+class CorralTargetUnresolved(ValueError):
+    """A scan does not uniquely identify the planned molecule and its chosen end."""
+
+
+def _matches_retained_bridge(observed, end, point, bridge, planned_direction):
+    ridge = CorralMolecule.from_box(bridge["post_corners_px"], 0.)
+    axis = np.subtract(ridge.ends[1], ridge.ends[0])
+    length = np.linalg.norm(axis)
+    axis /= length
+    if axis @ planned_direction < 0:
+        axis = -axis
+    normal = np.array((-axis[1], axis[0]))
+    width = 2 * np.max(np.abs((np.asarray(ridge.corners)-ridge.center) @ normal))
+    tip_vector = np.subtract(observed.ends[end], observed.center)
+    observed_length = 2 * np.linalg.norm(tip_vector)
+    point_error = np.array((point.u, point.v)) - bridge["post_pickup_px"]
+    end_error = np.asarray(observed.ends[end]) - (ridge.center + axis*length/2)
+    return (.70*length <= observed_length <= 1.35*length
+            and axis @ tip_vector >= math.cos(math.radians(20)) * observed_length/2
+            and abs(axis @ end_error) <= .25*length and abs(normal @ end_error) <= .30*width
+            and abs(axis @ point_error) <= .22*length and abs(normal @ point_error) <= .20*width
+            and cv2.pointPolygonTest(np.asarray(ridge.corners, np.float32), (point.u, point.v), False) >= 0)
 
 
 class CorralGeometry:
@@ -226,14 +286,56 @@ class CorralGeometry:
         if cfg.pixels_x != cfg.pixels_y or max(abs(cfg.size_x_nm-SOURCE_NM), abs(cfg.size_y_nm-SOURCE_NM)) > .01:
             raise ValueError("围栏规划需要 20 × 20 nm 的方形实扫图。")
 
-    def detect(self, scan):
+    def detect(self, scan, *, transpose=False):
         self._check(scan)
         image = scan.channels["Z"]
         height, width = image.shape
-        return [CorralMolecule.from_box(quad, score) for quad, score in self.tiles.inspect(image)
+        boxes = self.tiles.inspect(image.T if transpose else image)
+        if transpose:
+            boxes = [(corners[:, ::-1], score) for corners, score in boxes]
+        return [CorralMolecule.from_box(quad, score) for quad, score in boxes
                 if np.all((quad > 0) & (quad < (width-1, height-1)))]
 
+    def inspect_region(self, reference, latest, outline, *, tolerance_px=5., boundary_molecules):
+        """Locate the original ring on a stable rescan and read its current occupants."""
+        self._check(reference)
+        self._check(latest)
+        original = np.asarray(boundary_outline(boundary_molecules))
+        if np.shape(outline) != original.shape or not np.allclose(outline, original, rtol=0, atol=1e-4):
+            raise ValueError("清除范围与所选边界分子不一致。")
+        mapped = mapped_region(reference, latest, original, tolerance_px)
+        image = latest.channels["Z"]
+        boxes, coverage = self.tiles.inspect(image, with_coverage=True)
+        roi = np.zeros(image.shape, np.uint8)
+        cv2.fillPoly(roi, [np.rint(mapped).astype(np.int32)], 1)
+        if not coverage[roi.astype(bool)].all():
+            raise ValueError("模型未能观察完整围栏，需重新扫描。")
+        limit = (image.shape[1]-1, image.shape[0]-1)
+        contour = mapped.astype(np.float32)
+        molecules = []
+        for quad, score in boxes:
+            obj = CorralMolecule.from_box(quad, score)
+            if not np.all((quad > 0) & (quad < limit)) and cv2.pointPolygonTest(contour, obj.center, False) >= 0:
+                raise ValueError("围栏有分子超出采样范围，无法可靠定位。")
+            # Even a partially seen outside molecule can overlap a pickup site.
+            molecules.append(obj)
+        wall = find_boundary(boundary_molecules, molecules, mapped[0] - original[0])
+        latest_ring = boundary_outline(wall)
+        inside = region_occupants(molecules, mapped, boundary_molecules=wall)
+        if inside != region_occupants(molecules, latest_ring, boundary_molecules=wall):
+            raise ValueError("边界位置有变，无法可靠区分圈内与圈外分子。")
+        return tuple(map(tuple, mapped)), tuple(molecules), inside
+
     def locate(self, reference, current, molecule, end_index, *, keep_polygon=(), tolerance_px=5., offset_nm=None):
+        matched, end, _ = self.locate_with_evidence(
+            reference, current, molecule, end_index, keep_polygon=keep_polygon,
+            tolerance_px=tolerance_px, offset_nm=offset_nm)
+        return matched, end
+
+    def locate_with_evidence(self, reference, current, molecule, end_index, *,
+                             keep_polygon=(), tolerance_px=5., offset_nm=None,
+                             post_clean_targets=(), retained_bridge=None, registration_evidence=None):
+        """Return the observed molecule, selected end and reference-to-current pixel shift."""
         self._check(reference)
         self._check(current)
         if reference.config != current.config or end_index not in (0, 1):
@@ -242,47 +344,105 @@ class CorralGeometry:
         if reference.id != current.id:
             result = compare_scan_stability(reference.channels["Z"], current.channels["Z"], tolerance_px)
             if not result.stable:
-                raise ValueError(f"相对原组装图位置不稳定，请重扫围栏概览。{result.reason}")
-            displacement = np.array((result.dx_px, result.dy_px))
+                if not post_clean_targets or result.reason_code not in {"motion_exceeded", "ambiguous_translation"}:
+                    raise ValueError(f"相对原组装图位置不稳定，请重扫围栏概览。{result.reason}")
+                # The rescan was stable at acquisition. Reacquire a molecule on it only if
+                # unchanged background uniquely identifies the plan-to-frame shift. Masking
+                # the removal sites can resolve aliases introduced by those local changes;
+                # the shortest candidate alone cannot identify a lattice position.
+                background = CorralVacancy(reference, current, tolerance_px=tolerance_px)
+                background.register(post_clean_targets)
+                if background.reason:
+                    raise ValueError(f"清针后无法核对计划分子的位置。{background.reason}")
+                shift = background.registration["shift_px"]
+                if (result.reason_code == "motion_exceeded"
+                        and math.dist(shift, (result.dx_px, result.dy_px)) > min(2., background.registration["uncertainty_px"])):
+                    raise ValueError("清针后两次图像定位得到的整图平移不一致，请重扫围栏概览。")
+                displacement = np.asarray(shift, dtype=float)
+                if registration_evidence is not None:
+                    registration_evidence.update(global_matching=result.to_dict(),
+                                                 registration=background.registration)
+            else:
+                displacement = np.array((result.dx_px, result.dy_px))
         center = np.asarray(molecule.center) + displacement
         desired_end = np.asarray(molecule.ends[end_index]) + displacement
         length = np.linalg.norm(desired_end-center)
         if length < 1:
             raise ValueError("目标长轴长度不足。")
-        matches = []
-        for obj in self.detect(current):
-            delta = np.linalg.norm(np.asarray(obj.center)-center)
-            if delta > .45 * length:
-                continue
-            distances = np.linalg.norm(np.asarray(obj.ends)-desired_end, axis=1)
-            chosen = int(np.argmin(distances))
-            # Refuse a changed axis or near-square box with ambiguous ends.
-            sides = np.linalg.norm(np.roll(obj.corners, -1, axis=0) - np.asarray(obj.corners), axis=1)
-            if distances[chosen] <= .55*length and sides.max() >= 1.2*sides.min():
-                matches.append((obj, chosen))
+        def matches_in(objects):
+            matches = []
+            for obj in objects:
+                delta = np.linalg.norm(np.asarray(obj.center)-center)
+                if delta > .45 * length:
+                    continue
+                distances = np.linalg.norm(np.asarray(obj.ends)-desired_end, axis=1)
+                chosen = int(np.argmin(distances))
+                sides = np.linalg.norm(np.roll(obj.corners, -1, axis=0) - np.asarray(obj.corners), axis=1)
+                if distances[chosen] <= .55*length and sides.max() >= 1.2*sides.min():
+                    matches.append((obj, chosen))
+            return matches
+
+        neighbors = self.detect(current)
+        matches = matches_in(neighbors)
+        if (retained_bridge is not None and not matches
+                and not any(math.dist(obj.center, center) <= .45*length for obj in neighbors)):
+            # The additional view is for geometry only. Its boxes were mapped back to
+            # the acquired scan before matching the original plan and the measured ridge.
+            alternate = self.detect(current, transpose=True)
+            matches = matches_in(alternate)
+            neighbors = [*neighbors, *alternate]
         if len(matches) != 1:
-            raise ValueError("无法唯一找回计划中的分子及其末端。")
+            raise CorralTargetUnresolved("无法唯一找回计划中的分子及其末端。")
+        obj, end = matches[0]
+        if retained_bridge is not None:
+            point = molecule_pickup_point(current, obj, end, offset_nm, neighbors=neighbors)
+            if offset_nm is None and any(
+                    other is not obj and cv2.pointPolygonTest(np.asarray(other.corners, np.float32),
+                                                              (point.u, point.v), False) > 0 for other in neighbors):
+                raise CorralTargetUnresolved("复扫中的选定末端落在邻近分子上。")
+            if not _matches_retained_bridge(obj, end, point, retained_bridge, desired_end-center):
+                raise CorralTargetUnresolved("复扫的分子框、所选端或落点与实测亮脊不一致。")
+            if not observed_ridge_at_pickup(current, point, retained_bridge["post_corners_px"]):
+                raise CorralTargetUnresolved("重新定位的提取点缺少有效的分子高度证据。")
         if len(keep_polygon):
-            obj, end = matches[0]
             polygon = np.asarray(keep_polygon, dtype=np.float32) + displacement.astype(np.float32)
             point = molecule_pickup_point(current, obj, end, offset_nm)
             if not removal_candidates([obj], polygon) or cv2.pointPolygonTest(polygon, (point.u, point.v), False) >= 0:
                 raise ValueError("重新定位的分子或提取点已进入保留轮廓。")
-        return matches[0]
+        return obj, end, (float(displacement[0]), float(displacement[1]))
 
-    def compare(self, before, after, molecule, *, pickup=None, tolerance_px=5.):
-        return CorralVacancy(before, after, tolerance_px=tolerance_px).check(molecule, point=pickup)
+    def compare(self, before, after, molecule, *, pickup=None, tolerance_px=5., track_present=False,
+                occupancy_outline=None):
+        analysis = CorralVacancy(before, after, tolerance_px=tolerance_px,
+                                 detect=self.detect if self.tiles is not None else None)
+        return analysis.check(molecule, point=pickup, track_present=track_present,
+                              occupancy_outline=occupancy_outline)
 
     def verify_pattern(self, reference, latest, targets, *, tolerance_px=5.):
         """Recheck all intended vacancies and protected molecules on the same final scan."""
-        analysis = CorralVacancy(reference, latest, tolerance_px=tolerance_px)
-        protected = [obj for obj in self.detect(reference)
+        analysis = CorralVacancy(reference, latest, tolerance_px=tolerance_px, detect=self.detect)
+        analysis.register(targets)
+        protected = [(i, obj) for i, obj in enumerate(analysis.molecules(0))
                      if all(math.dist(obj.center, target.center) > 1 for target in targets)]
-        vacancies = [target.center for target in targets if analysis.check(target)["decision"] == "removed"]
-        states = [analysis.check(obj)["decision"] for obj in protected]
+        evidence = {"method": analysis.METHOD, "registration": analysis.registration,
+                    "planned_count": len(targets), "protected_count": len(protected)}
+        if analysis.reason:
+            return dict(evidence, decision="uncertain", reason=analysis.reason,
+                        vacancies=[], retained_count=0)
+        vacancies = []
+        rotations = []
+        for target in targets:
+            check = analysis.check(target)
+            if check["decision"] == "removed":
+                vacancies.append(target.center)
+                rotations.extend(check.get("neighbor_rotations", ()))
+        # A uniquely matched rotated neighbor is visible at its measured new orientation.
+        # For all other protected molecules keep checking the original axial profile.
+        matched_neighbors = {rotation["before_index"] for rotation in rotations}
+        states = ["present" if i in matched_neighbors else analysis.check(obj)["decision"]
+                  for i, obj in protected]
         retained = states.count("present")
-        evidence = {"vacancies": vacancies, "protected_count": len(protected),
-                    "retained_count": retained, "planned_count": len(targets)}
+        evidence.update(vacancies=vacancies, retained_count=retained, neighbor_rotations=rotations)
         all_vacant = bool(targets) and len(vacancies) == len(targets)
         if all_vacant and retained == len(protected):
             return dict(evidence, decision="matched", reason="最终复扫确认全部计划空位及保留分子。")

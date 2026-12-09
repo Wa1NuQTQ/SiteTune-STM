@@ -10,8 +10,8 @@ from sitetune_stm.science.scan_stability import scanline_artifact_mask
 from sitetune_stm.science.survey import survey_assembly_mask
 
 
-SITE_CLEARANCE_M = 2e-9
-SITE_SPACING_M = 2e-9
+SITE_CLEARANCE_M = 4e-9
+SITE_SPACING_M = 4e-9
 
 
 class CorralCleanSites:

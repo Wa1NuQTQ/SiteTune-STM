@@ -46,9 +46,10 @@ class SampleMapPage(QWidget):
     selected_record_changed = Signal(str)
     queue_changed = Signal(object)
 
-    def __init__(self, mode="modeling"):
+    def __init__(self, mode="modeling", *, plan_queue=True):
         super().__init__()
         self.mode = mode
+        self._plan_queue = plan_queue
         self._label_mode = False
         self._annotation_states = {}
         self.map = SampleMap()
@@ -488,8 +489,8 @@ class SampleMapPage(QWidget):
             self._update_overlay()
 
     def annotate_selected(self):
-        if self._selected and self._selected.tile_scan_id and not self._busy:
-            self.annotate_requested.emit(self._selected.scan_id)
+        if self._selected and self._selected.annotation_scan_id and not self._busy:
+            self.annotate_requested.emit(self._selected.annotation_scan_id)
 
     def annotation_pairs(self, scan_id):
         if self.service is None:
@@ -510,8 +511,8 @@ class SampleMapPage(QWidget):
 
     def _activate_frame(self, scan_id):
         f = self._visible.get(scan_id)
-        if f and self.mode == "modeling" and not self._busy and f.tile_scan_id:
-            self.annotate_requested.emit(f.scan_id)
+        if f and self.mode == "modeling" and not self._busy and f.annotation_scan_id:
+            self.annotate_requested.emit(f.annotation_scan_id)
         if self.mode == "history" and self.records.currentData():
             self.record_requested.emit(self.records.currentData())
 
@@ -556,7 +557,7 @@ class SampleMapPage(QWidget):
         else:
             if self.mode == "experiment":
                 colors.update((f.scan_id, "#ba9de6") for f in self._visible.values() if f.record_ids)
-            for f in latest.values():
+            for f in latest.values() if self._plan_queue else ():
                 candidates = self._targets.get(f.scan_id, ())
                 if self.mode == "experiment" and (not candidates or f.attempted):
                     continue
@@ -595,7 +596,7 @@ class SampleMapPage(QWidget):
             selected = [target for key, target in self._eligible.items() if key not in self._excluded]
             self.queue_changed.emit(tuple(selected))
             counts = []
-            if self._eligible or not offline:
+            if self._plan_queue and (self._eligible or not offline):
                 counts.append(f"已选 {len(selected)} / 可施压 {len(self._eligible)} 格")
             if offline:
                 counts.append(f"离线预览 {offline} 格")
@@ -606,6 +607,8 @@ class SampleMapPage(QWidget):
                 record_count = len({rid for frame in self._visible.values() for rid in frame.record_ids})
                 if record_count:
                     counts.append(f"{record_count} 条操纵记录")
+            if not counts:
+                counts.append(f"{len(latest)} 个局部格" if latest else "等待本轮区域扫描")
             self.status.setText(" · ".join(counts))
         else:
             self.status.setText(f"{len(self._visible)} 幅扫描" if self._visible else "尚无扫描图")
@@ -613,14 +616,17 @@ class SampleMapPage(QWidget):
 
     def _update_actions(self):
         tile = self._selected.tile_scan_id if self._selected else None
+        annotation = self._selected.annotation_scan_id if self._selected else None
         self.label_action.setVisible(self._label_mode)
-        self.label_action.setEnabled(bool(tile) and not self._busy)
+        self.label_action.setEnabled(bool(annotation) and not self._busy)
         if self._label_mode:
-            ids = {f.scan_id for f in self._visible.values() if f.tile_scan_id}
+            ids = {f.annotation_scan_id for f in self._visible.values() if f.annotation_scan_id}
             completed = sum(self._annotation_states.get(key) == "已完成" for key in ids)
-            status = f"已完成 {completed} / {len(ids)} 帧" if ids else "尚无可标注图像"
-            if tile:
+            status = f"已完成 {completed} / {len(ids)} 帧" if ids else "当前没有可标注的 7 × 7 nm 实扫图"
+            if annotation:
                 status += " · " + self._annotation_states.get(self._selected.scan_id, "待标注")
+            elif ids:
+                status += " · 请在地图选一张局部图，再点「标注此格」"
             self.status.setText(status)
         for button in (self.toggle, self.clear_all, self.select_all):
             button.setVisible(self.mode == "experiment" and bool(self._eligible))

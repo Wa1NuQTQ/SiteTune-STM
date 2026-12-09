@@ -17,7 +17,7 @@ from sitetune_stm.data.repositories import IVSweepRepository
 from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.molecule import Molecule
-from sitetune_stm.services.map_target import MapTarget, same_arm
+from sitetune_stm.services.map_target import MapTarget, placement_rank, same_arm
 from sitetune_stm.science.centroid_point import locate_centroid_pca
 from sitetune_stm.science.pose_target import arm_mask, arm_placement, oriented_axis
 from sitetune_stm.domain.bias_spectroscopy import NativeIVConfig
@@ -41,7 +41,7 @@ from sitetune_stm.domain.iv_sweep import (
     PreparedIVBatch,
     PreparedIVTarget,
 )
-from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan, ScanRole
+from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan, ScanConfig, ScanRole
 from sitetune_stm.domain.tip_recovery import TipRecoveryPlan
 from sitetune_stm.domain.values import finite_float, integer_at_least
 from sitetune_stm.domain.workpoint import ManipulationWorkpoints, Workpoint
@@ -51,13 +51,14 @@ from sitetune_stm.device.controller import NanonisService
 from sitetune_stm.device.spectroscopy import validate_native_settings
 from sitetune_stm.services.iv_sweep_service import IVSweepService
 from sitetune_stm.services.scan_service import (
-    ScanService, StableScanFailure, validate_tip_scan_resolution,
+    ScanService, iv_frame_duration_s, matching_tip_ghosts, validate_tip_scan_resolution,
 )
 from sitetune_stm.services.tip_recovery_service import TipRecoveryService
 from sitetune_stm.services.bias_point_service import BiasPointService
 from sitetune_stm.science.bias_point import PointLocalizationError
 from sitetune_stm.science.coordinates import molecule_in_view, pixel_to_stm, scan_outline
 from sitetune_stm.science.scan_grid import GRID_SIDE_M, validate_grid_frame
+from sitetune_stm.science.survey import survey_tiles
 
 
 LivePointsReady = Callable[[IVSweepRecord, tuple[IVPoint, ...]], None]
@@ -125,13 +126,13 @@ def _live_iv_stream(record: IVSweepRecord, publish: LivePointsReady | None):
 
 
 class ExperimentService:
-    """Adopt a stable pre-bias frame, manipulate once and review a stable rescan."""
+    """Manipulate once on a stable pre-bias image and review up to two post-bias frames."""
 
     RESTARTABLE_STATES = frozenset({
         ExperimentState.IDLE, ExperimentState.DONE, ExperimentState.CANCELLED,
         ExperimentState.ERROR, ExperimentState.REVIEW_REQUIRED, ExperimentState.PREPARED,
     })
-    MAX_POST_SCANS = ScanService.STABILITY_MAX_FRAMES
+    MAX_POST_SCANS = ScanService.POST_MAX_FRAMES
     # Detector confidence ranks molecule detection, not pressure-point reliability.
     # Search the bounded frame instead of giving up after three unsuitable poses.
     MAX_POINT_CANDIDATES = 64
@@ -248,6 +249,10 @@ class ExperimentService:
         self._require_full_frame(confirmed_config.config)
         if map_target is not None:
             map_source_scan_id = map_target.scan_id
+        region_cell = (grid_context is not None and self._position_sequence_running
+                       and grid_context.get("sample_map_kind") == "local"
+                       and bool(grid_context.get("map_acquisition_id"))
+                       and bool(grid_context.get("tile_id")))
         if map_source_scan_id is not None:
             source = self.scan_service.repository.get(map_source_scan_id)
             if grid_context is not None or not self._is_map_source(source, confirmed_config.config):
@@ -278,7 +283,7 @@ class ExperimentService:
                 if self.bias_points is None or not self.bias_points.has_definitions():
                     raise ValueError("请先在标注页设置施压点")
                 self.bias_points.require_ready(target_class)
-            elif map_target is None:
+            elif map_target is None and not region_cell:
                 raise ValueError("中心主轴模型需要先在样本地图选择目标格")
             if confirm_operation is None:
                 raise PermissionError("真机实验需要本次队列的操作授权回调")
@@ -287,7 +292,7 @@ class ExperimentService:
             self._phase_workpoints = self._resolve_workpoints(workpoints)
             self._prepare_native_iv(native_config)
             scan_workpoint = self._use_workpoint("scan")
-            if grid_context is not None and grid_context["cell_number"] == 1:
+            if grid_context is not None and not region_cell and grid_context["cell_number"] == 1:
                 self._confirm_grid_center(confirmed_config.config, grid_context)
             self._notify(progress, ExperimentStage.WIDE_SCAN)
             stage_options = {"stage_ready": stage_ready} if stage_ready is not None else {}
@@ -307,6 +312,8 @@ class ExperimentService:
             if map_target is not None:
                 selected = self._relocate_map_target(source, coarse_scan, map_target, target_class,
                                                      map_offset_nm, stage_ready)
+            elif self.pose_model is not None:
+                selected = self._select_pose_target(coarse_scan, target_class, map_offset_nm, stage_ready)
             else:
                 selected = self._select_point_target(coarse_scan, target_class, progress, **stage_options)
             if self.bias_points is not None and self.bias_points.signature != signature:
@@ -392,6 +399,58 @@ class ExperimentService:
     def map_targets(self, scan: Scan, target_class: str = "分子") -> tuple[MapTarget, ...]:
         return tuple(target for target, _ in self._map_candidates(scan, target_class))
 
+    def _map_placement(self, scan, prediction, offset_nm, *, sign=1, context=None):
+        resolved = arm_placement(scan.config, prediction, sign * offset_nm)
+        if resolved is None:
+            return None
+        point, arm_box, evidence = resolved
+        ux, uy = oriented_axis(scan.config, prediction.angle_deg)
+        length = max(6., min(prediction.bbox.width, prediction.bbox.height) / 2)
+        evidence = {**evidence,
+                    "basis": "learned_center_axis" if self.pose_model else "centroid_pca",
+                    "center_px": [prediction.x, prediction.y], "axis_pixel_unit": [ux, uy],
+                    "axis_endpoints_px": [[prediction.x - length * ux, prediction.y - length * uy],
+                                          [prediction.x + length * ux, prediction.y + length * uy]],
+                    "selected_axis_sign": sign, "planned_offset_nm": offset_nm,
+                    "map_tile": dict(context or scan.grid_context or {})}
+        if prediction.obb_corners_px:
+            evidence["obb_corners_px"] = prediction.obb_corners_px
+        return point, arm_box, evidence
+
+    def _select_pose_target(self, scan, category, offset_nm, stage_ready):
+        self._check_stop()
+        candidates = self._map_candidates(scan, category)
+        self._check_stop()
+        reported = tuple(dict(index=i, bbox=m.bbox, class_id=m.class_id, class_name=m.class_name,
+                              detection_confidence=p.score) for i, (p, m) in enumerate(candidates))
+        _publish_stage(stage_ready, "detections", scan=scan, target_class=category, candidates=reported)
+        checked = []
+        # Rank every site before applying the detailed-check limit. Keep detection indices for the UI and archive.
+        by_site = sorted(range(len(candidates)), key=lambda i: placement_rank(candidates[i][0], offset_nm))
+        for rank, index in enumerate(by_site[:self.MAX_POINT_CANDIDATES], 1):
+            self._check_stop()
+            prediction, molecule = candidates[index]
+            placed = self._map_placement(scan, prediction, offset_nm)
+            reason = None if placed is not None else "施压偏移点超出本格范围"
+            checked.append(dict(rank=rank, index=index, bbox=asdict(molecule.bbox),
+                                detection_confidence=prediction.score, reason=reason))
+            if placed is None:
+                continue
+            point, box, evidence = placed
+            self._save_point_selection(scan, category, checked, "accepted", selected_index=index)
+            _publish_stage(stage_ready, "selection", scan=scan, target_class=category,
+                           outcome="accepted", candidates=tuple(checked), selected_index=index)
+            return PreparedIVTarget(index, replace(molecule, bbox=box), tuple(checked[:-1]),
+                                    map_placement=(point, evidence))
+        outcome = "all_rejected" if checked else "no_targets"
+        self._save_point_selection(scan, category, checked, outcome)
+        reason = "本格候选均未通过施压点核对" if checked else "本格未识别到目标分子"
+        scan.preparation = {**(scan.preparation or {}), "map_skip_reason": reason}
+        self.scan_service.repository.update_preparation(scan)
+        _publish_stage(stage_ready, "selection", scan=scan, target_class=category,
+                       outcome=outcome, candidates=tuple(checked), selected_index=None)
+        return None
+
     def _relocate_map_target(self, source, scan, planned, category, offset_nm, stage_ready):
         candidates = self._map_candidates(scan, category)
         reported = tuple(dict(index=i, bbox=m.bbox, class_id=m.class_id, class_name=m.class_name,
@@ -400,7 +459,8 @@ class ExperimentService:
         match, reason = same_arm(source, scan, planned, candidates)
         if match is not None:
             prediction, molecule, sign = match
-            resolved = arm_placement(scan.config, prediction, sign * offset_nm)
+            resolved = self._map_placement(scan, prediction, offset_nm, sign=sign,
+                context={**(source.grid_context or {}), "sample_map_source_scan_id": source.id})
             if resolved is None:
                 reason = "所选端的偏移点超出新前图"
             else:
@@ -412,17 +472,6 @@ class ExperimentService:
                 else:
                     i = next(i for i, (p, _) in enumerate(candidates) if p is prediction)
                     molecule = replace(molecule, bbox=arm_box)
-                    ux, uy = oriented_axis(scan.config, prediction.angle_deg)
-                    length = max(6., min(prediction.bbox.width, prediction.bbox.height) / 2)
-                    evidence = {**evidence,
-                                "basis": "learned_center_axis" if self.pose_model else "centroid_pca",
-                                "center_px": [prediction.x, prediction.y], "axis_pixel_unit": [ux, uy],
-                                "axis_endpoints_px": [[prediction.x - length * ux, prediction.y - length * uy],
-                                                      [prediction.x + length * ux, prediction.y + length * uy]],
-                                "selected_axis_sign": sign, "planned_offset_nm": offset_nm,
-                                "map_tile": {**source.grid_context, "sample_map_source_scan_id": source.id}}
-                    if prediction.obb_corners_px:
-                        evidence["obb_corners_px"] = prediction.obb_corners_px
                     self._save_point_selection(scan, category, [dict(rank=1,index=i,bbox=asdict(arm_box),
                         detection_confidence=prediction.score, reason=None)], "accepted", selected_index=i)
                     return PreparedIVTarget(i, molecule, map_placement=(point, evidence))
@@ -752,6 +801,162 @@ class ExperimentService:
             raise ValueError("地图队列中的格须来自同一坐标组")
         return cells
 
+    def run_region_experiment(self, region, target_class, config, *, offset_nm, operator_confirmed,
+                              confirm_operation, cells_ready=None, progress=None, stage_ready=None,
+                              target_ready=None, point_ready=None, live_points_ready=None,
+                              record_ready=None, workpoints=None, stability_tolerance_px=5.,
+                              tip_recovery=None, cell_started=None):
+        """Scan one region, then acquire local fields selected from its molecular assembly."""
+        if operator_confirmed is not True:
+            raise PermissionError("请先确认本次区域扫描和 I–V 实验参数")
+        if self._position_sequence_running or self.state not in self.RESTARTABLE_STATES:
+            raise RuntimeError("已有实验正在运行")
+        if not isinstance(region, ScanConfig) or min(region.size_x, region.size_y) < GRID_SIDE_M:
+            raise ValueError("实验区域宽高至少为 7 nm")
+        self.scan_service._validate_analysis_config(region)
+        validate_tip_scan_resolution(region)
+        if (region.pixels_x, region.pixels_y) != (MAP_PIXELS, MAP_PIXELS):
+            raise ValueError("区域概览与局部扫描采用 512 × 512 像素")
+        if not isinstance(target_class, str) or not target_class.strip():
+            raise ValueError("请选择目标类别")
+        if not isinstance(config, NativeIVConfig) or not config.stop_on_jump:
+            raise ValueError("自动实验需要启用突变停止的原生 I–V 参数")
+        if confirm_operation is None:
+            raise PermissionError("本次区域实验需要操作授权")
+        offset_nm = finite_float(offset_nm, "施压偏移")
+        tolerance = finite_float(stability_tolerance_px, "扫描允许位移")
+        if tolerance < 0:
+            raise ValueError("扫描允许位移不能小于零")
+        self.validate_tip_lift_plan(workpoints, config)
+        if tip_recovery is not None:
+            tip_recovery.validate_frames((region,))
+        batch_id, map_id = uuid4().hex, uuid4().hex
+        started_at = datetime.now(timezone.utc).isoformat()
+        context = dict(batch_id=batch_id, position_number=1, map_acquisition_id=map_id,
+                       device_source="nanonis")
+        cells, records = [], []
+        cell, overview = None, None
+        self._stop_requested.clear()
+        self._position_sequence_running = True
+        self._tip_recovery_used = False
+        self._stability_tolerance_px = tolerance
+        self._confirm_operation = confirm_operation
+        self._last_application_scan = None
+        self.pending = self.prepared_iv_batch = None
+        self.state = ExperimentState.SCANNING
+
+        def journal(scan=None):
+            self.iv_sweeps.archive.save_grid(batch_id, started_at, cells, scan=scan,
+                geometry="7 nm squares within molecular assembly, on a lattice centered on the survey region; scanner X/Y")
+
+        try:
+            journal()
+            workpoints = self._resolve_workpoints(workpoints)
+            self._phase_workpoints = workpoints
+            self.tip_recovery_service.assert_ready()
+            self._prepare_native_iv(config)
+            scan_workpoint = self._use_workpoint("scan")
+            self._notify(progress, ExperimentStage.WIDE_SCAN, "区域概览")
+            overview = self._acquire_scan(region, ScanRole.INITIAL, scan_workpoint,
+                grid_context={**context, "sample_map_kind": "overview"},
+                progress=progress, stage_ready=stage_ready)
+            self._check_stop()
+            validate_grid_frame(region, overview.config, label="区域概览")
+            self._notify(progress, ExperimentStage.WIDE_SCAN, "正在从稳定概览中识别分子组装区域")
+            tiles = survey_tiles(overview, centered=True)
+            overview.preparation = {**(overview.preparation or {}), "survey_tiles": [
+                {"tile_id": key, "config": frame.to_dict()} for key, frame in tiles]}
+            self.scan_service.repository.update_preparation(overview)
+            for index, (key, frame) in enumerate(tiles, 1):
+                cells.append(dict(position_number=1, cell_number=index, cell_name=key,
+                    map_acquisition_id=map_id, overview_scan_id=overview.id,
+                    center_x_m=frame.center_x, center_y_m=frame.center_y,
+                    size_x_m=frame.size_x, size_y_m=frame.size_y, status="pending"))
+            journal(overview)
+            self._check_stop()
+            if cells_ready is not None:
+                cells_ready(tuple(frame for _, frame in tiles))
+            _publish_stage(stage_ready, "overview_ready", scan=overview, tiles=tiles,
+                           map_acquisition_id=map_id)
+            self._check_stop()
+            if not tiles:
+                self._notify(progress, ExperimentStage.RESULT,
+                             "概览已保存 · 未找到组装覆盖充分的 7 × 7 nm 局部格，本轮结束")
+            self.state = ExperimentState.IDLE
+            for index, ((key, frame), cell) in enumerate(zip(tiles, cells, strict=True)):
+                self._last_application_scan = None
+                self._check_stop()
+                if cell_started is not None:
+                    cell_started(index)
+                cell["status"] = "scanning"
+                journal()
+                _publish_stage(stage_ready, "map_cell", index=index, total=len(tiles),
+                               scan_id="", tile_id=key, config=frame)
+                prepared = self.prepare_iv_batch(ConfirmedScanConfig(frame), target_class,
+                    progress=progress, native_config=config, map_offset_nm=offset_nm,
+                    confirm_operation=confirm_operation, workpoints=workpoints, stage_ready=stage_ready,
+                    stability_tolerance_px=tolerance, tip_recovery=tip_recovery,
+                    grid_context={**context, "sample_map_kind": "local", "tile_id": key,
+                                  "overview_scan_id": overview.id, "cell_number": index + 1})
+                scan = prepared.coarse_scan
+                cell.update(scan_id=scan.id, attempt_scan_ids=(scan.preparation or {}).get("frame_ids", [scan.id]))
+                if not prepared.targets:
+                    reason = (scan.preparation or {}).get("map_skip_reason") or "本格未定位到可操纵目标"
+                    cell.update(status="no_targets", error=reason, iv_ids=[])
+                    journal(scan)
+                    _publish_stage(stage_ready, "map_skip", reason=reason)
+                    self.state = ExperimentState.DONE
+                    continue
+                _publish_stage(stage_ready, "prepared", prepared=prepared)
+                cell["status"] = "manipulating"
+                journal(scan)
+                result = self.run_iv_batch(prepared, config, operator_confirmed=True, progress=progress,
+                    stage_ready=stage_ready, target_ready=target_ready, point_ready=point_ready,
+                    live_points_ready=live_points_ready, record_ready=record_ready,
+                    confirm_operation=confirm_operation, batch_id=batch_id, target_order_offset=index)
+                records.extend(result.records)
+                cell["iv_ids"] = [record.id for record in result.records]
+                if result.cancelled:
+                    raise ExperimentCancelled("本格已停止")
+                if any(record.status is not IVSweepStatus.COMPLETE for record in result.records):
+                    raise RuntimeError("本格实验未完整结束")
+                cell["status"] = "review_required" if result.review_required else "completed"
+                journal()
+            self.state = ExperimentState.DONE
+            return IVBatchResult(batch_id, tuple(records), grid_cells=tuple(cells))
+        except (ExperimentCancelled, CancelledError) as error:
+            self.state = ExperimentState.CANCELLED
+            if cell is not None:
+                cell.update(status="cancelled", error=str(error))
+                if self._last_application_scan is not None:
+                    cell.setdefault("attempt_scan_ids", (self._last_application_scan.preparation or {}).get("frame_ids", []))
+            try:
+                journal()
+            except Exception:
+                self.state = ExperimentState.ERROR
+                raise
+            return IVBatchResult(batch_id, tuple(records), cancelled=True, grid_cells=tuple(cells))
+        except Exception as error:
+            self.state = ExperimentState.ERROR
+            if cell is not None:
+                cell.update(status="failed", error=str(error))
+                if self._last_application_scan is not None:
+                    cell["attempt_scan_ids"] = (self._last_application_scan.preparation or {}).get("frame_ids", [])
+                try:
+                    cell["iv_ids"] = [record.id for record in self.iv_sweeps.list(batch_id)
+                                      if record.target_order == cell["cell_number"] - 1]
+                except Exception as record_error:
+                    error.add_note(f"失败操纵的记录编号读取失败：{record_error}")
+            try:
+                journal()
+            except Exception as archive_error:
+                error.add_note(f"实验结束状态归档失败：{archive_error}")
+            raise
+        finally:
+            self._position_sequence_running = False
+            self.pending = self.prepared_iv_batch = None
+            self._confirm_operation = None
+
     def run_map_queue(self, targets, target_class, config, *, offset_nm, operator_confirmed,
                       confirm_operation, progress=None, stage_ready=None, target_ready=None,
                       point_ready=None, live_points_ready=None, record_ready=None,
@@ -990,24 +1195,28 @@ class ExperimentService:
         return self._save_iv_preparation(record, tip_lift={**evidence, "settled": settled})
 
     def _acquire_scan(self, config, role: ScanRole, workpoint=None, *,
-                      grid_context=None, progress=None, frame_saved=None, accept_stable_frame=None,
+                      grid_context=None, progress=None, frame_saved=None, review_post_frame=None,
                       stage_ready: StageReady | None = None) -> Scan:
-        preparation = role is ScanRole.APPLICATION
+        preparation = role in {ScanRole.INITIAL, ScanRole.APPLICATION}
         recovery_baseline = role is ScanRole.PREPARATION
-        action, stage = {ScanRole.APPLICATION: ("wide_scan", ExperimentStage.WIDE_SCAN),
+        action, stage = {ScanRole.INITIAL: ("overview_scan", ExperimentStage.WIDE_SCAN),
+                         ScanRole.APPLICATION: ("wide_scan", ExperimentStage.WIDE_SCAN),
                          ScanRole.PREPARATION: ("tip_baseline_scan", ExperimentStage.RESCAN),
                          ScanRole.POST: ("rescan", ExperimentStage.RESCAN)}[role]
         workpoint = deepcopy(workpoint)
         frame_previews = {}
+        frame_duration_s = iv_frame_duration_s(config)
 
         def before_frame(number):
             self._check_stop()
             if self.prepared_iv_batch is not None:
                 self._check_points()
             payload = {"config": config, "role": role.value,
+                       "frame_duration_s": frame_duration_s,
                        "scan_direction": self.scan_service.next_scan_direction,
                        "timeout_ms": self.nanonis_service.connection.scan_timeout_ms}
-            payload.update(frame_number=number, frame_count=ScanService.STABILITY_MAX_FRAMES,
+            payload.update(frame_number=number,
+                           frame_count=self.MAX_POST_SCANS if role is ScanRole.POST else ScanService.STABILITY_MAX_FRAMES,
                            stability_tolerance_px=self._stability_tolerance_px)
             if role is ScanRole.POST:
                 payload["post_attempt"] = number
@@ -1054,9 +1263,10 @@ class ExperimentService:
                       **({"grid_context": deepcopy(grid_context)} if grid_context is not None else {})}
             return self.scan_service.acquire_stable(
                 config, self._stability_tolerance_px, role=role, before_frame=before_frame,
+                frame_duration_s=frame_duration_s,
                 on_frame=on_frame, on_preview=on_preview if stage_ready else None,
                 on_progress=lambda detail: self._notify(progress, stage, detail),
-                accept_stable_frame=accept_stable_frame, **kwargs)
+                review_post_frame=review_post_frame, **kwargs)
         except CancelledError as error:
             raise ExperimentCancelled(str(error)) from error
 
@@ -1252,27 +1462,39 @@ class ExperimentService:
                 "completed": not interrupted,
             }})
         self.iv_sweeps.save(record)
+        recover = False
+
         def save_frame(number, scan):
             nonlocal record
             stability = scan.stability or {}
             attempt = {"scan_id": scan.id, "frame_number": number,
                        "state": stability.get("state"), "reason": stability.get("reason"),
-                       "stable": stability.get("adopted", False),
                        "frame_quality": (scan.preparation or {}).get("frame_quality")}
             record = replace(record, after_scan_id=scan.id, comparison=None,
                 stage_workpoints={**record.stage_workpoints, "rescan": scan.workpoint},
                 post_scan_attempts=(*record.post_scan_attempts, attempt))
             self.iv_sweeps.save(record)
 
-        def compare_stable(number, scan):
-            nonlocal record
+        def compare_post(number, scan):
+            nonlocal record, recover
             self._check_stop()
             _publish_stage(stage_ready, "post_frame", before=before, after=scan, record=record, attempt=number)
             comparison = self._compare_scans(before, scan, target_bbox, record)
             quality = comparison.scan_quality or {}
-            retry = quality.get("retry_post_scan") is True
-            exhausted = retry and number == self.MAX_POST_SCANS
-            if exhausted:
+            frame_quality = (scan.preparation or {}).get("frame_quality") or {}
+            retry = quality.get("retry_post_scan", bool(frame_quality)) is True
+            prior_attempt = record.post_scan_attempts[-2] if number > 1 else {}
+            previous_quality = prior_attempt.get("scan_quality") or {}
+            recover = (retry and self._can_recover_tip() and prior_attempt.get("scan_id") != scan.id
+                       and matching_tip_ghosts(previous_quality.get("after_multi_tip"), quality.get("after_multi_tip")))
+            exhausted = retry and not recover and number == self.MAX_POST_SCANS
+            if recover:
+                reason = "连续复扫检测到重影，本次施压结果需人工复核"
+                comparison = replace(comparison, outcome=ImageChangeOutcome.UNCERTAIN,
+                    reason=reason, target_change=ImageChangeOutcome.UNCERTAIN,
+                    outside_change=ImageChangeOutcome.UNCERTAIN, target_reason=reason, outside_reason=reason,
+                    scan_quality={**quality, "tip_recovery_required": True, "retry_post_scan": False})
+            elif exhausted:
                 comparison = replace(comparison,
                     reason=f"{comparison.reason}；复扫已达 {number} 帧，待人工复核",
                     scan_quality={**quality, "post_scan_limit_reached": True})
@@ -1286,27 +1508,16 @@ class ExperimentService:
                 post_scan_attempts=(*record.post_scan_attempts[:-1], attempt))
             self.iv_sweeps.save(record)
             _publish_stage(stage_ready, "comparison", before=before, after=scan, record=record, attempt=number)
-            return finished
+            return finished or recover
 
-        try:
-            self._acquire_scan(before.config, ScanRole.POST, workpoint, progress=progress,
-                               frame_saved=save_frame, accept_stable_frame=compare_stable, stage_ready=stage_ready)
-        except StableScanFailure as error:
-            if not self._can_recover_tip() or error.persistent_tip_problem != "multi_tip":
-                raise
-            reason = "连续复扫检测到重影，本次施压结果需人工复核"
-            comparison = ComparisonResult(False, None, None, None, None, None,
-                ImageChangeOutcome.UNCERTAIN, reason, target_change=ImageChangeOutcome.UNCERTAIN,
-                outside_change=ImageChangeOutcome.UNCERTAIN, target_reason=reason, outside_reason=reason,
-                scan_quality={"tip_recovery_required": True})
-            record = replace(record, comparison=comparison)
-            self.iv_sweeps.save(record)
-            _publish_stage(stage_ready, "comparison", before=before, after=error.scans[-1],
-                           record=record, attempt=len(error.scans))
+        self._acquire_scan(before.config, ScanRole.POST, workpoint, progress=progress,
+                           frame_saved=save_frame, review_post_frame=compare_post, stage_ready=stage_ready)
+        if recover:
+            attempts = record.post_scan_attempts[-2:]
             recovery = self._recover_tip(before.config, workpoint, progress,
                 trigger={"phase": "after_bias", "reason_code": "multi_tip", "iv_id": record.id,
-                         "before_scan_id": before.id, "scan_ids": [scan.id for scan in error.scans[-2:]],
-                         "scan_quality": [scan.stability for scan in error.scans[-2:]]})
+                         "before_scan_id": before.id, "scan_ids": [item["scan_id"] for item in attempts],
+                         "scan_quality": [item["frame_quality"] for item in attempts]})
             self._check_stop()
             baseline = self._acquire_scan(before.config, ScanRole.PREPARATION, workpoint, progress=progress)
             baseline.preparation["tip_recovery"] = recovery

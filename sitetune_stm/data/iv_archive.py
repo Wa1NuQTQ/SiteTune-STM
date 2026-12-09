@@ -201,7 +201,7 @@ class IVArchive:
         folder = self.root / day / self._identifier(batch_id)
         return {"grid_json": folder / "grid.json", "grid_index_csv": folder / "grid_index.csv"}
 
-    def save_grid(self, batch_id, started_at, cells, *, scan=None):
+    def save_grid(self, batch_id, started_at, cells, *, scan=None, geometry=None):
         """Journal every planned cell, including scans with no detected targets."""
         with self._lock:
             paths = self.grid_paths(batch_id, started_at)
@@ -238,7 +238,7 @@ class IVArchive:
                 "schema_version": 1, "batch_id": batch_id, "started_at": started_at,
                 "database_path": str(self.database.path.resolve()), "cells": cells,
                 "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-                "geometry": "7 nm squares; center first, then N, NE, E, SE, S, SW, W, NW; first grid center specified, subsequent grid centers (0, 0); X/Y in scanner coordinates",
+                "geometry": geometry or "7 nm squares; center first, then N, NE, E, SE, S, SW, W, NW; first grid center specified, subsequent grid centers (0, 0); X/Y in scanner coordinates",
             }), ensure_ascii=False, indent=2, allow_nan=False))
             return paths
 

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sitetune_stm.config import save_connection_version
 from sitetune_stm.domain.iv_sweep import IVBatchResult
 from sitetune_stm.domain.model import ModelRecord, ModelState
 from sitetune_stm.domain.training import TrainingConfig, TrainingStatus
@@ -63,8 +64,9 @@ class MainWindow(QMainWindow):
         )),
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, config_path: Path | None = None) -> None:
         super().__init__()
+        self.config_path = config_path
         self.setWindowTitle("SiteTune-STM")
         self.setMinimumSize(1000, 640)
         screen = self.screen().availableGeometry()
@@ -78,7 +80,7 @@ class MainWindow(QMainWindow):
         self.manipulation_page = ManipulationPage()
         self.corral_page = CorralPage(PosePage(corral=True))
         self.corral_factory = self.corral_store_factory = None
-        self.iv_map = SampleMapPage("experiment")
+        self.iv_map = SampleMapPage("experiment", plan_queue=False)
         self.manipulation_page.attach_planning_map(self.iv_map)
         self.iv_map.queue_changed.connect(self.manipulation_page.set_map_queue)
         self.iv_map.record_picked.connect(self._open_map_record)
@@ -659,7 +661,7 @@ class MainWindow(QMainWindow):
     def _annotation_scans(scans):
         return [scan for scan in scans
                 if not (scan.grid_context or {}).get("corral_stage")
-                and (scan.grid_context or {}).get("sample_map_kind") != "overview"]
+                and ((scan.grid_context or {}).get("sample_map_kind") != "overview" or PosePage.is_local(scan))]
 
     def _annotate_map_tile(self, scan_id: str) -> None:
         if self._device_busy or self.session_service is None:
@@ -770,28 +772,75 @@ class MainWindow(QMainWindow):
 
         run_in_thread(self, predict, finish, failed)
 
+    def _confirm_rt_version(self, service: NanonisService) -> bool:
+        if service.has_confirmed_version:
+            return True
+        connection = service.connection
+        entered, accepted = QInputDialog.getText(
+            self, "核对 Nanonis RT Engine 版本",
+            f"连接地址：{connection.host}:{connection.port}，当前协议配置：R{connection.version}\n"
+            "请在 Nanonis 的 Help → About 中查看 RT Engine 版本，并输入实际版本号。"
+            "可以带 R 前缀。",
+        )
+        if not accepted:
+            return False
+        digits = entered.strip().upper().removeprefix("R")
+        try:
+            if not digits.isascii() or not digits.isdecimal():
+                raise ValueError("请输入 Nanonis About 中的 RT Engine 版本号（数字，可带 R 前缀）。")
+            build = int(digits)
+            if build < 1:
+                raise ValueError("RT Engine 版本号必须大于 0。")
+            changed = build != connection.version
+            if changed:
+                if self.config_path is None:
+                    raise ValueError("本次启动没有指定配置文件，无法保存版本。")
+                response = QMessageBox.question(
+                    self, "更新 RT Engine 版本",
+                    f"当前配置为 R{connection.version}，你从 About 核对的版本为 R{build}。\n"
+                    f"是否将以下配置文件的 RT Engine 版本改为 R{build}，然后连接 STM？\n"
+                    f"{self.config_path}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if response != QMessageBox.StandardButton.Yes:
+                    return False
+                save_connection_version(
+                    self.config_path, host=connection.host, port=connection.port,
+                    previous=connection.version, build=build,
+                )
+            service.confirm_hardware_version(
+                build, f"操作人员在连接前核对 Nanonis Help → About，RT Engine R{build}",
+                update_protocol=changed,
+            )
+        except OSError as error:
+            QMessageBox.warning(self, "无法保存 RT Engine 版本", f"{self.config_path}\n{error}")
+            return False
+        except ValueError as error:
+            QMessageBox.warning(self, "未确认 RT Engine 版本", str(error))
+            return False
+        return True
+
     def _toggle_connection(self) -> None:
-        if self.nanonis_service is None or self._device_busy:
+        service = self.nanonis_service
+        if service is None or self._device_busy:
             return
-        if self.nanonis_service.is_connected():
+        if service.is_connected():
             try:
-                self.nanonis_service.disconnect()
+                service.disconnect()
             except Exception as error:
                 QMessageBox.critical(self, "断开 STM", str(error))
                 return
             self._apply_connection_state(False)
             return
+        if not self._confirm_rt_version(service):
+            return
         self._set_device_busy(True)
-        run_in_thread(
-            self, self.nanonis_service.connect, self._connected, self._task_failed
-        )
+        run_in_thread(self, service.connect, self._connected, self._task_failed)
 
     def _connected(self, _value=None) -> None:
         self._set_device_busy(False)
-        if self.nanonis_service.has_confirmed_version:
-            self.statusBar().showMessage("Nanonis 已连接")
-        else:
-            self.statusBar().showMessage("Nanonis 已连接 · I–V 操纵前请核对 RT Engine 版本，启动方式见 README")
+        self.statusBar().showMessage("Nanonis 已连接")
 
     def _apply_connection_state(self, connected: bool) -> None:
         self.corral_page.set_connected(connected)

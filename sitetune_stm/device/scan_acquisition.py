@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from nanonis.ExperimentClient import NanonisExperimentClient
+from sitetune_stm.device.scan_timing import NativeFrameTiming
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, ScanConfig, ScanDirection
 from sitetune_stm.domain.values import finite_float, integer_at_least
+from sitetune_stm.science.scan_grid import validate_grid_frame
 
 if TYPE_CHECKING:
     from sitetune_stm.device.controller import NanonisService
@@ -29,6 +31,7 @@ class AcquiredScan:
     nanonis_channel_names: dict[str, str]
     frame: tuple[float, float, float, float, float]
     buffer: tuple[int, tuple[int, ...], int, int]
+    scan_timing: dict | None = None
 
 
 class NativeScanAcquisition:
@@ -50,10 +53,26 @@ class NativeScanAcquisition:
 
     def run(
         self, config: ScanConfig, direction: str, timeout_ms: int, cancel: Event | None,
-        on_preview: Callable[[ScanConfig, np.ndarray], None] | None,
+        on_preview: Callable[[ScanConfig, np.ndarray], None] | None, *, frame_duration_s: float | None = None,
     ) -> AcquiredScan:
+        timing = None
+        evidence = None
         try:
             channels = self._configure(config, cancel)
+            if frame_duration_s is not None:
+                self.stage = "checking scan geometry for frame timing"
+                scan = self.client.scan
+                frame = tuple(self._call(scan.FrameGet))
+                buffer = scan_buffer_tuple(self._call(scan.BufferGet))
+                actual = _config_from_scan_readback(config, frame, buffer, channels)
+                validate_grid_frame(config, actual, label="定时")
+                if (actual.pixels_x, actual.pixels_y) != (config.pixels_x, config.pixels_y):
+                    raise ValueError("定时扫描的采样数与计划不一致，未启动扫描")
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError("扫描已取消，未设置扫速")
+                self.stage = "configuring and verifying scan speed"
+                timing = NativeFrameTiming(scan, self._call, actual.size_x, actual.pixels_y, frame_duration_s)
+                evidence = timing.apply()
             self.stage = "starting scan"
             if cancel is not None and cancel.is_set():
                 raise CancelledError("扫描已取消，未启动扫描")
@@ -65,7 +84,7 @@ class NativeScanAcquisition:
                          config.pixels_x, config.pixels_y, timeout_ms)
             self._wait_for_frame(config, channels, direction, timeout_ms, cancel, on_preview)
             _logger.info("Scan stopped; reading frame data")
-            return self._read_completed_frame(config, channels)
+            completed = self._read_completed_frame(config, channels)
         except Exception as exc:
             _logger.warning("Scan request failed while %s: %s", self.stage, exc)
             if (self.start_attempted and not self.stop_attempted
@@ -78,12 +97,35 @@ class NativeScanAcquisition:
                     pass
             if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
                 self.service.disconnect()
+                if timing is not None:
+                    exc.add_note("连接状态无法确认，请在原生界面核对扫描速度。")
+            elif timing is not None and self.service.is_connected():
+                try:
+                    timing.restore()
+                except Exception as restore_error:
+                    self._report_restore_error(restore_error)
+                    exc.add_note(str(restore_error))
             if isinstance(exc, TimeoutError):
                 raise TimeoutError(f"Nanonis scan request timed out while {self.stage}: {exc}") from exc
             raise
         finally:
             if self.preview is not None:
                 self.preview.close(wait=True)
+        if timing is not None:
+            try:
+                timing.restore()
+                evidence["restored"] = True
+            except Exception as error:
+                # Keep the completed image. Its caller archives it before
+                # stopping the queue on the recorded restoration failure.
+                self._report_restore_error(error)
+                evidence.update(restored=False, restore_error=str(error))
+        return replace(completed, scan_timing=evidence)
+
+    def _report_restore_error(self, error):
+        _logger.warning("Could not verify restoration of scan speed: %s", error)
+        if isinstance(error, (TimeoutError, ConnectionError, OSError)):
+            self.service.disconnect()
 
     def _configure(self, config, cancel):
         scan = self.client.scan

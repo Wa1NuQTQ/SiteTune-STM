@@ -44,6 +44,8 @@ Desktop.ini
 
 # SiteTune-STM runtime state: sessions, SQLite databases, Zarr scans, and training runs
 /data/
+/sitetune-stm.toml
+/restolo.toml
 .codex-remote-attachments/
 Ultralytics/
 

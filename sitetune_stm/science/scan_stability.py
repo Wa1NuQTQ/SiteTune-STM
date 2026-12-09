@@ -191,7 +191,7 @@ def _rectangle_sums(image, y0, y1, x0, x1):
             -integral[y1[:,None],x0[None,:]]+integral[y0[:,None],x0[None,:]])
 
 
-def _correlation_candidates(a, b):
+def _correlation_candidates(a, b, *, reference_valid=None, moving_valid=None):
     """Linear NCC normalized separately on each actual overlap, without wrap.
 
     Padding is not image evidence. Unlike a circular phase peak, a translation
@@ -199,23 +199,42 @@ def _correlation_candidates(a, b):
     """
     height,width = a.shape
     fft_shape = (cv2.getOptimalDFTSize(2*height-1),cv2.getOptimalDFTSize(2*width-1))
-    cross = np.fft.irfft2(np.fft.rfft2(b,s=fft_shape)*np.fft.rfft2(a,s=fft_shape).conj(),s=fft_shape)
     dy,dx = np.arange(1-height,height),np.arange(1-width,width)
-    cross = cross[np.ix_(dy%fft_shape[0],dx%fft_shape[1])]
+    indices = np.ix_(dy%fft_shape[0],dx%fft_shape[1])
+    def transform(values):
+        return np.fft.rfft2(values, s=fft_shape)
+    def cross_sum(reference, moving):
+        return np.fft.irfft2(moving*reference.conj(), s=fft_shape)[indices]
     ay0,ay1 = np.maximum(0,-dy),np.minimum(height,height-dy)
     ax0,ax1 = np.maximum(0,-dx),np.minimum(width,width-dx)
     by0,by1 = np.maximum(0,dy),np.minimum(height,height+dy)
     bx0,bx1 = np.maximum(0,dx),np.minimum(width,width+dx)
-    count = (ay1-ay0)[:,None]*(ax1-ax0)[None,:]
-    sa = _rectangle_sums(a,ay0,ay1,ax0,ax1)
-    sb = _rectangle_sums(b,by0,by1,bx0,bx1)
-    va = np.maximum(_rectangle_sums(a*a,ay0,ay1,ax0,ax1)-sa*sa/count,0)
-    vb = np.maximum(_rectangle_sums(b*b,by0,by1,bx0,bx1)-sb*sb/count,0)
+    geometric_count = (ay1-ay0)[:,None]*(ax1-ax0)[None,:]
+    if reference_valid is None and moving_valid is None:
+        cross = cross_sum(transform(a), transform(b))
+        count = geometric_count
+        sa = _rectangle_sums(a,ay0,ay1,ax0,ax1)
+        sb = _rectangle_sums(b,by0,by1,bx0,bx1)
+        saa = _rectangle_sums(a*a,ay0,ay1,ax0,ax1)
+        sbb = _rectangle_sums(b*b,by0,by1,bx0,bx1)
+    else:
+        # Compute both means and variances on exactly the same measured
+        # background at each shift. A mask edge must not look like a feature.
+        am, bm = transform(reference_valid), transform(moving_valid)
+        av, bv = transform(a*reference_valid), transform(b*moving_valid)
+        cross = cross_sum(av, bv)
+        count = np.maximum(1, np.rint(cross_sum(am, bm)))
+        sa, sb = cross_sum(av, bm), cross_sum(am, bv)
+        saa = cross_sum(transform(a*a*reference_valid), bm)
+        sbb = cross_sum(am, transform(b*b*moving_valid))
+    va = np.maximum(saa-sa*sa/count,0)
+    vb = np.maximum(sbb-sb*sb/count,0)
     denominator = np.sqrt(va*vb)
     score = np.divide(cross-sa*sb/count,denominator,out=np.full_like(cross,-1.),where=denominator>1e-8)
     # A wider search diagnoses lost overlap instead of reporting an unrelated
     # small shift from a severely constrained search area.
-    score[count < a.size*MIN_CANDIDATE_OVERLAP_FRACTION] = -1
+    score[geometric_count < a.size*MIN_CANDIDATE_OVERLAP_FRACTION] = -1
+    score[count < geometric_count*.4] = -1
     score[(ay1-ay0) < height*.3,:] = -1
     score[:,(ax1-ax0) < width*.3] = -1
     score = np.clip(score,-1,1).astype(np.float32)
@@ -362,7 +381,7 @@ def _alignment_score(a, b, dx, dy):
     return float(np.clip(np.corrcoef(x,y)[0,1],-1,1))
 
 
-def _compare_aliases(a, b, first, second):
+def _compare_aliases(a, b, first, second, *, reference_valid=None, moving_valid=None):
     """Compare competing shifts on identical pixels, without a small-motion prior.
 
     Whole-overlap scores have different spatial support and are not paired
@@ -379,13 +398,25 @@ def _compare_aliases(a, b, first, second):
                 "min_relative_loss_gain": ALIAS_MIN_RELATIVE_LOSS_GAIN}
     if min(end-start) < 32:
         return evidence
-    aligned = [cv2.warpAffine(b, np.float32(((1, 0, dx), (0, 1, dy))), (width, height),
-                             flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP) for dx, dy in shifts]
+    matrices = [np.float32(((1, 0, dx), (0, 1, dy))) for dx, dy in shifts]
+    aligned = [cv2.warpAffine(b, matrix, (width, height), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+               for matrix in matrices]
+    common = None
+    if reference_valid is not None:
+        common = reference_valid.copy()
+        # A cubic interpolation footprint spans up to four pixels per axis.
+        support = cv2.erode(moving_valid.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+        for matrix in matrices:
+            common &= cv2.warpAffine(support, matrix, (width, height),
+                                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) >= 1
     for rows in np.array_split(np.arange(start[1], end[1]), 2):
         for columns in np.array_split(np.arange(start[0], end[0]), 2):
             region = np.ix_(rows, columns)
-            reference = a[region].ravel()
-            values = [image[region].ravel() for image in aligned]
+            pixels = common[region] if common is not None else slice(None)
+            reference = a[region][pixels].ravel()
+            values = [image[region][pixels].ravel() for image in aligned]
+            if common is not None and reference.size < 64:
+                continue
             if min(float(reference.std()), *(float(value.std()) for value in values)) < .05:
                 continue
             correlations = [float(np.corrcoef(reference, value)[0, 1]) for value in values]

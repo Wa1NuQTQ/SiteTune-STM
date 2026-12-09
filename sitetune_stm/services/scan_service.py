@@ -18,6 +18,9 @@ from sitetune_stm.data.repositories import ScanRepository
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan, ScanConfig, ScanRole
 from sitetune_stm.domain.values import finite_float, integer_at_least
 from sitetune_stm.domain.workpoint import imaging_readback
+from sitetune_stm.science.corral_tip import (
+    CORRAL_LOCAL_REPLICA_METHOD, CORRAL_REPLICA_METHOD, CORRAL_STREAK_METHOD, consistent_replica_offsets,
+)
 from sitetune_stm.science.scan_stability import compare_scan_stability
 from sitetune_stm.science.scanline_artifacts import scanline_rescan_evidence
 from sitetune_stm.science.scan_grid import GRID_SIDE_M, validate_grid_frame
@@ -32,6 +35,14 @@ _logger = logging.getLogger(__name__)
 MAX_SCAN_FRAMES = 5
 
 
+def iv_frame_duration_s(config: ScanConfig) -> float | None:
+    """Nominal raster time for one I–V image, including forward and return lines."""
+    for side, seconds in ((100e-9, 210.), (GRID_SIDE_M, 131.)):
+        if all(math.isclose(extent, side, rel_tol=1e-6) for extent in (config.size_x, config.size_y)):
+            return seconds
+    return None
+
+
 def _scan_workpoint_matches(readback: dict, reference: dict) -> bool:
     return (
         readback["z_feedback"] and readback["z_status"] == 2
@@ -43,6 +54,13 @@ def _scan_workpoint_matches(readback: dict, reference: dict) -> bool:
 def validate_tip_scan_resolution(config: ScanConfig) -> None:
     if not tip_resolution_supported((config.pixels_y, config.pixels_x)):
         raise ValueError(f"针尖质量检查的有效短边至少需要 {MIN_ANALYSIS_SIDE} 像素，请提高扫描分辨率")
+
+
+def _multi_tip_quality(ghosts):
+    message = ("操纵前后对照检出局部重影" if ghosts.get("method") == CORRAL_LOCAL_REPLICA_METHOD
+               else "检测到高可信重影")
+    return {"state": "quality_error", "reason_code": "multi_tip",
+            "reason": message, "multi_tip": ghosts}
 
 
 def inspect_frame_quality(image, valid=None) -> dict:
@@ -60,23 +78,114 @@ def inspect_frame_quality(image, valid=None) -> dict:
     ghosts = multi_tip_evidence(image, valid)
     if ghosts is not None:
         if ghosts["confidence"] == "strong":
-            result["frame_quality"] = {"state": "quality_error", "reason_code": "multi_tip",
-                                       "reason": "检测到高可信重影", "multi_tip": ghosts}
+            result["frame_quality"] = _multi_tip_quality(ghosts)
         else:
             result["tip_replica_hint"] = ghosts
     return result
 
 
+def _strong_tip_offsets(evidence):
+    if not evidence or evidence.get("confidence") != "strong":
+        return ()
+    primary = (evidence.get("dx_px"), evidence.get("dy_px"))
+
+    def valid(pair):
+        return (isinstance(pair, (list, tuple)) and len(pair) == 2
+                and all(isinstance(v, (int, float, np.integer, np.floating)) and math.isfinite(v) for v in pair)
+                and math.hypot(*pair) > 0)
+
+    if not valid(primary):
+        return ()
+    if evidence.get("method") == CORRAL_REPLICA_METHOD:
+        # Only the reference comparison publishes independently validated equivalent
+        # image offsets. Other detectors may publish unverified search candidates.
+        offsets = evidence.get("supported_image_offsets_px")
+        if isinstance(offsets, (list, tuple)):
+            verified = [tuple(pair) for pair in offsets if valid(pair)]
+            if primary in verified:
+                return verified
+    return (primary,)
+
+
+def _local_replica_pair(first, second):
+    if (first.get("method") != CORRAL_LOCAL_REPLICA_METHOD or second.get("method") != CORRAL_LOCAL_REPLICA_METHOD
+            or not first.get("reference_scan_id") or first["reference_scan_id"] != second.get("reference_scan_id")):
+        return None
+    for a in first.get("local_windows") or ():
+        for b in second.get("local_windows") or ():
+            if a["bounds_px"] != b["bounds_px"]:
+                continue
+            offsets = (a["dx_px"], a["dy_px"]), (b["dx_px"], b["dy_px"])
+            if not consistent_replica_offsets(*offsets):
+                continue
+            blocks_a, blocks_b = ({(item["row"], item["col"]) for item in window["block_evidence"]}
+                                  for window in (a, b))
+            common = blocks_a & blocks_b
+            if len(common) >= 3 and len({r for r, _ in common}) >= 2 and len({c for _, c in common}) >= 2:
+                return offsets
+    return None
+
+
+def matching_tip_offset_pair(first: dict | None, second: dict | None) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    a, b = _strong_tip_offsets(first), _strong_tip_offsets(second)
+    if not a or not b:
+        return None
+    if CORRAL_LOCAL_REPLICA_METHOD in (first.get("method"), second.get("method")):
+        return _local_replica_pair(first, second)
+    for before in a:
+        for after in b:
+            if consistent_replica_offsets(before, after):
+                return before, after
+    return None
+
+
 def matching_tip_ghosts(first: dict | None, second: dict | None) -> bool:
-    if first is None or second is None:
-        return False
-    if first.get("confidence") != "strong" or second.get("confidence") != "strong":
-        return False
-    ax, ay = first["dx_px"], first["dy_px"]
-    bx, by = second["dx_px"], second["dy_px"]
-    # The sign of the replica displacement can swap between frames.
-    error = min(math.hypot(ax - bx, ay - by), math.hypot(ax + bx, ay + by))
-    return error <= max(1.5, .15 * min(math.hypot(ax, ay), math.hypot(bx, by)))
+    return matching_tip_offset_pair(first, second) is not None
+
+
+def _streak_region(evidence):
+    if (not isinstance(evidence, dict) or evidence.get("method") != CORRAL_STREAK_METHOD
+            or evidence.get("confidence") != "strong"
+            or not isinstance(evidence.get("reference_scan_id"), str) or not evidence["reference_scan_id"]):
+        return None
+    bounds = evidence.get("region_norm_xyxy")
+    if (not isinstance(bounds, (list, tuple)) or len(bounds) != 4
+            or not all(isinstance(v, (float, int, np.floating, np.integer))
+                       and not isinstance(v, bool) and 0 <= v <= 1 for v in bounds)):
+        return None
+    x0, y0, x1, y1 = bounds
+    return bounds if x0 < x1 and y0 < y1 else None
+
+
+def _independent_verification_pair(first: Scan, second: Scan, reference_id: str) -> bool:
+    p, q = first.preparation or {}, second.preparation or {}
+    return (bool(p.get("sequence_id")) and p["sequence_id"] == q.get("sequence_id")
+            and isinstance(p.get("frame_number"), int) and q.get("frame_number") == p["frame_number"] + 1
+            and reference_id not in (first.id, second.id)
+            and not np.array_equal(first.channels[ANALYSIS_CHANNEL], second.channels[ANALYSIS_CHANNEL]))
+
+
+def _persistent_tip_problem(scans: Sequence[Scan]) -> str | None:
+    if not scans:
+        return None
+    last = scans[-1]
+    streaks = (last.stability or {}).get("corral_streaks")
+    if _streak_region(streaks) is not None and streaks["reference_scan_id"] != last.id:
+        return "corral_streaks"
+    if len(scans) < 2:
+        return None
+    first, second = scans[-2:]
+    if first.id == second.id:
+        return None
+    a, b = first.stability or {}, second.stability or {}
+    if b.get("duplicate_replica_frame_id") == first.id or b.get("duplicate_streak_frame_id") == first.id:
+        return None
+    if matching_tip_ghosts(a.get("multi_tip"), b.get("multi_tip")):
+        ghost = a["multi_tip"]
+        if (ghost.get("method") != CORRAL_LOCAL_REPLICA_METHOD
+                or _independent_verification_pair(first, second, ghost["reference_scan_id"])):
+            return "multi_tip"
+    return None
 
 
 class StableScanFailure(RuntimeError):
@@ -88,12 +197,7 @@ class StableScanFailure(RuntimeError):
 
     @property
     def persistent_tip_problem(self) -> str | None:
-        if len(self.scans) < 2 or self.scans[-1].id == self.scans[-2].id:
-            return None
-        first, second = (scan.stability or {} for scan in self.scans[-2:])
-        if matching_tip_ghosts(first.get("multi_tip"), second.get("multi_tip")):
-            return "multi_tip"
-        return None
+        return _persistent_tip_problem(self.scans)
 
 
 @dataclass(frozen=True)
@@ -151,6 +255,7 @@ class ScanBatchResult:
 
 class ScanService:
     STABILITY_MAX_FRAMES = MAX_SCAN_FRAMES
+    POST_MAX_FRAMES = 2
 
     def __init__(
         self,
@@ -200,7 +305,7 @@ class ScanService:
 
     def _acquire_frame(
         self, config, timeout_ms=None, *, operator_confirmed=False, cancel_event=None,
-        workpoint=None, grid_context=None, on_preview=None,
+        workpoint=None, grid_context=None, on_preview=None, frame_duration_s=None,
     ) -> Scan:
         if operator_confirmed is not True:
             raise PermissionError("请先确认本次扫描的具体参数与开始/结束操作")
@@ -214,6 +319,7 @@ class ScanService:
         acquired = self.nanonis_service.acquire_scan(
             config, timeout_ms=effective_timeout_ms, operator_confirmed=True,
             cancel_event=cancel_event, scan_direction=self._next_scan_direction,
+            **({"frame_duration_s": frame_duration_s} if frame_duration_s is not None else {}),
             **({"on_preview": on_preview} if on_preview is not None else {}),
         )
         self._next_scan_direction = "down" if self._next_scan_direction == "up" else "up"
@@ -221,26 +327,48 @@ class ScanService:
         # transfer must not discard that evidence; callers stop before the next action.
         scan_workpoint = deepcopy(workpoint) if workpoint is not None else {}
         scan_workpoint["tip_epoch"] = self.tip_epoch
+        timing = getattr(acquired, "scan_timing", None)
         return Scan(config=acquired.config, channels=acquired.channels, workpoint=scan_workpoint,
-                    grid_context=deepcopy(grid_context))
+                    grid_context=deepcopy(grid_context),
+                    preparation={"scan_timing": timing} if timing is not None else None)
 
     def acquire_stable(
         self, config: ScanConfig, tolerance_px: float, timeout_ms: int | None = None, *,
         operator_confirmed: bool = False, cancel_event: Event | None = None,
+        frame_duration_s: float | None = None,
         on_progress: Callable[[str], None] | None = None,
         role: ScanRole | str = ScanRole.INITIAL,
         workpoint: dict | None = None, grid_context: dict | None = None,
         before_frame: Callable[[int], None] | None = None,
         on_frame: Callable[[int, Scan], None] | None = None,
         accept_stable_frame: Callable[[int, Scan], bool] | None = None,
+        review_post_frame: Callable[[int, Scan], bool] | None = None,
+        replica_check: Callable[[Scan], dict | None] | None = None,
+        streak_check: Callable[[Scan], dict | None] | None = None,
         on_preview: Callable[[int, ScanConfig, np.ndarray], None] | None = None,
     ) -> Scan:
-        """Return a stable frame. Additional scientific checks can request another
-        adjacent comparison using the remaining budget of this same sequence.
+        """Use adjacent stability for baselines, or independent reviews for I–V post frames.
+
+        Each I–V post frame is saved before review. Its reviewer compares it with
+        the original pre-bias image and can request one more acquisition.
+        Corral verification interrupts after saving a frame with new clustered
+        streaks, or two independent frames with matching replica offsets.
         """
         role = self.repository.validate_role(role)
         if role not in {ScanRole.INITIAL, ScanRole.APPLICATION, ScanRole.PREPARATION, ScanRole.POST}:
             raise ValueError("历史局部图角色不能用于新的稳定扫描")
+        post_review = review_post_frame is not None
+        if post_review and (role is not ScanRole.POST or accept_stable_frame is not None):
+            raise ValueError("逐帧复核仅用于 I–V 后图")
+        if replica_check is not None and (role is not ScanRole.POST or post_review):
+            raise ValueError("参考图重影核对仅用于相邻帧稳定性检查的操纵后复扫")
+        if streak_check is not None and (role is not ScanRole.POST or post_review
+                or (grid_context or {}).get("corral_stage") != "verification"
+                or not (grid_context or {}).get("corral_run_id")):
+            raise ValueError("局部横向拖痕核对仅用于围栏操纵后的原区复扫")
+        max_frames = self.POST_MAX_FRAMES if post_review else self.STABILITY_MAX_FRAMES
+        sequence_kind = "post_scan" if post_review else "stable_scan"
+        label = "操纵后复扫" if post_review else "稳定扫描"
         if role is not ScanRole.INITIAL and before_frame is None:
             raise PermissionError("真机稳定扫描需要逐帧操作授权")
         tolerance_px = finite_float(tolerance_px, "允许位移")
@@ -249,7 +377,7 @@ class ScanService:
         self._validate_analysis_config(config)
         validate_tip_scan_resolution(config)
         if operator_confirmed is not True:
-            raise PermissionError("请先确认稳定扫描参数及最多五帧的稳定性检查")
+            raise PermissionError(f"请先确认{label}参数及最多 {max_frames} 帧的计划")
         sequence_id = uuid4().hex
         previous = previous_state = None
         previous_quality_bad = False
@@ -257,11 +385,12 @@ class ScanService:
         frame_ids = []
         frames = []
         last_reason = "尚无相邻帧"
-        for number in range(1, self.STABILITY_MAX_FRAMES + 1):
+        for number in range(1, max_frames + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise CancelledError("稳定扫描已停止；已完成帧保留")
             if on_progress is not None:
-                on_progress(f"稳定扫描 {number}/{self.STABILITY_MAX_FRAMES} · 等待完整帧")
+                timing = f" · 预计每帧 {frame_duration_s:g} 秒" if frame_duration_s is not None else ""
+                on_progress(f"{label} {number}/{max_frames}{timing} · 等待完整帧")
             if before_frame is not None and before_frame(number) is False:
                 raise PermissionError("未授权本帧扫描，已停止")
             before = self.nanonis_service.read_workpoint()
@@ -283,26 +412,32 @@ class ScanService:
                                   scan_start_readback_at_utc=datetime.now(timezone.utc).isoformat())
             scan = self._acquire_frame(config, timeout_ms, operator_confirmed=True,
                                        workpoint=scan_workpoint, grid_context=grid_context,
+                                       frame_duration_s=frame_duration_s,
                                        **({"on_preview": lambda cfg, image: on_preview(number, cfg, image)}
                                           if on_preview is not None else {}))
             frame_ids.append(scan.id)
             frames.append(scan)
-            scan.preparation = {"kind": "stable_scan", "sequence_id": sequence_id,
+            scan.preparation = {**(scan.preparation or {}), "kind": sequence_kind, "sequence_id": sequence_id,
                 "frame_number": number, "frame_count": number,
-                "max_frames": self.STABILITY_MAX_FRAMES, "scan_direction": direction,
+                "max_frames": max_frames, "scan_direction": direction,
                 "frame_ids": list(frame_ids)}
             adopted = False
             quality_error = False
             evidence = {"state": "reference", "reason": "首帧，等待下一帧比较"}
             try:
+                restore_error = scan.preparation.get("scan_timing", {}).get("restore_error")
                 try:
                     after = self.nanonis_service.read_workpoint()
                 except Exception as error:
                     scan.workpoint.update(scan_end_readback=None, scan_end_readback_error=str(error))
-                    raise
+                    if not restore_error:
+                        raise
+                else:
+                    scan.workpoint["scan_end_readback"] = deepcopy(after)
                 finally:
                     scan.workpoint["scan_end_readback_at_utc"] = datetime.now(timezone.utc).isoformat()
-                scan.workpoint["scan_end_readback"] = deepcopy(after)
+                if restore_error:
+                    raise ValueError(f"扫描完成后未能恢复原生扫速：{restore_error}")
                 if not _scan_workpoint_matches(after, before):
                     raise ValueError("扫描期间成像工作点或反馈状态改变，完整帧未采用")
                 validate_tip_scan_resolution(scan.config)
@@ -317,9 +452,32 @@ class ScanService:
                 else:
                     scan.preparation.update(inspect_frame_quality(scan.channels[ANALYSIS_CHANNEL]))
                 quality = scan.preparation["frame_quality"]
+                if quality is None and replica_check is not None:
+                    ghosts = replica_check(scan)
+                    if ghosts is not None:
+                        if ghosts["confidence"] == "strong":
+                            quality = _multi_tip_quality(ghosts)
+                            scan.preparation["frame_quality"] = quality
+                        else:
+                            scan.preparation.setdefault("tip_replica_hint", ghosts)
+                if streak_check is not None and (quality is None or quality.get("reason_code") in
+                                                 {"multi_tip", "scanline_rescan"}):
+                    streaks = streak_check(scan)
+                    if _streak_region(streaks) is not None:
+                        label = ("大范围横向断带" if streaks.get("evidence_kind") == "widespread_scanline_disturbance"
+                                 else "局部成片横向拖痕")
+                        reason = f"操纵前后对照检出{label}"
+                        if quality is None:
+                            quality = {"state": "quality_error", "reason_code": "corral_streaks"}
+                        else:
+                            reason = f"{quality['reason']}；{reason}"
+                        quality = {**quality, "reason": reason, "corral_streaks": streaks}
+                        scan.preparation["frame_quality"] = quality
                 quality_error = quality is not None
                 if quality_error:
                     evidence = quality
+                elif post_review:
+                    evidence = {"state": "captured", "reason": "复扫图已通过采集检查"}
                 if previous is not None:
                     a, b = previous.config, scan.config
                     if (a.pixels_x != b.pixels_x or a.pixels_y != b.pixels_y
@@ -327,12 +485,21 @@ class ScanService:
                             or any(not math.isclose(getattr(a, key), getattr(b, key), rel_tol=1e-6, abs_tol=1e-12)
                                    for key in ("center_x", "center_y", "size_x", "size_y"))):
                         raise ValueError("稳定扫描视野或采样配置改变，不能比较相邻帧")
-                    if not quality_error and previous_quality_bad:
+                    replica = replica_check is not None and evidence.get("reason_code") == "multi_tip"
+                    streaks = evidence.get("corral_streaks")
+                    if (replica or streaks) and np.array_equal(
+                            previous.channels[ANALYSIS_CHANNEL], scan.channels[ANALYSIS_CHANNEL]):
+                        evidence = {**evidence, "reason": "相邻异常帧的原始 Z 图完全相同，等待独立复扫"}
+                        if replica:
+                            evidence["duplicate_replica_frame_id"] = previous.id
+                        if streaks:
+                            evidence["duplicate_streak_frame_id"] = previous.id
+                    if not post_review and not quality_error and previous_quality_bad:
                         # Keep adjacent-frame geometry/workpoint checks above,
                         # but require two clean frames after a rejected frame.
                         evidence = {"state": "reference", "previous_scan_id": previous.id,
                                     "reason": "上一帧存在成像异常，等待下一张清晰帧比较"}
-                    elif not quality_error:
+                    elif not post_review and not quality_error:
                         result = compare_scan_stability(
                             previous.channels[ANALYSIS_CHANNEL], scan.channels[ANALYSIS_CHANNEL], tolerance_px,
                         )
@@ -355,8 +522,8 @@ class ScanService:
                 adopted = adopted and not cancelled
                 attempts.append({"scan_id": scan.id, "frame_number": number,
                                  "scan_direction": direction, **evidence})
-                scan.stability = {"kind": "stable_scan", "sequence_id": sequence_id,
-                    "tolerance_px": tolerance_px, "max_frames": self.STABILITY_MAX_FRAMES,
+                scan.stability = {"kind": sequence_kind, "sequence_id": sequence_id,
+                    "tolerance_px": tolerance_px, "max_frames": max_frames,
                     "adopted": adopted, "cancelled": cancelled, "attempts": deepcopy(attempts), **evidence}
                 scan.preparation["adopted"] = adopted
                 # Keep even rejected post-bias images on the post side of the archive.
@@ -364,7 +531,7 @@ class ScanService:
                 self.repository.add(scan, role=saved_role)
                 _logger.info(
                     "扫描稳定检查 %d/%d：sequence=%s scan=%s state=%s adopted=%s cancelled=%s path=%s",
-                    number, self.STABILITY_MAX_FRAMES, sequence_id, scan.id,
+                    number, max_frames, sequence_id, scan.id,
                     evidence["state"], adopted, cancelled, scan.zarr_path,
                 )
                 if on_frame is not None:
@@ -374,13 +541,27 @@ class ScanService:
             if on_progress is not None:
                 motion = evidence.get("motion_px")
                 detail = f" · 整体 {motion:.3f} px · 局部残差 {evidence['deformation_px']:.3f} px" if motion is not None else ""
-                on_progress(f"稳定扫描 {number}/{self.STABILITY_MAX_FRAMES} · {last_reason}{detail}")
-            if adopted and (accept_stable_frame is None or accept_stable_frame(number, scan)):
+                on_progress(f"{label} {number}/{max_frames} · {last_reason}{detail}")
+            if ((replica_check is not None and evidence.get("reason_code") == "multi_tip")
+                    or evidence.get("corral_streaks")):
+                problem = _persistent_tip_problem(frames)
+                if problem:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError("稳定扫描已停止；完整帧已留档，不进入后续流程")
+                    description = ("复扫检出成片横向拖痕" if problem == "corral_streaks"
+                                   else "连续两张复扫检出相同位移的高可信重影")
+                    raise StableScanFailure(f"{description}，完整帧已留档", tuple(frames))
+            if review_post_frame is not None:
+                if review_post_frame(number, scan):
+                    return scan
+            elif adopted and (accept_stable_frame is None or accept_stable_frame(number, scan)):
                 return scan
             previous, previous_state = scan, before
             previous_quality_bad = quality_error
+        if post_review:
+            raise StableScanFailure(f"复扫已达 {max_frames} 帧，完整帧已留档", tuple(frames))
         raise StableScanFailure(
-            f"稳定扫描 {self.STABILITY_MAX_FRAMES} 帧内未稳定：{last_reason}；完整帧已留档，已停止后续操作",
+            f"稳定扫描 {max_frames} 帧内未稳定：{last_reason}；完整帧已留档，已停止后续操作",
             tuple(frames),
         )
 
@@ -420,6 +601,7 @@ class ScanService:
 
             return self.acquire_stable(
                 config, tolerance_px, role=ScanRole.INITIAL, operator_confirmed=True,
+                frame_duration_s=iv_frame_duration_s(config),
                 cancel_event=cancel_event, grid_context={**acquisition, **context},
                 workpoint=reference, on_progress=report, on_preview=on_preview,
             )

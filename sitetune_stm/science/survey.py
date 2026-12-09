@@ -82,29 +82,41 @@ def survey_assembly_mask(overview: Scan, cell_side_m: float) -> np.ndarray | Non
     return area
 
 
-def _axis_tiles(center: float, extent: float, pixels: int):
+def _axis_tiles(center: float, extent: float, pixels: int, grid_center: float = 0., tolerance: float = 1e-9):
     """Full fixed-lattice intervals and their pixel-centre slices, in increasing STM coordinates."""
     step = extent / (pixels - 1)
     origin = center - extent / 2
-    tolerance = 1e-9  # in grid indices or pixels; includes exact boundaries after round-off
-    first = ceil((origin + GRID_SIDE_M / 2) / GRID_SIDE_M - tolerance)
-    last = floor((center + extent / 2 - GRID_SIDE_M / 2) / GRID_SIDE_M + tolerance)
+    first = ceil((origin + GRID_SIDE_M / 2 - grid_center) / GRID_SIDE_M - tolerance)
+    last = floor((center + extent / 2 - GRID_SIDE_M / 2 - grid_center) / GRID_SIDE_M + tolerance)
     for index in range(first, last + 1):
-        left = ((index - 0.5) * GRID_SIDE_M - origin) / step
-        right = ((index + 0.5) * GRID_SIDE_M - origin) / step
+        left = (grid_center + (index - 0.5) * GRID_SIDE_M - origin) / step
+        right = (grid_center + (index + 0.5) * GRID_SIDE_M - origin) / step
         yield index, slice(max(0, ceil(left - tolerance)), min(pixels, floor(right + tolerance) + 1))
 
 
-def survey_tiles(overview: Scan) -> tuple[tuple[str, ScanConfig], ...]:
+def survey_tiles(overview: Scan, *, centered: bool = False,
+                 assembly_only: bool = True) -> tuple[tuple[str, ScanConfig], ...]:
+    """Select full cells, optionally centering the lattice on a new experiment region."""
     config = overview.config
     if min(config.size_x, config.size_y) < GRID_SIDE_M:
         return ()
-    area = survey_assembly_mask(overview, GRID_SIDE_M)
+    area = (survey_assembly_mask(overview, GRID_SIDE_M) if assembly_only
+            else np.ones((config.pixels_y, config.pixels_x), dtype=bool))
     if area is None:
         return ()
-    columns = list(_axis_tiles(config.center_x, config.size_x, config.pixels_x))
+    anchor_x = config.center_x if centered else 0.
+    anchor_y = config.center_y if centered else 0.
+    tolerance = 1e-6 if centered else 1e-9
+    if centered:
+        # Even cell counts straddle the region center. Odd counts include a
+        # central cell. This also keeps native float32 round-off at full edges.
+        if floor(config.size_x / GRID_SIDE_M + tolerance) % 2 == 0:
+            anchor_x += GRID_SIDE_M / 2
+        if floor(config.size_y / GRID_SIDE_M + tolerance) % 2 == 0:
+            anchor_y += GRID_SIDE_M / 2
+    columns = list(_axis_tiles(config.center_x, config.size_x, config.pixels_x, anchor_x, tolerance))
     candidates = []
-    for row, ys in _axis_tiles(config.center_y, config.size_y, config.pixels_y):
+    for row, ys in _axis_tiles(config.center_y, config.size_y, config.pixels_y, anchor_y, tolerance):
         for column, xs in (columns if row % 2 == 0 else reversed(columns)):
             cell = area[ys, xs]
             if cell.mean() < MIN_CELL_COVERAGE:
@@ -112,7 +124,7 @@ def survey_tiles(overview: Scan) -> tuple[tuple[str, ScanConfig], ...]:
             quarters = (part for half in np.array_split(cell, 2) for part in np.array_split(half, 2, axis=1))
             if any(part.mean() < MIN_QUADRANT_COVERAGE for part in quarters):
                 continue
-            scan = replace(config, center_x=column * GRID_SIDE_M, center_y=row * GRID_SIDE_M,
+            scan = replace(config, center_x=anchor_x + column * GRID_SIDE_M, center_y=anchor_y + row * GRID_SIDE_M,
                            size_x=GRID_SIDE_M, size_y=GRID_SIDE_M, pixels_x=MAP_PIXELS, pixels_y=MAP_PIXELS)
             candidates.append((f"{column}:{row}", scan))
     return tuple(candidates)

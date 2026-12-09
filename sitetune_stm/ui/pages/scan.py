@@ -25,7 +25,9 @@ from sitetune_stm.domain.scan import (
     ScanConfig,
     ScanDirection,
 )
-from sitetune_stm.services.scan_service import ScanBatchResult, ScanService, validate_tip_scan_resolution
+from sitetune_stm.services.scan_service import (
+    ScanBatchResult, ScanService, iv_frame_duration_s, validate_tip_scan_resolution,
+)
 from sitetune_stm.device.scan_acquisition import align_scan_config
 from sitetune_stm.science.survey import MAP_PIXELS
 from sitetune_stm.science.scan_grid import GRID_SIDE_M
@@ -275,14 +277,16 @@ class ExperimentPage(QWidget):
             configs = tuple(self._queued_configs) or (self.read_scan_config(),)
             for config in configs:
                 validate_tip_scan_resolution(config)
-        except ValueError as error:
-            QMessageBox.warning(self, "初扫", str(error))
-            return
-        tolerance_px = self.stability_tolerance.value()
-        if not self._confirm_scan_queue(configs):
+            tolerance_px = self.stability_tolerance.value()
+            if not self._confirm_scan_queue(configs):
+                return
+        except Exception as error:
+            _logger.exception("Could not prepare the initial scan queue")
+            self._show_scan_error(f"未启动 · {type(error).__name__}: {error}")
             return
         self._running = True
         self._stop_requested.clear()
+        self._set_scan_status(f"扫描队列已启动 · {len(configs)} 项")
         self._update_queue_state()
         self.device_busy_changed.emit(True)
         service = self.scan_service
@@ -306,14 +310,17 @@ class ExperimentPage(QWidget):
         self.stop_button.setText("正在停止")
 
     def _confirm_scan_queue(self, configs: tuple[ScanConfig, ...]) -> bool:
+        nanonis = self.scan_service.nanonis_service
         descriptions = []
         for index, config in enumerate(configs, 1):
             effective = align_scan_config(config)
+            duration = iv_frame_duration_s(effective)
             descriptions.append(
                 f"{index}. 中心 ({effective.center_x_nm:.3f}, {effective.center_y_nm:.3f}) nm；"
                 f"范围 {effective.size_x_nm:.3f} × {effective.size_y_nm:.3f} nm；"
                 f"实际像素 {effective.pixels_x} × {effective.pixels_y}；"
                 f"通道 {', '.join(effective.channels)}；读回方向 {effective.direction.value}"
+                + (f" · 目标帧时长 {duration:g} 秒" if duration is not None else "")
             )
         dialog = QMessageBox(self)
         dialog.setWindowTitle("开始初扫")

@@ -2,23 +2,26 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import replace
 import json
 from pathlib import Path
 
 from sitetune_stm.config import AppConfig
+from sitetune_stm.runtime import application_root, config_file
 from sitetune_stm.domain.serialization import diagnostic_value
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SiteTune-STM desktop and read-only STM diagnostics")
     parser.add_argument("command", nargs="?", choices=("desktop", "diagnostics"), default="desktop")
-    parser.add_argument("--host", default=AppConfig.host, help="Nanonis host (default: %(default)s)")
-    parser.add_argument("--port", type=int, default=AppConfig.port,
-                        help="Nanonis measurement port (default: %(default)s)")
-    parser.add_argument("--iv-live-port", type=int, default=AppConfig.iv_live_port,
-                        help="I–V live read port (default: %(default)s)")
-    parser.add_argument("--iv-stop-port", type=int, default=AppConfig.iv_stop_port,
-                        help="I–V stop port (default: %(default)s)")
+    parser.add_argument("--config", type=Path,
+                        help="Runtime TOML; relative data and model paths use its directory")
+    parser.add_argument("--host", help="Override the configured Nanonis host")
+    parser.add_argument("--port", type=int, help="Override the configured measurement port")
+    parser.add_argument("--iv-live-port", type=int, help="Override the configured I-V live read port")
+    parser.add_argument("--iv-stop-port", type=int, help="Override the configured I-V stop port")
+    parser.add_argument("--simulator", action="store_true",
+                        help="Legacy Simulator mode (unavailable with the current device controller)")
     parser.add_argument("--operator-read-confirmed", action="store_true",
                         help="Operator has confirmed hardware is ready for read-only queries")
     parser.add_argument("--actual-build", type=int,
@@ -30,19 +33,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--amplifier-evidence",
                         help="Operator-verified actual amplifier gain and source; records evidence only")
     args = parser.parse_args(argv)
-    build = AppConfig.nanonis_version if args.actual_build is None else args.actual_build
-    settings = dict(host=args.host, port=args.port, iv_live_port=args.iv_live_port,
-                    iv_stop_port=args.iv_stop_port, nanonis_version=build)
+    path = args.config.resolve() if args.config is not None else config_file(application_root())
+    if args.config is not None and not path.is_file():
+        parser.error(f"Runtime configuration file does not exist: {path}")
+    try:
+        config = AppConfig.load(path)
+        overrides = {name: getattr(args, name) for name in ("host", "port", "iv_live_port", "iv_stop_port")
+                     if getattr(args, name) is not None}
+        if args.actual_build is not None:
+            overrides["nanonis_version"] = args.actual_build
+        if args.simulator:
+            overrides["connection_mode"] = "simulator"
+        config = replace(config, **overrides)
+        config.require_supported_endpoint()
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.command == "desktop":
         if args.version_evidence is not None and (args.actual_build is None or not args.version_evidence.strip()):
             parser.error("请核实 About 中的真实版本，同时提供 --actual-build 和非空的 --version-evidence")
-        try:
-            config = AppConfig(**settings)
-        except ValueError as error:
-            parser.error(str(error))
         from sitetune_stm.app import main as desktop_main
 
-        return desktop_main(config=config, version_evidence=args.version_evidence)
+        return desktop_main(config=config, config_path=path, version_evidence=args.version_evidence)
     from sitetune_stm.bootstrap import build_device_service
     from sitetune_stm.device.diagnostics import read_device_report
 
@@ -51,7 +62,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise PermissionError("执行真机只读诊断前，操作人员须确认设备可读取：--operator-read-confirmed")
         if args.actual_build is None or not args.version_evidence or not args.version_evidence.strip():
             raise PermissionError("请核实 About 中的真实版本，提供 --actual-build 和 --version-evidence")
-        config = AppConfig(**settings)
         report = read_device_report(
             build_device_service(config), operator_read_confirmed=args.operator_read_confirmed,
             actual_build=args.actual_build, version_evidence=args.version_evidence,

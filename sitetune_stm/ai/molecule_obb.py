@@ -23,6 +23,7 @@ from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.pose import PosePrediction
 from sitetune_stm.domain.scan import MAP_PIXELS
 from sitetune_stm.science.leveling import subtract_plane
+from sitetune_stm.workers.launcher import worker_command
 
 
 MIN_UPDATES = 1000
@@ -204,15 +205,18 @@ class MoleculeOBBModel:
             raise ValueError("无法解析分子 YOLO 定向框模型文件。") from error
         meta = self._model.ckpt.get("sitetune_obb", {})
         model_format = meta.get("format")
+        corral_full_frame = meta.get("corral_full_frame", False)
         self.supports_morphology = model_format == _MORPHOLOGY_FORMAT
         classes = meta.get("classes", [])
         if (not _classes_match_format(model_format, classes)
                 or self._model.task != "obb" or self._model.names != _yolo_names(classes)
                 or type(meta.get("padding")) is not int
-                or not 0 <= meta["padding"] <= 2*_INPUT):
+                or not 0 <= meta["padding"] <= 2*_INPUT
+                or type(corral_full_frame) is not bool):
             raise ValueError("文件不是与本版本兼容的 SiteTune 分子 YOLO 定向框模型。")
         self.categories = tuple(classes) if model_format == _CATEGORY_FORMAT else ()
         self.padding = meta["padding"]
+        self.corral_full_frame = corral_full_frame
         self.model_id = sha256(path.read_bytes()).hexdigest()
         self._lock = RLock()
 
@@ -271,7 +275,7 @@ class MoleculeOBBModel:
 
 
 def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_updates=MIN_UPDATES,
-              training_classes=DBPE_MOLECULE_CLASSES):
+              corral_full_frame=False, training_classes=DBPE_MOLECULE_CLASSES):
     _check_stop(stop)
     if type(min_updates) is not int or min_updates < 1:
         raise ValueError("YOLO 训练的优化步数必须是正整数。")
@@ -289,14 +293,14 @@ def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_u
         root = Path(tmp)
         padding = _write_dataset(examples, root, stop, on_status, classes=classes)
         job = {"weights": str(weights), "min_updates": min_updates, "views": len(examples),
-               "padding": padding, "classes": classes}
+               "padding": padding, "classes": classes, "corral_full_frame": corral_full_frame}
         (root / "job.json").write_text(json.dumps(job), encoding="utf-8")
         cfg = root / "ultralytics"
         cfg.mkdir()
         env = dict(os.environ, YOLO_OFFLINE="true", YOLO_AUTOINSTALL="false", YOLO_CONFIG_DIR=str(cfg),
                    PYTHONUTF8="1", PYTHONUNBUFFERED="1", WANDB_MODE="disabled", MPLCONFIGDIR=str(root/"mpl"))
         env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).resolve().parents[2]), env.get("PYTHONPATH", "")))
-        command = [sys.executable, "-m", "sitetune_stm.workers.train_obb", str(root)]
+        command = worker_command("train_obb", str(root))
         _, total = _training_schedule(len(examples), min_updates)
         on_status(f"正在启动 YOLO26n-OBB · {total} 次优化更新")
         log = root / "training.log"
