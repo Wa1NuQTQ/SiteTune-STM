@@ -188,12 +188,38 @@ class RectangleStore:
             record["training_classes"] = list(classes)
         write_json(self.active, record)
 
+    def _imported_checkpoint_hash(self, record) -> str | None:
+        origin = record.get("origin")
+        if not isinstance(origin, dict) or origin.get("kind") != "iv_review_class1_copy":
+            return None
+        hashes = (origin.get("source_sha256"), origin.get("checkpoint_sha256"))
+        if (self.root.parent.name != "corral"
+                or origin.get("trained_on_corral_annotations") is not False
+                or origin.get("source_categories") != ["1", "2"]
+                or origin.get("retained_categories") != ["1"]
+                or origin.get("removed_categories") != ["2"]
+                or origin.get("method") != "prune_classification_outputs"
+                or any(not isinstance(value, str) or len(value) != 64
+                       or any(char not in "0123456789abcdef" for char in value) for value in hashes)):
+            raise ValueError("围栏导入模型的来源或文件指纹无效。")
+        return hashes[1]
+
     @property
     def checkpoint(self) -> Path | None:
+        return self._checkpoint(require_current=True)
+
+    @property
+    def proposal_checkpoint(self) -> Path | None:
+        """A previous model may propose editable labels but may not drive a new experiment."""
+        return self._checkpoint(require_current=False)
+
+    def _checkpoint(self, *, require_current: bool) -> Path | None:
         try:
             record = json.loads(self.active.read_text(encoding="utf-8"))
             run_id = UUID(record["run"]).hex
             fingerprint = record["annotations"]
+            if run_id != record["run"] or not isinstance(fingerprint, str):
+                raise ValueError("模型索引格式无效。")
             classes = record.get("training_classes")
             if classes is not None and (not isinstance(classes, list) or not classes
                                         or any(name not in DEFAULT_CLASS_NAMES for name in classes)):
@@ -202,9 +228,14 @@ class RectangleStore:
             return None
         except (ValueError, AttributeError, KeyError, TypeError) as exc:
             raise ValueError("YOLO 旋转框模型索引无效。") from exc
-        if fingerprint != self.training_snapshot(classes=classes)[1]:
+        imported_hash = self._imported_checkpoint_hash(record)
+        # An independent imported model was not trained on the local labels.
+        # Keep their activation snapshot for audit, without making edits invalidate it.
+        if require_current and imported_hash is None and fingerprint != self.training_snapshot(classes=classes)[1]:
             return None
         path = self.root / "runs" / run_id / "molecule_obb.pt"
         if not path.is_file() or not path.stat().st_size:
             raise ValueError("当前会话的 YOLO 旋转框权重缺失。")
+        if imported_hash is not None and sha256(path.read_bytes()).hexdigest() != imported_hash:
+            raise ValueError("围栏导入模型与启用时的文件指纹不符。")
         return path

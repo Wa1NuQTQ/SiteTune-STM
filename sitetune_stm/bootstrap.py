@@ -16,7 +16,9 @@ from sitetune_stm.services.comparison_service import ComparisonService
 from sitetune_stm.services.experiment_service import ExperimentService
 from sitetune_stm.services.history_service import HistoryService
 from sitetune_stm.services.inference_service import InferenceService
-from sitetune_stm.services.model_package import CLASSIFIER_CHECKPOINT, DETECTOR_CHECKPOINT, load_molecule_geometry
+from sitetune_stm.services.model_package import (
+    CLASSIFIER_CHECKPOINT, DETECTOR_CHECKPOINT, load_molecule_geometry, supports_dbpe_comparison,
+)
 from sitetune_stm.device.controller import NanonisConnection, NanonisService
 from sitetune_stm.services.scan_service import ScanService
 from sitetune_stm.services.session_service import SessionService
@@ -51,7 +53,7 @@ class ApplicationServices:
         if checkpoint is not None:
             approved = RectangleStore(self.sessions.current_models_root() / "corral").checkpoint
             if approved is None or approved.resolve() != Path(checkpoint).resolve():
-                raise ValueError("请选择本会话根据已完成标注训练的有效旋转框模型。")
+                raise ValueError("请选择本会话当前启用的有效围栏旋转框模型。")
             model = load_molecule_geometry(approved)
         return CorralService(self.scans, self.nanonis, CorralGeometry(model), self.corral_store())
 
@@ -83,6 +85,18 @@ class ApplicationServices:
                 unknown_threshold=config.unknown_threshold,
             )
             inference = InferenceService.from_checkpoint(package / DETECTOR_CHECKPOINT, classifier)
+        comparison_model = molecule_masks
+        bundled_review = self.root / "assets/molecule_obb.pt"
+        comparison_source = ("内置 DBPE 模型" if mask_checkpoint is not None
+                             and mask_checkpoint.resolve() == bundled_review.resolve() else "会话模型")
+        if not supports_dbpe_comparison(comparison_model):
+            try:
+                comparison_model = load_molecule_geometry(bundled_review)
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                raise ValueError(f"I–V 复核需要同时支持 1、2 类的模型，无法加载内置双类别模型：{error}") from error
+            comparison_source = "内置 DBPE 模型"
+        if not supports_dbpe_comparison(comparison_model):
+            raise ValueError("I–V 复核模型必须同时支持 1 类完整分子和 2 类脱 Br 形貌分子，未准备实验")
         return ExperimentService(
             scan_service=self.scans,
             inference_service=inference,
@@ -90,7 +104,8 @@ class ApplicationServices:
             nanonis_service=self.nanonis,
             comparison_service=ComparisonService(
                 classifier,
-                molecule_model=molecule_masks,
+                molecule_model=comparison_model,
+                molecule_model_source=comparison_source,
                 require_molecule_masks=True,
                 target_match_distance=config.target_match_distance,
                 unchanged_similarity_threshold=config.unchanged_similarity_threshold,

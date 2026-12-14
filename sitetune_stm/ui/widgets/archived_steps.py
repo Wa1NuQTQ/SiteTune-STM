@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QStac
 from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
 from sitetune_stm.domain.iv_sweep import IVSweepStatus
 from sitetune_stm.science.coordinates import stm_to_pixel
+from sitetune_stm.science.iv_review import needle_points
 from sitetune_stm.ui.widgets.review_iv_plot import ReviewIVPlot, SourceCurveLabel
 from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
 
@@ -69,6 +70,11 @@ class ArchivedSteps(QWidget):
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        self.placement_legend = QLabel()
+        self.placement_legend.setToolTip(
+            "中点和骨架箭头来自这次操纵保存的施压前定位；箭头表示正偏移方向。\n"
+            "后图标记原施压位置。旧记录只显示已保存的定位信息。")
+        layout.addWidget(self.placement_legend)
         self.body = QStackedWidget()
         layout.addWidget(self.body, 1)
         images = QWidget()
@@ -102,6 +108,8 @@ class ArchivedSteps(QWidget):
         self.title.setToolTip("")
         self.summary.clear()
         self.summary.setToolTip("")
+        self.placement_legend.clear()
+        self.placement_legend.hide()
         self.frames.hide()
         self.body.setCurrentWidget(self.empty)
 
@@ -133,7 +141,7 @@ class ArchivedSteps(QWidget):
         else:
             self.summary.setText(r.error or r.stop_reason or "本次没有已归档的步骤")
 
-    def _image(self, index, title, image, scan, box=None):
+    def _image(self, index, title, image, scan, box=None, *, placement_frame=None):
         panel, label, canvas = self.panes[index]
         panel.show()
         label.setText(title if image is not None else f"{title} · 无已保存图像")
@@ -141,9 +149,28 @@ class ArchivedSteps(QWidget):
         if image is not None:
             calibrated = scan is None or (scan.grid_context or {}).get("height_calibration") != "display_grayscale"
             canvas.set_image(image, level=calibrated)
+            r = self.view.sweep
             if box is not None:
-                canvas.add_bbox("target", (box.x, box.y, box.width, box.height), "#e9af34")
+                placement = r.bias_point_reference if box is r.local_target_bbox else None
+                canvas.add_bbox("target", (box.x, box.y, box.width, box.height), "#e9af34",
+                                corners=(placement or {}).get("obb_corners_px"))
+            if placement_frame is None and scan is not None:
+                placement_frame = next((name for name, key in (("Before", r.before_scan_id),
+                    ("After", r.after_scan_id), ("Coarse", r.coarse_scan_id)) if scan.id == key), None)
+            if placement_frame is not None:
+                points = self.view.needle_points
+                if placement_frame == "After" and scan is not None and scan.id != r.after_scan_id:
+                    points = needle_points(r, {"Before": self.view.scans.get("Before"), "After": scan})
+                point = points.get(placement_frame)
+                geometry = r.bias_point_reference if placement_frame == "Before" else None
+                canvas.set_point_geometry(PixelPoint(*point) if point is not None else None,
+                                          geometry, point_size=8, show_offset=False)
         return canvas
+
+    def _update_placement_legend(self):
+        labels = [canvas.point_geometry_legend() for panel, _, canvas in self.panes if not panel.isHidden()]
+        self.placement_legend.setText(next((label for label in labels if label), ""))
+        self.placement_legend.setVisible(self.body.currentIndex() == 0 and bool(self.placement_legend.text()))
 
     def _draw_frame(self, index):
         frames = self.post_frames if self.key == "post" else self.pre_frames
@@ -152,8 +179,10 @@ class ArchivedSteps(QWidget):
         key, scan = frames[index]
         side = int(self.key == "post")
         image = scan.channels.get("Z") if scan is not None else None
-        self._image(side, "施压后复扫" if side else "施压前扫描", image, scan)
+        self._image(side, "施压后复扫" if side else "施压前扫描", image, scan,
+                    placement_frame="After" if side else None)
         self.panes[side][1].setToolTip(key)
+        self._update_placement_legend()
 
     def show_step(self, key):
         self.key = key
@@ -189,12 +218,7 @@ class ArchivedSteps(QWidget):
             canvas = self._image(0, "施压位置", view.before, before, r.local_target_bbox)
             info = []
             if (point := view.needle_points.get("Before")) is not None and canvas.image is not None:
-                geometry = r.bias_point_reference or {}
-                if all(geometry.get(key) is not None for key in ("center_px", "axis_pixel_unit", "axis_endpoints_px")):
-                    canvas.set_point_geometry(PixelPoint(*point), geometry)
-                else:
-                    canvas.predicted_point_item.setData([point[0]], [point[1]])
-                info.append("指定点（绿十字）")
+                info.append("施压点（绿十字）")
             if r.physical_x is not None and r.acquisition_method != "ppt_replay":
                 info.append(f"设定 XY　{r.physical_x*1e9:.3f}, {r.physical_y*1e9:.3f} nm")
             if r.tip_xy_readback_m is not None:
@@ -203,7 +227,7 @@ class ArchivedSteps(QWidget):
                 if before is not None and canvas.image is not None:
                     p = stm_to_pixel(PhysicalPoint(x, y), before.config)
                     if 0 <= p.u < before.config.pixels_x and 0 <= p.v < before.config.pixels_y:
-                        canvas.set_selected_point(p.u, p.v)
+                        canvas.set_selected_point(p.u, p.v, size=6)
             else:
                 info.append("无设备 XY 回读")
             self.summary.setText("　·　".join(info))
@@ -225,16 +249,12 @@ class ArchivedSteps(QWidget):
             box = None if comp is not None and comp.molecule_mode else r.local_target_bbox
             original = self._image(0, "施压前", view.before, before, box)
             original.show_molecule_outlines(comp, "before")
-            if view.before is not None and (point := view.needle_points.get("Before")) is not None:
-                original.predicted_point_item.setData([point[0]], [point[1]])
             aligned = view.aligned_after is not None
             after = view.scans.get("After")
             canvas = self._image(1, "施压后 · 已对齐" if aligned else "施压后",
                                  view.aligned_after if aligned else view.after, after,
-                                 box if aligned else None)
+                                 box if aligned else None, placement_frame="Changes" if aligned else "After")
             canvas.show_molecule_outlines(comp, "after", aligned=aligned)
-            if canvas.image is not None and (point := view.needle_points.get("Changes" if aligned else "After")) is not None:
-                canvas.predicted_point_item.setData([point[0]], [point[1]])
             if aligned and comp is not None and not comp.classification_mode:
                 for i, b in enumerate(comp.change_regions):
                     canvas.add_bbox(str(i), (b.x, b.y, b.width, b.height), "#d04444")
@@ -245,3 +265,4 @@ class ArchivedSteps(QWidget):
                 label = comp.review_label(r.human_result) if comp else r.human_result.label
                 result += f"\n人工复核　{label}"
             self.summary.setText(result)
+        self._update_placement_legend()

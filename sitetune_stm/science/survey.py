@@ -26,14 +26,15 @@ def _ellipse(radius_m: float, dx: float, dy: float) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rx + 1, 2 * ry + 1))
 
 
-def _assembly_mask(raw: np.ndarray, dx: float, dy: float) -> np.ndarray:
+def _assembly_mask(raw: np.ndarray, dx: float, dy: float, *, exclude_scanline_artifacts=True) -> np.ndarray:
     valid = np.isfinite(raw)
     empty = np.zeros_like(valid)
     if not valid.any():
         return empty
     leveled = subtract_plane(raw)
     leveled[~valid] = np.median(leveled[valid])
-    valid &= ~scanline_artifact_mask(leveled, valid)
+    if exclude_scanline_artifacts:
+        valid &= ~scanline_artifact_mask(leveled, valid)
     if not valid.any():
         return empty
     values = leveled[valid]
@@ -74,7 +75,11 @@ def survey_assembly_mask(overview: Scan, cell_side_m: float) -> np.ndarray | Non
     dy = config.size_y / (config.pixels_y - 1)
     if cell_side_m / max(dx, dy) < 4:
         return None
-    area = _assembly_mask(overview.channels[ANALYSIS_CHANNEL], dx, dy)[::-1]
+    preparation = overview.preparation or {}
+    operator_quality = (preparation.get("frame_quality_profile") in {"iv_overview", "corral_initial"}
+                        and preparation.get("image_quality_source") == "operator")
+    area = _assembly_mask(overview.channels[ANALYSIS_CHANNEL], dx, dy,
+                          exclude_scanline_artifacts=not operator_quality)[::-1]
     if not area.any():
         return None
     if config.direction is ScanDirection.BACKWARD:

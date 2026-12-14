@@ -1,5 +1,5 @@
-"""Temporary native scan speed for a single timed frame."""
-from dataclasses import dataclass, replace
+"""Observe native scan speed and optionally apply a single frame's planned timing."""
+from dataclasses import asdict, dataclass, replace
 from math import isclose
 
 from sitetune_stm.domain.values import finite_float
@@ -47,6 +47,12 @@ class NativeFrameTiming:
         self.lines = lines
         self.duration_s = duration_s
         self.applied = None
+        self.observed = None
+        self.operator_changed = False
+        self.evidence = None
+        self.requested = None
+        if duration_s is None:
+            return  # Observe an untimed frame without writing any native speed settings.
         # A slow-axis line includes both lateral passes, even when keeping
         # just the forward Z channel. Ratio is backward speed / forward speed.
         ratio = self.original.ratio
@@ -57,6 +63,8 @@ class NativeFrameTiming:
                                  backward_line_s=backward)
 
     def _matches_request(self, speed):
+        if self.requested is None:
+            return False
         # Nanonis quantizes line time. Compare in whole-frame seconds at the
         # precision of the requested duration, for both passes together.
         duration = (speed.forward_line_s + speed.backward_line_s) * self.lines
@@ -68,27 +76,51 @@ class NativeFrameTiming:
 
     def apply(self):
         measured = self.original
-        if not self._matches_request(measured):
+        if self.duration_s is not None and not self._matches_request(measured):
             self.requested.set(self.scan, self.call)
             measured = _Speed.read(self.scan, self.call)
         duration = (measured.forward_line_s + measured.backward_line_s) * self.lines
-        if not self._matches_request(measured):
+        if self.duration_s is not None and not self._matches_request(measured):
             raise ValueError(f"扫描用时或正反扫设置读回不符，目标 {self.duration_s:g} s，"
                              f"读回 {duration:.3f} s，未启动扫描")
         self.applied = measured
-        return dict(target_frame_s=self.duration_s, readback_frame_s=duration, lines=self.lines,
-                    forward_line_s=measured.forward_line_s, backward_line_s=measured.backward_line_s,
-                    speed_ratio=measured.ratio, keep_parameter=measured.keep_parameter)
+        self.observed = measured
+        self.evidence = dict(target_frame_s=self.duration_s, readback_frame_s=duration, lines=self.lines,
+                             forward_line_s=measured.forward_line_s, backward_line_s=measured.backward_line_s,
+                             speed_ratio=measured.ratio, keep_parameter=measured.keep_parameter,
+                             original_speed=asdict(self.original), applied_speed=asdict(measured), speed_changes=[])
+        return self.evidence
+
+    def observe(self, elapsed_s):
+        """Read only; return a new nominal frame time only when native settings change."""
+        current = _Speed.read(self.scan, self.call)
+        if self.observed is not None and current.matches(self.observed):
+            return None
+        self.observed = current
+        self.operator_changed = True
+        duration = (current.forward_line_s + current.backward_line_s) * self.lines
+        self.evidence["speed_changes"].append(dict(elapsed_s=elapsed_s, readback_frame_s=duration,
+                                                   speed=asdict(current)))
+        return duration
+
+    def _restoration(self, current, action, *, manual=False):
+        return dict(restored=current.matches(self.original), restoration_action=action,
+                    manual_speed_preserved=manual, final_speed=asdict(current),
+                    end_readback_frame_s=(current.forward_line_s + current.backward_line_s) * self.lines)
 
     def restore(self):
         if self.call(self.scan.StatusGet):
             raise ValueError("原生扫描仍在运行，无法恢复此前扫速")
         current = _Speed.read(self.scan, self.call)
-        if current.matches(self.original):
-            return
         own_setting = current.matches(self.applied) if self.applied is not None else self._matches_request(current)
-        if not own_setting:
-            raise ValueError("原生扫速已偏离本帧设置，已保留现场设置，请核对扫速")
+        if self.operator_changed or (not own_setting and not current.matches(self.original)):
+            # The operator owns native changes, including a change back to the
+            # initially applied values. Never replace them with the old preset.
+            return self._restoration(current, "preserved_manual_override", manual=True)
+        if current.matches(self.original):
+            return self._restoration(current, "already_original")
         self.original.set(self.scan, self.call)
-        if not self.original.matches(_Speed.read(self.scan, self.call)):
+        current = _Speed.read(self.scan, self.call)
+        if not self.original.matches(current):
             raise ValueError("恢复扫描前的扫速时读回不一致，请核对原生扫速")
+        return self._restoration(current, "restored_original")

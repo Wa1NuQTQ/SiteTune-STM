@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QCursor, QPolygonF
+from PySide6.QtGui import QBrush, QCursor, QPolygonF, QTransform
 from PySide6.QtWidgets import QGraphicsPolygonItem, QGraphicsRectItem, QLabel, QStackedLayout, QWidget
 
 from sitetune_stm.domain.experiment import molecule_pair_description
@@ -160,35 +160,55 @@ class STMCanvas(QWidget):
         self.point_heatmap_item.setImage(rgba,autoLevels=False)
         crop = prediction.crop
         self.point_heatmap_item.setRect(QRectF(crop.x-.5,crop.y-.5,crop.side,crop.side))
-        self.predicted_point_item.setData([prediction.point.u],[prediction.point.v])
+        self.predicted_point_item.setData([prediction.point.u],[prediction.point.v],
+                                          size=16, pen=pg.mkPen("#39ed83", width=3))
 
-    def set_point_geometry(self, point=None, evidence=None) -> None:
-        """Show an area centroid, unsigned PCA axis and the actual offset point."""
+    def set_point_geometry(self, point=None, evidence=None, *, point_size: float = 16,
+                           show_offset: bool = True) -> None:
+        """Show available center/axis evidence and the commanded offset point."""
         self.set_point_prediction()
-        if point is None or evidence is None:
-            return
-        center = np.asarray(evidence["center_px"], dtype=float)
-        axis = np.asarray(evidence["axis_pixel_unit"], dtype=float)
-        if evidence.get("axis_reliable", True):
-            start, end = np.asarray(evidence["axis_endpoints_px"], dtype=float)
+        evidence = evidence or {}
+        center = _finite_coordinates(evidence.get("center_px", evidence.get("center_uv_px")), (2,))
+        endpoints = _finite_coordinates(evidence.get("axis_endpoints_px"), (2, 2))
+        if endpoints is not None and evidence.get("axis_reliable", True):
+            start, end = endpoints
+            length = float(np.linalg.norm(end-start))
+        else:
+            length = 0.
+        if np.isfinite(length) and length > 0:
+            axis = (end-start) / length
             self.point_axis_item.setData([start[0], end[0]], [start[1], end[1]])
             # The arrow indicates the deterministic positive offset direction,
             # not a chemical head/tail inferred from a symmetric molecule.
-            length = float(np.linalg.norm(end-start))
             normal = np.array([-axis[1], axis[0]])
-            arrow = np.array([end-axis*length*.09+normal*length*.045, end,
-                              end-axis*length*.09-normal*length*.045])
+            head = min(length*.25, max(length*.09, 5.))
+            arrow = np.array([end-axis*head+normal*head*.5, end,
+                              end-axis*head-normal*head*.5])
             self.point_axis_arrow_item.setData(arrow[:, 0], arrow[:, 1])
-        self.point_center_item.setData([center[0]], [center[1]])
-        self.point_offset_item.setData([center[0], point.u], [center[1], point.v])
-        self.predicted_point_item.setData([point.u], [point.v])
+        if center is not None:
+            self.point_center_item.setData([center[0]], [center[1]])
+            if point is not None and show_offset:
+                self.point_offset_item.setData([center[0], point.u], [center[1], point.v])
+        if point is not None:
+            self.predicted_point_item.setData([point.u], [point.v], size=point_size,
+                                              pen=pg.mkPen("#39ed83", width=2 if point_size <= 10 else 3))
 
-    def set_selected_point(self, u: float, v: float) -> None:
+    def point_geometry_legend(self) -> str:
+        labels = []
+        if self.point_center_item.data.size:
+            labels.append('<span style="color:#a06f07">○</span> 分子中点')
+        if self.point_axis_arrow_item.xData is not None:
+            labels.append('<span style="color:#3277ad">→</span> 骨架方向')
+        if self.predicted_point_item.data.size:
+            labels.append('<span style="color:#16864a">＋</span> 施压点')
+        return "&ensp;".join(labels)
+
+    def set_selected_point(self, u: float, v: float, *, size: float = 12) -> None:
         self.target_item.setData(
             [u],
             [v],
             symbol="o",
-            size=12,
+            size=size,
             pen=pg.mkPen("#ffffff", width=2),
             brush=pg.mkBrush("#ff3b30"),
         )
@@ -199,9 +219,33 @@ class STMCanvas(QWidget):
         bounds: tuple[float, float, float, float],
         color: str = "#48c9b0",
         label: str | None = None,
+        *,
+        corners=None,
+        projection=None,
     ) -> None:
         x, y, width, height = bounds
-        roi = _SelectableRectROI(annotation_id, (x, y), (width, height), color)
+        try:
+            quad = np.asarray(corners, dtype=float)
+        except (TypeError, ValueError):
+            quad = None
+        if quad is not None and quad.shape == (4, 2) and np.isfinite(quad).all():
+            edges = quad[[1, 3]] - quad[0]
+            lengths = np.linalg.norm(edges, axis=1)
+            dx, dy = edges[lengths.argmax()]
+            size = lengths.max(), lengths.min()
+            origin = quad.mean(axis=0) - np.asarray(size) / 2
+            roi = _SelectableRectROI(annotation_id, origin, size, color)
+            roi.setAngle(float(np.degrees(np.arctan2(dy, dx))) % 180, center=(.5, .5))
+            if projection is not None:
+                # Preserve the full Before-to-After affine map, including shear.
+                (a, b, tx), (c, d, ty) = projection
+                transform = QTransform(a, c, b, d, tx, ty)
+                roi.setPos(transform.map(roi.pos()))
+                roi.setTransform(roi.transform() * QTransform(a, c, b, d, 0, 0))
+                quad = quad @ projection[:, :2].T + projection[:, 2]
+            x, y = quad[quad[:, 1].argmin()]
+        else:
+            roi = _SelectableRectROI(annotation_id, (x, y), (width, height), color)
         roi.setZValue(10)
         roi.sig_selected.connect(self._bbox_clicked)
         self.plot.addItem(roi)
@@ -311,8 +355,9 @@ class STMCanvas(QWidget):
 
     def set_review_overlays_visible(self, visible: bool) -> None:
         """Toggle the archived point and rectangles without resetting the image or zoom."""
-        self.target_item.setVisible(visible)
-        for item in (*self._bbox_items.values(), *self._bbox_labels.values(), *self._molecule_outlines):
+        for item in (self.target_item, self.predicted_point_item, self.point_center_item,
+                     self.point_axis_item, self.point_axis_arrow_item, self.point_offset_item,
+                     *self._bbox_items.values(), *self._bbox_labels.values(), *self._molecule_outlines):
             item.setVisible(visible)
 
     def select_bbox(self, annotation_id: str) -> None:
@@ -360,6 +405,14 @@ class STMCanvas(QWidget):
         if x1 - x0 < 1.0 or y1 - y0 < 1.0:
             return
         self.bbox_drawn.emit((x0, y0, x1 - x0, y1 - y0))
+
+
+def _finite_coordinates(value, shape):
+    try:
+        coordinates = np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return coordinates if coordinates.shape == shape and np.isfinite(coordinates).all() else None
 
 
 class _DrawingViewBox(pg.ViewBox):

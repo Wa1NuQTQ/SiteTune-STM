@@ -51,7 +51,7 @@ from sitetune_stm.device.controller import NanonisService
 from sitetune_stm.device.spectroscopy import validate_native_settings
 from sitetune_stm.services.iv_sweep_service import IVSweepService
 from sitetune_stm.services.scan_service import (
-    ScanService, iv_frame_duration_s, matching_tip_ghosts, validate_tip_scan_resolution,
+    ScanService, against_reference, confirmed_tip_pair, iv_frame_duration_s, validate_tip_scan_resolution,
 )
 from sitetune_stm.services.tip_recovery_service import TipRecoveryService
 from sitetune_stm.services.bias_point_service import BiasPointService
@@ -219,6 +219,11 @@ class ExperimentService:
         if self._stop_requested.is_set():
             raise ExperimentCancelled("Automatic I–V queue stopped by operator")
 
+    def _validate_comparison_model(self) -> None:
+        comparison = self.comparison_service
+        if (comparison.compares_molecules and not comparison.supports_class_comparison):
+            raise ValueError("I–V 复核模型必须同时支持 1、2 类分子，未开始实验")
+
     def prepare_iv_batch(
         self,
         confirmed_config: ConfirmedScanConfig,
@@ -246,6 +251,7 @@ class ExperimentService:
         target_count = integer_at_least(target_count, "Target molecule count", 1)
         if target_count != 1:
             raise ValueError("每张 7×7 nm 图只允许操纵一次，目标数量必须为 1")
+        self._validate_comparison_model()
         self._require_full_frame(confirmed_config.config)
         if map_target is not None:
             map_source_scan_id = map_target.scan_id
@@ -399,13 +405,27 @@ class ExperimentService:
     def map_targets(self, scan: Scan, target_class: str = "分子") -> tuple[MapTarget, ...]:
         return tuple(target for target, _ in self._map_candidates(scan, target_class))
 
+    def _detect_map_targets(self, scan, category, stage_ready):
+        candidates = self._map_candidates(scan, category)
+        self._check_stop()
+        # The arm's axis-aligned analysis window is not the molecule outline.
+        reported = tuple(dict(index=i, bbox=m.bbox, obb_corners_px=p.obb_corners_px,
+                              class_id=m.class_id, class_name=m.class_name,
+                              detection_confidence=p.score) for i, (p, m) in enumerate(candidates))
+        _publish_stage(stage_ready, "detections", scan=scan, target_class=category, candidates=reported)
+        return candidates
+
     def _map_placement(self, scan, prediction, offset_nm, *, sign=1, context=None):
         resolved = arm_placement(scan.config, prediction, sign * offset_nm)
         if resolved is None:
             return None
         point, arm_box, evidence = resolved
         ux, uy = oriented_axis(scan.config, prediction.angle_deg)
-        length = max(6., min(prediction.bbox.width, prediction.bbox.height) / 2)
+        corners = prediction.obb_corners_px
+        if corners:
+            length = max(math.dist(corners[i - 1], p) for i, p in enumerate(corners)) / 2
+        else:
+            length = max(6., min(prediction.bbox.width, prediction.bbox.height) / 2)
         evidence = {**evidence,
                     "basis": "learned_center_axis" if self.pose_model else "centroid_pca",
                     "center_px": [prediction.x, prediction.y], "axis_pixel_unit": [ux, uy],
@@ -413,17 +433,13 @@ class ExperimentService:
                                           [prediction.x + length * ux, prediction.y + length * uy]],
                     "selected_axis_sign": sign, "planned_offset_nm": offset_nm,
                     "map_tile": dict(context or scan.grid_context or {})}
-        if prediction.obb_corners_px:
-            evidence["obb_corners_px"] = prediction.obb_corners_px
+        if corners:
+            evidence["obb_corners_px"] = corners
         return point, arm_box, evidence
 
     def _select_pose_target(self, scan, category, offset_nm, stage_ready):
         self._check_stop()
-        candidates = self._map_candidates(scan, category)
-        self._check_stop()
-        reported = tuple(dict(index=i, bbox=m.bbox, class_id=m.class_id, class_name=m.class_name,
-                              detection_confidence=p.score) for i, (p, m) in enumerate(candidates))
-        _publish_stage(stage_ready, "detections", scan=scan, target_class=category, candidates=reported)
+        candidates = self._detect_map_targets(scan, category, stage_ready)
         checked = []
         # Rank every site before applying the detailed-check limit. Keep detection indices for the UI and archive.
         by_site = sorted(range(len(candidates)), key=lambda i: placement_rank(candidates[i][0], offset_nm))
@@ -452,10 +468,7 @@ class ExperimentService:
         return None
 
     def _relocate_map_target(self, source, scan, planned, category, offset_nm, stage_ready):
-        candidates = self._map_candidates(scan, category)
-        reported = tuple(dict(index=i, bbox=m.bbox, class_id=m.class_id, class_name=m.class_name,
-                              detection_confidence=p.score) for i, (p, m) in enumerate(candidates))
-        _publish_stage(stage_ready, "detections", scan=scan, target_class=category, candidates=reported)
+        candidates = self._detect_map_targets(scan, category, stage_ready)
         match, reason = same_arm(source, scan, planned, candidates)
         if match is not None:
             prediction, molecule, sign = match
@@ -566,6 +579,7 @@ class ExperimentService:
             raise ValueError("自动操纵必须开启电流突变立即停止")
         if len(prepared.targets) > 1:
             raise ValueError("每张 7×7 nm 图只允许操纵一次，请重新准备单目标计划")
+        self._validate_comparison_model()
         if operator_confirmed is not True:
             raise PermissionError("The I–V batch plan is not confirmed")
         if confirm_operation is None:
@@ -811,6 +825,7 @@ class ExperimentService:
             raise PermissionError("请先确认本次区域扫描和 I–V 实验参数")
         if self._position_sequence_running or self.state not in self.RESTARTABLE_STATES:
             raise RuntimeError("已有实验正在运行")
+        self._validate_comparison_model()
         if not isinstance(region, ScanConfig) or min(region.size_x, region.size_y) < GRID_SIDE_M:
             raise ValueError("实验区域宽高至少为 7 nm")
         self.scan_service._validate_analysis_config(region)
@@ -967,6 +982,7 @@ class ExperimentService:
             raise ValueError("请先选择地图格并确认本次实验")
         if self._position_sequence_running or self.state not in self.RESTARTABLE_STATES:
             raise RuntimeError("已有实验正在运行")
+        self._validate_comparison_model()
         offset_nm = finite_float(offset_nm, "施压偏移")
         if not isinstance(config, NativeIVConfig) or not config.stop_on_jump:
             raise ValueError("自动实验需要启用突变停止的原生 I–V 参数")
@@ -1196,7 +1212,7 @@ class ExperimentService:
 
     def _acquire_scan(self, config, role: ScanRole, workpoint=None, *,
                       grid_context=None, progress=None, frame_saved=None, review_post_frame=None,
-                      stage_ready: StageReady | None = None) -> Scan:
+                      replica_check=None, stage_ready: StageReady | None = None) -> Scan:
         preparation = role in {ScanRole.INITIAL, ScanRole.APPLICATION}
         recovery_baseline = role is ScanRole.PREPARATION
         action, stage = {ScanRole.INITIAL: ("overview_scan", ExperimentStage.WIDE_SCAN),
@@ -1266,7 +1282,7 @@ class ExperimentService:
                 frame_duration_s=frame_duration_s,
                 on_frame=on_frame, on_preview=on_preview if stage_ready else None,
                 on_progress=lambda detail: self._notify(progress, stage, detail),
-                review_post_frame=review_post_frame, **kwargs)
+                review_post_frame=review_post_frame, replica_check=replica_check, **kwargs)
         except CancelledError as error:
             raise ExperimentCancelled(str(error)) from error
 
@@ -1305,6 +1321,8 @@ class ExperimentService:
     @staticmethod
     def _require_full_frame(config) -> None:
         validate_tip_scan_resolution(config)
+        if (config.pixels_x, config.pixels_y) != (MAP_PIXELS, MAP_PIXELS):
+            raise ValueError("I–V 实验需要 512 × 512 的实扫图，旧图仅供离线查看和标注。")
         if any(not math.isclose(size, GRID_SIDE_M, rel_tol=1e-6, abs_tol=1e-15)
                for size in (config.size_x, config.size_y)):
             raise ValueError("操纵前扫描与复核扫描固定为 7×7 nm，请更新扫描范围")
@@ -1486,7 +1504,8 @@ class ExperimentService:
             prior_attempt = record.post_scan_attempts[-2] if number > 1 else {}
             previous_quality = prior_attempt.get("scan_quality") or {}
             recover = (retry and self._can_recover_tip() and prior_attempt.get("scan_id") != scan.id
-                       and matching_tip_ghosts(previous_quality.get("after_multi_tip"), quality.get("after_multi_tip")))
+                       and not (scan.stability or {}).get("duplicate_replica_frame_id")
+                       and confirmed_tip_pair(previous_quality.get("after_multi_tip"), quality.get("after_multi_tip")))
             exhausted = retry and not recover and number == self.MAX_POST_SCANS
             if recover:
                 reason = "连续复扫检测到重影，本次施压结果需人工复核"
@@ -1511,7 +1530,8 @@ class ExperimentService:
             return finished or recover
 
         self._acquire_scan(before.config, ScanRole.POST, workpoint, progress=progress,
-                           frame_saved=save_frame, review_post_frame=compare_post, stage_ready=stage_ready)
+                           frame_saved=save_frame, review_post_frame=compare_post,
+                           replica_check=against_reference(before), stage_ready=stage_ready)
         if recover:
             attempts = record.post_scan_attempts[-2:]
             recovery = self._recover_tip(before.config, workpoint, progress,

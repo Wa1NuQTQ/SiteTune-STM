@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field, replace
+import json
 import logging
 from math import cos, hypot, radians, sin
 from pathlib import Path
@@ -25,7 +26,8 @@ from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, Rectang
 from sitetune_stm.data.pose_store import PoseStore
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan
-from sitetune_stm.science.corral import SOURCE_NM
+from sitetune_stm.science.corral import CorralGeometry, SOURCE_NM
+from sitetune_stm.science.coordinates import box_center_axis
 from sitetune_stm.science.scan_grid import is_molecule_annotation_config
 from sitetune_stm.ui.background import run_in_thread
 from sitetune_stm.ui.widgets.category_picker import CategoryPicker, class_color
@@ -61,7 +63,11 @@ class PosePage(QWidget):
         self._marks: dict[str, list[RectangleMark]] = {}
         self._completed: set[str] = set()
         self._legacy_pose, self._legacy_masks = {}, {}
-        self._undo: dict[str, list[tuple[list[RectangleMark] | None, bool]]] = {}
+        self._undo: dict[str, list[tuple[list[RectangleMark] | None, bool, bool]]] = {}
+        self._proposal_drafts: set[str] = set()
+        self._proposal_token = None
+        self._proposal_cancel: Event | None = None
+        self._proposal_path: Path | None = None
         self._drawings: dict[str, _Drawing] = {}
         self._scan_id: str | None = None
         self._lookup_pairs = self._load_frame = None
@@ -71,6 +77,7 @@ class PosePage(QWidget):
         self._selected: int | None = None
         self._cancel: Event | None = None
         self._device_busy = False
+        self._allow_annotation = False
         self._read_error = ""
         self._pose_path = self._mask_path = self._obb_path = None
         self._reference_obb_path = None
@@ -143,6 +150,10 @@ class PosePage(QWidget):
         self.preview = QPushButton("预测矩形")
         self.preview.setCheckable(True)
         self.preview.toggled.connect(self._preview)
+        self.preannotate_button = QPushButton("模型预标注")
+        self.preannotate_button.setToolTip("内置模型只建议 1 类框。请补齐漏检并删除误检，核对完成后才用于训练。")
+        self.preannotate_button.clicked.connect(lambda: self.propose_annotations(allow_bundled=True))
+        self.preannotate_button.setVisible(self.corral)
         self.redraw_button = QPushButton("重画")
         self.redraw_button.clicked.connect(self._redraw)
         self.cancel_button = QPushButton("取消绘制")
@@ -154,7 +165,7 @@ class PosePage(QWidget):
         self.complete_button = QPushButton("完成此格")
         self.complete_button.setProperty("role", "primary")
         self.complete_button.clicked.connect(self.complete_grid)
-        for button in (self.legacy_overlay, self.relabel_button, self.preview):
+        for button in (self.legacy_overlay, self.relabel_button, self.preview, self.preannotate_button):
             actions.addWidget(button)
         self.preview.setVisible(not self.corral)
         actions.addStretch()
@@ -242,8 +253,7 @@ class PosePage(QWidget):
         if not self.corral:
             return self.is_local(scan)
         cfg = scan.config
-        context = scan.grid_context or {}
-        return (ANALYSIS_CHANNEL in scan.channels and context.get("corral_stage") == "source"
+        return (ANALYSIS_CHANNEL in scan.channels
                 and cfg.pixels_x == cfg.pixels_y and cfg.pixels_x >= 48
                 and max(abs(cfg.size_x_nm - SOURCE_NM), abs(cfg.size_y_nm - SOURCE_NM)) < 0.01)
 
@@ -251,8 +261,8 @@ class PosePage(QWidget):
         store = RectangleStore(model_dir) if model_dir is not None else None
         changed = (self.store.root if self.store else None) != (store.root if store else None)
         if changed:
-            if self._cancel is not None:
-                raise RuntimeError("训练期间不能切换会话")
+            if self._cancel is not None or self._proposal_token is not None:
+                raise RuntimeError("训练或模型预标注期间不能切换会话")
             self.preview.setChecked(False)
             self.store = store
             self.pose_store = PoseStore(model_dir) if store and not self.corral else None
@@ -264,6 +274,8 @@ class PosePage(QWidget):
             self._editing_grid = False
             self._drawings.clear()
             self._undo.clear()
+            self._proposal_drafts.clear()
+            self._proposal_path = None
             self._marks, self._completed = {}, set()
             self._legacy_pose, self._legacy_masks = {}, {}
             self._training_grids = self._training_marks = 0
@@ -286,6 +298,11 @@ class PosePage(QWidget):
                 except (ValueError, OSError) as error:
                     self._read_error = str(error)
                     self._show_training_error(error)
+                if self.corral and not self._read_error:
+                    try:
+                        self._proposal_path = self._preannotation_checkpoint()
+                    except (ValueError, OSError) as error:
+                        self._show_training_error(error)
                 if not self.corral:
                     try:
                         self._reference_obb_path = store.reference_checkpoint
@@ -329,8 +346,15 @@ class PosePage(QWidget):
             self._show_training_error(error)
             return
         if self._obb_path:
+            if self.corral:
+                self._proposal_path = self._obb_path
             self._pose_path = self._mask_path = self._obb_path
             self.summary.setText("YOLO 旋转框模型已就绪")
+            if self.corral:
+                origin = json.loads(self.store.active.read_text(encoding="utf-8")).get("origin")
+                if isinstance(origin, dict) and origin.get("kind") == "iv_review_class1_copy":
+                    self.summary.setText("I–V 复核模型副本 · 仅类别 1")
+                    self.summary.setToolTip("独立导入模型，围栏补标不会使其失效；重新训练后使用新训练的模型。")
             return
         if self.corral:
             self._pose_path = self._mask_path = None
@@ -479,21 +503,128 @@ class PosePage(QWidget):
         self._outline_preview.hide()
         self._refresh_controls()
 
-    def set_device_busy(self, busy: bool) -> None:
+    def set_device_busy(self, busy: bool, *, allow_annotation: bool = False) -> None:
         self._device_busy = bool(busy)
+        self._allow_annotation = bool(allow_annotation and self.corral)
         self._refresh_controls()
 
     def _editable(self) -> bool:
-        return self.store is not None and not self._read_error and not self._device_busy and self._cancel is None
+        return (self.store is not None and not self._read_error and self._cancel is None
+                and self._proposal_token is None
+                and (not self._device_busy or self._allow_annotation))
 
-    def _write(self, marks: list[RectangleMark] | None, complete: bool, *, remember=True) -> bool:
+    def _preannotation_checkpoint(self) -> Path | None:
+        return self.store.proposal_checkpoint if self.store else None
+
+    def propose_annotations(self, scan: Scan | None = None, *, allow_bundled=False) -> bool:
+        """Fill a fresh corral frame with unconfirmed, editable model proposals.
+
+        Suggestions and additions remain in memory until the user explicitly
+        completes the frame. Existing saved labels are always kept intact.
+        """
+        if not self.corral:
+            return False
+        if scan is not None and not self.select_scan(scan):
+            return False
+        key = self._scan_id
+        if self._device_busy or not self._editable():
+            return False
+        if key not in self._scans or not self._training_grid(self._scans[key]):
+            return False
+        if key in self._marks or key in self._completed or key in self._drawings:
+            return False
+        try:
+            path = self._proposal_path = self._preannotation_checkpoint()
+            bundled = path is None
+            if bundled:
+                # The bundled I–V predictor is a manual starting point only. It
+                # never becomes a session checkpoint or enables a pickup plan.
+                path = self.obb_weights.with_name("molecule_obb.pt")
+                if not allow_bundled or not path.is_file():
+                    return False
+        except (ValueError, OSError) as error:
+            self.instruction.setText(str(error))
+            return False
+        store, frame = self.store, self._scans[key]
+        image = frame.channels[ANALYSIS_CHANNEL]
+        token = self._proposal_token = object()
+        cancel = self._proposal_cancel = Event()
+        self._refresh_controls()
+        self.busy_changed.emit(True)
+
+        def infer():
+            from sitetune_stm.services.model_package import load_molecule_geometry
+
+            if cancel.is_set():
+                raise InterruptedError("预标注已取消")
+            model = load_molecule_geometry(path)
+            # Reuse the same physical windows, ownership and deduplication as
+            # corral planning; raw coordinates always refer to this full frame.
+            boxes = CorralGeometry(model).tiles.inspect(image, category="1" if bundled else None)
+            if cancel.is_set():
+                raise InterruptedError("预标注已取消")
+            height, width = image.shape
+            marks = []
+            for index, (corners, _) in enumerate(boxes):
+                quad = np.asarray(corners, dtype=float)
+                if (quad.shape != (4, 2) or not np.isfinite(quad).all()
+                        or not np.all((quad > 0) & (quad < (width - 1, height - 1)))):
+                    continue
+                center, long_edge = box_center_axis(quad)
+                axis = long_edge / 2
+                length = np.linalg.norm(axis)
+                if length < 1:
+                    continue
+                normal = np.array((-axis[1], axis[0])) / length
+                side = normal * np.max(np.abs((quad - center) @ normal))
+                try:
+                    marks.append(RectangleMark(*center, tuple(center + axis), tuple(center + side),
+                                               proposal_index=index, category="1"))
+                except ValueError:
+                    continue
+            return marks
+
+        def finish(marks=None, error=None):
+            if self._proposal_token is not token:
+                return
+            same_frame = (self.store is store and self._scan_id == key and self._scans.get(key) is frame)
+            try:
+                if (same_frame and not cancel.is_set() and error is None
+                        and key not in self._marks and key not in self._completed):
+                    self._undo.setdefault(key, []).append((None, False, False))
+                    self._marks[key] = list(marks)
+                    self._proposal_drafts.add(key)
+                    self._selected = None
+            finally:
+                self._proposal_token = self._proposal_cancel = None
+                self._render()
+                self._publish_annotation_states()
+                self.busy_changed.emit(False)
+            if same_frame:
+                if cancel.is_set() or isinstance(error, InterruptedError):
+                    self.instruction.setText("模型预标注已取消，可手工标注或重试。")
+                elif error is not None:
+                    self.instruction.setText(f"模型预标注失败 · {error}")
+
+        run_in_thread(self, infer, lambda marks: finish(marks), lambda error: finish(error=error))
+        return True
+
+    def _write(self, marks: list[RectangleMark] | None, complete: bool, *, remember=True,
+               proposal_draft: bool | None = None) -> bool:
         key = self._scan_id
         if not key or not self._editable():
             return False
         previous = self._marks.get(key)
         was_complete = key in self._completed
+        was_proposal = key in self._proposal_drafts
+        pending = (was_proposal if proposal_draft is None else proposal_draft) and not complete
         try:
-            if marks is None:
+            if pending:
+                # Model proposals and edits to them remain unconfirmed in memory.
+                # Undoing human completion removes the previously confirmed copy.
+                if was_complete:
+                    self.store.remove_grid(key)
+            elif marks is None:
                 self.store.remove_grid(key)
             else:
                 self.store.save_grid(key, marks, complete=complete)
@@ -501,7 +632,7 @@ class PosePage(QWidget):
             self.instruction.setText(f"保存失败 · {error}")
             return False
         if remember:
-            self._undo.setdefault(key, []).append((previous, was_complete))
+            self._undo.setdefault(key, []).append((previous, was_complete, was_proposal))
         if marks is None:
             self._marks.pop(key, None)
         else:
@@ -509,6 +640,9 @@ class PosePage(QWidget):
         self._completed.discard(key)
         if complete:
             self._completed.add(key)
+        self._proposal_drafts.discard(key)
+        if pending:
+            self._proposal_drafts.add(key)
         self._drawings.pop(key, None)
         self._selected = None
         previous_models = self.checkpoint, self.mask_checkpoint
@@ -659,8 +793,8 @@ class PosePage(QWidget):
         else:
             history = self._undo.get(key, [])
             if history:
-                marks, complete = history[-1]
-                if not self._write(marks, complete, remember=False):
+                marks, complete, proposal_draft = history[-1]
+                if not self._write(marks, complete, remember=False, proposal_draft=proposal_draft):
                     return
                 history.pop()
         self._render()
@@ -682,9 +816,9 @@ class PosePage(QWidget):
                 and not self.preview.isChecked()
                 and (key in self._marks or (key not in self._legacy_pose and key not in self._legacy_masks)))
 
-    def _add_shape(self, item, color, *, legacy=False):
+    def _add_shape(self, item, color, *, legacy=False, proposal=False):
         pen = pg.mkPen(color, width=1 if legacy else 2,
-                       style=Qt.PenStyle.DashLine if legacy else Qt.PenStyle.SolidLine)
+                       style=Qt.PenStyle.DashLine if legacy or proposal else Qt.PenStyle.SolidLine)
         item.setPen(pen)
         item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         item.setZValue(14 if legacy else 20)
@@ -723,7 +857,9 @@ class PosePage(QWidget):
                 item = QGraphicsRectItem()
                 self._set_rectangle(item, mark)
                 color = class_color(mark.category) if mark.category else "#b8b4d9"
-                self._add_shape(item, "#ffcf65" if index == self._selected else color)
+                proposal = key in self._proposal_drafts and mark.proposal_index is not None
+                self._add_shape(item, "#ffcf65" if index == self._selected or proposal else color,
+                                proposal=proposal)
                 centers.append((mark.x, mark.y))
                 tip = mark.axis_tip
                 xx.extend((mark.x, tip[0], float("nan")))
@@ -745,7 +881,8 @@ class PosePage(QWidget):
         self.category_picker.select(drawing.category if drawing else category, existing=selected)
         self.category_picker.setEnabled(not self.corral and can_draw and not (drawing and drawing.replace_index is not None))
         pair = self.record_picker.currentData()
-        can_switch = self._cancel is None and not self._device_busy
+        can_switch = (self._cancel is None and self._proposal_token is None
+                      and (not self._device_busy or self._allow_annotation))
         self.before_button.setEnabled(bool(can_switch and pair and pair[1]))
         self.after_button.setEnabled(bool(can_switch and pair and pair[2]))
         self.after_button.setToolTip("" if pair and pair[2] else "本图没有对应的施压后复扫")
@@ -763,7 +900,8 @@ class PosePage(QWidget):
         unclassified = sum(mark.category is None for mark in self._marks.get(key, ()))
         self.complete_button.setEnabled(can_draw and drawing is None and not unclassified and key not in self._completed)
         self.complete_button.setToolTip(f"还有 {unclassified} 个框需要选择类别" if unclassified else "")
-        self.complete_button.setText("本帧已完成" if key in self._completed else "完成本帧")
+        self.complete_button.setText("本帧已完成" if key in self._completed else
+                                     "核对完成本帧" if key in self._proposal_drafts else "完成本帧")
         self.legacy_overlay.setVisible(old)
         self.legacy_overlay.setEnabled(not self.preview.isChecked())
         self.relabel_button.setVisible(readonly and standard_grid)
@@ -782,9 +920,19 @@ class PosePage(QWidget):
         self.preview.setEnabled(not self.corral and editable and key is not None
                                 and bool(self._obb_path or self._reference_obb_path or self.mask_checkpoint or default_path)
                                 and drawing is None)
+        if self.corral:
+            bundled = self._proposal_path is None
+            self.preannotate_button.setText("用内置模型预标注" if bundled else "模型预标注")
+            available = not bundled or self.obb_weights.with_name("molecule_obb.pt").is_file()
+            self.preannotate_button.setEnabled(available and editable and not self._device_busy
+                                               and standard_grid and key not in self._marks
+                                               and key not in self._completed and drawing is None)
         if not self.preview.isChecked():
             if self._read_error:
                 instruction = self._read_error
+            elif self._proposal_token is not None:
+                instruction = ("正在取消模型预标注…" if self._proposal_cancel.is_set()
+                               else "正在生成模型预标注…")
             elif self._frame_error:
                 instruction = self._frame_error
             elif not key:
@@ -811,7 +959,7 @@ class PosePage(QWidget):
                 if unclassified:
                     instruction += f" · {unclassified} 个框待分类"
                 if key not in self._completed and any(m.proposal_index is not None for m in self._marks.get(key, ())):
-                    instruction += " · 含待核对的预测框"
+                    instruction += " · 虚线框待核对，补齐漏检后点「核对完成本帧」"
                 if old and key not in self._completed:
                     instruction += " · 标完本格所有分子后点完成"
             self.instruction.setText(instruction)
@@ -828,13 +976,17 @@ class PosePage(QWidget):
         self.count_label.setToolTip(hint)
         self.train_button.setToolTip(hint)
         self.train_button.setText("训练围栏定位" if self.corral else "训练定位与类别")
-        self.train_button.setEnabled(editable and self._training_marks > 0 and not (self._editing_grid and drawing))
-        self.train_button.setVisible(self._cancel is None)
-        self.stop_button.setVisible(self._cancel is not None)
-        self.stop_button.setEnabled(self._cancel is not None and not self._cancel.is_set())
+        self.train_button.setEnabled(editable and not self._device_busy and self._training_marks > 0
+                                     and not (self._editing_grid and drawing))
+        pending_model = self._proposal_token is not None
+        self.train_button.setVisible(self._cancel is None and not pending_model)
+        self.stop_button.setVisible(self._cancel is not None or pending_model)
+        self.stop_button.setText("停止预标注" if pending_model else "停止训练")
+        self.stop_button.setEnabled((self._cancel is not None and not self._cancel.is_set())
+                                    or (pending_model and not self._proposal_cancel.is_set()))
 
     def train(self) -> None:
-        if not self.train_button.isEnabled() or not self._editable():
+        if self._device_busy or not self.train_button.isEnabled() or not self._editable():
             return
         store = self.store
         try:
@@ -905,6 +1057,9 @@ class PosePage(QWidget):
         run_in_thread(self, work, lambda _: finish(), finish)
 
     def stop(self) -> None:
+        if self._proposal_cancel is not None:
+            self._proposal_cancel.set()
+            self._refresh_controls()
         if self._cancel is not None:
             self._cancel.set()
             self.summary.setText("正在停止训练")

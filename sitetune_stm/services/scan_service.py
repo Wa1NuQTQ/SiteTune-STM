@@ -20,6 +20,7 @@ from sitetune_stm.domain.values import finite_float, integer_at_least
 from sitetune_stm.domain.workpoint import imaging_readback
 from sitetune_stm.science.corral_tip import (
     CORRAL_LOCAL_REPLICA_METHOD, CORRAL_REPLICA_METHOD, CORRAL_STREAK_METHOD, consistent_replica_offsets,
+    corral_replica_evidence, corral_tip_evidence,
 )
 from sitetune_stm.science.scan_stability import compare_scan_stability
 from sitetune_stm.science.scanline_artifacts import scanline_rescan_evidence
@@ -29,15 +30,18 @@ from sitetune_stm.science.tip_artifacts import (
     MIN_ANALYSIS_SIDE, MULTI_TIP_METHOD, multi_tip_evidence, tip_resolution_supported,
 )
 from sitetune_stm.device.controller import NanonisService
+from sitetune_stm.science.corral_region import REGION_MATCH_POLICY
 
 
 _logger = logging.getLogger(__name__)
 MAX_SCAN_FRAMES = 5
+OPERATOR_IMAGE_PROFILES = frozenset({"iv_overview", "corral_initial"})
+CORRAL_IMAGE_RECOVERY_POLICY = "repair-image-quality-v1"
 
 
 def iv_frame_duration_s(config: ScanConfig) -> float | None:
     """Nominal raster time for one I–V image, including forward and return lines."""
-    for side, seconds in ((100e-9, 210.), (GRID_SIDE_M, 131.)):
+    for side, seconds in ((100e-9, 210.), (GRID_SIDE_M, 105.)):
         if all(math.isclose(extent, side, rel_tol=1e-6) for extent in (config.size_x, config.size_y)):
             return seconds
     return None
@@ -59,13 +63,31 @@ def validate_tip_scan_resolution(config: ScanConfig) -> None:
 def _multi_tip_quality(ghosts):
     message = ("操纵前后对照检出局部重影" if ghosts.get("method") == CORRAL_LOCAL_REPLICA_METHOD
                else "检测到高可信重影")
+    if ghosts.get("review_profile"):
+        message = "复扫检出明显重影"
     return {"state": "quality_error", "reason_code": "multi_tip",
             "reason": message, "multi_tip": ghosts}
 
 
-def inspect_frame_quality(image, valid=None) -> dict:
+def against_reference(reference: Scan, detector=corral_replica_evidence):
+    """Bind each post-contact check to the same pre-contact Z measurement."""
+    def inspect(frame):
+        evidence = detector(reference.channels[ANALYSIS_CHANNEL], frame.channels[ANALYSIS_CHANNEL])
+        return {**evidence, "reference_scan_id": reference.id} if evidence is not None else None
+    return inspect
+
+
+def inspect_frame_quality(image, valid=None, *, profile="default") -> dict:
     """Keep nonblocking replica hints alongside the frame's rescan decision."""
+    if profile not in {"default", "corral", *OPERATOR_IMAGE_PROFILES}:
+        raise ValueError("未知的扫描图像质量检查配置")
     result = {"tip_check_method": MULTI_TIP_METHOD, "frame_quality": None}
+    if profile in OPERATOR_IMAGE_PROFILES:
+        return {**result, "frame_quality_profile": profile, "dense_texture_check": False,
+                "scanline_check": False, "replica_check": False, "pixel_integrity_check": False,
+                "image_quality_source": "operator"}
+    if profile == "corral":
+        result["tip_quality_profile"] = profile
     if not has_image_contrast(image):
         result["frame_quality"] = {"state": "quality_error", "reason_code": "no_contrast",
                                    "reason": "Z 图像缺少对比度"}
@@ -76,6 +98,8 @@ def inspect_frame_quality(image, valid=None) -> dict:
                                    "reason": "发现异常扫线", "scanline_rescan": scanlines}
         return result
     ghosts = multi_tip_evidence(image, valid)
+    if profile == "corral":
+        ghosts = corral_tip_evidence(ghosts)
     if ghosts is not None:
         if ghosts["confidence"] == "strong":
             result["frame_quality"] = _multi_tip_quality(ghosts)
@@ -143,6 +167,15 @@ def matching_tip_ghosts(first: dict | None, second: dict | None) -> bool:
     return matching_tip_offset_pair(first, second) is not None
 
 
+def confirmed_tip_pair(first, second) -> bool:
+    """Matching single-frame peaks can also persist on a periodic surface."""
+    if not first or not second or not first.get("reference_scan_id"):
+        return False
+    return (first["reference_scan_id"] == second.get("reference_scan_id")
+            and first.get("method") in (CORRAL_REPLICA_METHOD, CORRAL_LOCAL_REPLICA_METHOD)
+            and first["method"] == second.get("method") and matching_tip_ghosts(first, second))
+
+
 def _streak_region(evidence):
     if (not isinstance(evidence, dict) or evidence.get("method") != CORRAL_STREAK_METHOD
             or evidence.get("confidence") != "strong"
@@ -180,11 +213,9 @@ def _persistent_tip_problem(scans: Sequence[Scan]) -> str | None:
     a, b = first.stability or {}, second.stability or {}
     if b.get("duplicate_replica_frame_id") == first.id or b.get("duplicate_streak_frame_id") == first.id:
         return None
-    if matching_tip_ghosts(a.get("multi_tip"), b.get("multi_tip")):
-        ghost = a["multi_tip"]
-        if (ghost.get("method") != CORRAL_LOCAL_REPLICA_METHOD
-                or _independent_verification_pair(first, second, ghost["reference_scan_id"])):
-            return "multi_tip"
+    if (confirmed_tip_pair(a.get("multi_tip"), b.get("multi_tip"))
+            and _independent_verification_pair(first, second, a["multi_tip"]["reference_scan_id"])):
+        return "multi_tip"
     return None
 
 
@@ -198,6 +229,10 @@ class StableScanFailure(RuntimeError):
     @property
     def persistent_tip_problem(self) -> str | None:
         return _persistent_tip_problem(self.scans)
+
+    @property
+    def image_recovery_required(self) -> bool:
+        return bool(self.scans and (self.scans[-1].stability or {}).get("image_recovery_required"))
 
 
 @dataclass(frozen=True)
@@ -306,6 +341,7 @@ class ScanService:
     def _acquire_frame(
         self, config, timeout_ms=None, *, operator_confirmed=False, cancel_event=None,
         workpoint=None, grid_context=None, on_preview=None, frame_duration_s=None,
+        accept_nonfinite_pixels=False,
     ) -> Scan:
         if operator_confirmed is not True:
             raise PermissionError("请先确认本次扫描的具体参数与开始/结束操作")
@@ -321,10 +357,11 @@ class ScanService:
             cancel_event=cancel_event, scan_direction=self._next_scan_direction,
             **({"frame_duration_s": frame_duration_s} if frame_duration_s is not None else {}),
             **({"on_preview": on_preview} if on_preview is not None else {}),
+            **({"accept_nonfinite_pixels": True} if accept_nonfinite_pixels else {}),
         )
         self._next_scan_direction = "down" if self._next_scan_direction == "up" else "up"
-        # The device returns only complete frames. A Stop received during the
-        # transfer must not discard that evidence; callers stop before the next action.
+        # Preserve the native arrays, including operator-accepted undefined
+        # survey pixels. Stop during transfer must not discard received evidence.
         scan_workpoint = deepcopy(workpoint) if workpoint is not None else {}
         scan_workpoint["tip_epoch"] = self.tip_epoch
         timing = getattr(acquired, "scan_timing", None)
@@ -343,32 +380,68 @@ class ScanService:
         on_frame: Callable[[int, Scan], None] | None = None,
         accept_stable_frame: Callable[[int, Scan], bool] | None = None,
         review_post_frame: Callable[[int, Scan], bool] | None = None,
+        corral_review_frame: Callable[[int, Scan], bool] | None = None,
+        frame_quality_profile: str = "default",
         replica_check: Callable[[Scan], dict | None] | None = None,
         streak_check: Callable[[Scan], dict | None] | None = None,
         on_preview: Callable[[int, ScanConfig, np.ndarray], None] | None = None,
     ) -> Scan:
-        """Use adjacent stability for baselines, or independent reviews for I–V post frames.
+        """Use adjacent baseline stability, or the designated post-frame reviewer.
 
         Each I–V post frame is saved before review. Its reviewer compares it with
         the original pre-bias image and can request one more acquisition.
-        Corral verification interrupts after saving a frame with new clustered
-        streaks, or two independent frames with matching replica offsets.
+        Corral verification accepts the first frame identifying the target fence,
+        within five captures. Replica recovery requires two independent matching
+        post frames even when other image faults allow immediate cleaning.
         """
         role = self.repository.validate_role(role)
         if role not in {ScanRole.INITIAL, ScanRole.APPLICATION, ScanRole.PREPARATION, ScanRole.POST}:
             raise ValueError("历史局部图角色不能用于新的稳定扫描")
         post_review = review_post_frame is not None
+        corral_review = corral_review_frame is not None
+        if frame_quality_profile not in {"default", "corral"}:
+            raise ValueError("未知的扫描图像质量检查配置")
+        if corral_review and (role is not ScanRole.POST or post_review or accept_stable_frame is not None
+                or (grid_context or {}).get("corral_stage") != "verification"
+                or not (grid_context or {}).get("corral_run_id") or frame_quality_profile != "corral"):
+            raise ValueError("单帧围栏复核仅用于已授权围栏任务的操纵后原区复扫")
         if post_review and (role is not ScanRole.POST or accept_stable_frame is not None):
             raise ValueError("逐帧复核仅用于 I–V 后图")
-        if replica_check is not None and (role is not ScanRole.POST or post_review):
-            raise ValueError("参考图重影核对仅用于相邻帧稳定性检查的操纵后复扫")
+        if replica_check is not None and role is not ScanRole.POST:
+            raise ValueError("参考图重影核对仅用于操纵后复扫")
         if streak_check is not None and (role is not ScanRole.POST or post_review
                 or (grid_context or {}).get("corral_stage") != "verification"
                 or not (grid_context or {}).get("corral_run_id")):
             raise ValueError("局部横向拖痕核对仅用于围栏操纵后的原区复扫")
+        context = grid_context or {}
+        model_region_review = context.get("corral_region_policy") == REGION_MATCH_POLICY
+        repair_image_quality = (corral_review and context.get("corral_image_recovery_policy")
+                                == CORRAL_IMAGE_RECOVERY_POLICY)
+        baseline_region_review = (model_region_review and role is ScanRole.PREPARATION
+                                  and context.get("corral_stage") == "baseline"
+                                  and context.get("corral_run_id") and accept_stable_frame is not None)
+        if (frame_quality_profile == "default" and role is ScanRole.INITIAL
+                and context.get("device_source") == "nanonis"
+                and context.get("sample_map_kind") == "overview"
+                and context.get("map_acquisition_id")
+                and not context.get("corral_stage") and not context.get("corral_run_id")
+                and all(math.isclose(extent, 100e-9, rel_tol=1e-6)
+                        for extent in (config.size_x, config.size_y))):
+            frame_quality_profile = "iv_overview"
+        corral_stage = context.get("corral_stage")
+        initial_corral_side = {"overview": 100e-9, "source": 20e-9, "baseline": 20e-9}.get(corral_stage)
+        if (frame_quality_profile == "default" and initial_corral_side is not None
+                and context.get("device_source") == "nanonis" and context.get("map_acquisition_id")
+                and context.get("coordinate_id") and context.get("overview_started_at")
+                and ((corral_stage in {"overview", "source"} and role is ScanRole.INITIAL)
+                     or (corral_stage == "baseline" and role is ScanRole.PREPARATION and context.get("corral_run_id")))
+                and all(math.isclose(extent, initial_corral_side, rel_tol=1e-6)
+                        for extent in (config.size_x, config.size_y))):
+            frame_quality_profile = "corral_initial"
+        operator_image_quality = frame_quality_profile in OPERATOR_IMAGE_PROFILES
         max_frames = self.POST_MAX_FRAMES if post_review else self.STABILITY_MAX_FRAMES
-        sequence_kind = "post_scan" if post_review else "stable_scan"
-        label = "操纵后复扫" if post_review else "稳定扫描"
+        sequence_kind = "corral_post_review" if corral_review else "post_scan" if post_review else "stable_scan"
+        label = "围栏操纵后复扫" if corral_review else "操纵后复扫" if post_review else "稳定扫描"
         if role is not ScanRole.INITIAL and before_frame is None:
             raise PermissionError("真机稳定扫描需要逐帧操作授权")
         tolerance_px = finite_float(tolerance_px, "允许位移")
@@ -413,6 +486,8 @@ class ScanService:
             scan = self._acquire_frame(config, timeout_ms, operator_confirmed=True,
                                        workpoint=scan_workpoint, grid_context=grid_context,
                                        frame_duration_s=frame_duration_s,
+                                       **({"accept_nonfinite_pixels": True}
+                                          if operator_image_quality or (corral_review and model_region_review) else {}),
                                        **({"on_preview": lambda cfg, image: on_preview(number, cfg, image)}
                                           if on_preview is not None else {}))
             frame_ids.append(scan.id)
@@ -446,27 +521,36 @@ class ScanService:
                     if (config.pixels_x, config.pixels_y, config.channels, config.direction) != (
                             scan.config.pixels_x, scan.config.pixels_y, scan.config.channels, scan.config.direction):
                         raise ValueError("视野采样或通道读回与计划不一致")
-                if not np.isfinite(scan.channels[ANALYSIS_CHANNEL]).all():
+                if not operator_image_quality and not np.isfinite(scan.channels[ANALYSIS_CHANNEL]).all():
                     evidence = {"state": "quality_error", "reason_code": "invalid_pixels", "reason": "Z 图含无效像素"}
                     scan.preparation["frame_quality"] = evidence
                 else:
-                    scan.preparation.update(inspect_frame_quality(scan.channels[ANALYSIS_CHANNEL]))
+                    scan.preparation.update(inspect_frame_quality(scan.channels[ANALYSIS_CHANNEL],
+                                                                 profile=frame_quality_profile))
                 quality = scan.preparation["frame_quality"]
-                if quality is None and replica_check is not None:
+                # A real second image can overlap a lattice peak. Always
+                # compare with the baseline, even for a single-frame hit.
+                suspect = quality is not None and quality.get("reason_code") == "multi_tip"
+                if replica_check is not None and (suspect or quality is None):
                     ghosts = replica_check(scan)
-                    if ghosts is not None:
-                        if ghosts["confidence"] == "strong":
-                            quality = _multi_tip_quality(ghosts)
-                            scan.preparation["frame_quality"] = quality
-                        else:
-                            scan.preparation.setdefault("tip_replica_hint", ghosts)
+                    if frame_quality_profile == "corral":
+                        ghosts = corral_tip_evidence(ghosts)
+                    if ghosts is not None and ghosts["confidence"] == "strong":
+                        quality = _multi_tip_quality(ghosts)
+                    elif suspect:
+                        # Keep the rescan request without authorizing a tip contact.
+                        quality = {**quality, "reason": "疑似重影，前后图未确认新增副像",
+                                   "multi_tip": {**quality["multi_tip"], "confidence": "review"}}
+                    elif ghosts is not None:
+                        scan.preparation.setdefault("tip_replica_hint", ghosts)
+                    scan.preparation["frame_quality"] = quality
                 if streak_check is not None and (quality is None or quality.get("reason_code") in
                                                  {"multi_tip", "scanline_rescan"}):
                     streaks = streak_check(scan)
                     if _streak_region(streaks) is not None:
-                        label = ("大范围横向断带" if streaks.get("evidence_kind") == "widespread_scanline_disturbance"
-                                 else "局部成片横向拖痕")
-                        reason = f"操纵前后对照检出{label}"
+                        streak_label = ("大范围横向断带" if streaks.get("evidence_kind") == "widespread_scanline_disturbance"
+                                        else "局部成片横向拖痕")
+                        reason = f"操纵前后对照检出{streak_label}"
                         if quality is None:
                             quality = {"state": "quality_error", "reason_code": "corral_streaks"}
                         else:
@@ -478,6 +562,10 @@ class ScanService:
                     evidence = quality
                 elif post_review:
                     evidence = {"state": "captured", "reason": "复扫图已通过采集检查"}
+                elif corral_review:
+                    evidence = {"state": "reviewable", "reason": "单帧达到围栏复核等级",
+                                "method": "corral-single-frame-review-v1",
+                                "review_confidence": "review" if scan.preparation.get("tip_replica_hint") else "clear"}
                 if previous is not None:
                     a, b = previous.config, scan.config
                     if (a.pixels_x != b.pixels_x or a.pixels_y != b.pixels_y
@@ -494,14 +582,16 @@ class ScanService:
                             evidence["duplicate_replica_frame_id"] = previous.id
                         if streaks:
                             evidence["duplicate_streak_frame_id"] = previous.id
-                    if not post_review and not quality_error and previous_quality_bad:
+                    if not post_review and not corral_review and not quality_error and previous_quality_bad:
                         # Keep adjacent-frame geometry/workpoint checks above,
                         # but require two clean frames after a rejected frame.
                         evidence = {"state": "reference", "previous_scan_id": previous.id,
                                     "reason": "上一帧存在成像异常，等待下一张清晰帧比较"}
-                    elif not post_review and not quality_error:
+                    elif not post_review and not corral_review and not quality_error:
                         result = compare_scan_stability(
                             previous.channels[ANALYSIS_CHANNEL], scan.channels[ANALYSIS_CHANNEL], tolerance_px,
+                            **({"check_scanline_quality": False, "allow_nonfinite": True}
+                               if operator_image_quality else {}),
                         )
                         evidence = result.to_dict()
                         evidence.update(
@@ -512,8 +602,33 @@ class ScanService:
                                    if result.motion_px is not None else None),
                         )
                         adopted = result.stable
+                # A lattice repeat in one image is not evidence for a tip contact.
+                ghost = evidence.get("reason_code") == "multi_tip"
+                if repair_image_quality and quality_error and not ghost:
+                    evidence = {**evidence, "image_recovery_required": True,
+                                "image_recovery_policy": CORRAL_IMAGE_RECOVERY_POLICY}
+                # A recognizable boundary can disambiguate a periodic translation,
+                # but must never override measured drift or invalid pixels.
+                review_baseline = baseline_region_review and (
+                    adopted or evidence.get("reason_code") == "ambiguous_translation")
+                review_corral = corral_review and not quality_error
+                if (review_corral or review_baseline) and not (cancel_event is not None and cancel_event.is_set()):
+                    # The reviewer only measures the completed frame. Persist its
+                    # decision and pixels together before returning control to the queue.
+                    scan.stability = {"kind": sequence_kind, "sequence_id": sequence_id,
+                                      "adopted": False, **evidence}
+                    callback = corral_review_frame if corral_review else accept_stable_frame
+                    adopted = bool(callback(number, scan))
+                    if adopted and baseline_region_review and evidence.get("state") != "stable":
+                        evidence = {**evidence, "stability_warning": dict(evidence),
+                                    "quality_gate_overridden_by_region": True}
+                    evidence = {**evidence, "review_accepted": adopted,
+                                "state": "reviewed" if adopted else evidence["state"],
+                                "reason": ("目标围栏边界与区域核对通过，按识别结果继续" if adopted else
+                                           "目标围栏尚未确认，继续补扫")}
                 last_reason = evidence["reason"]
             except Exception as error:
+                adopted = False
                 evidence = {"state": "error", "reason": f"{type(error).__name__}: {error}"}
                 error.completed_scan = scan
                 raise
@@ -542,7 +657,9 @@ class ScanService:
                 motion = evidence.get("motion_px")
                 detail = f" · 整体 {motion:.3f} px · 局部残差 {evidence['deformation_px']:.3f} px" if motion is not None else ""
                 on_progress(f"{label} {number}/{max_frames} · {last_reason}{detail}")
-            if ((replica_check is not None and evidence.get("reason_code") == "multi_tip")
+            if evidence.get("image_recovery_required"):
+                raise StableScanFailure(f"{last_reason}；完整帧已留档，先清针再复扫", tuple(frames))
+            if not adopted and ((not post_review and replica_check is not None and evidence.get("reason_code") == "multi_tip")
                     or evidence.get("corral_streaks")):
                 problem = _persistent_tip_problem(frames)
                 if problem:
@@ -551,7 +668,13 @@ class ScanService:
                     description = ("复扫检出成片横向拖痕" if problem == "corral_streaks"
                                    else "连续两张复扫检出相同位移的高可信重影")
                     raise StableScanFailure(f"{description}，完整帧已留档", tuple(frames))
-            if review_post_frame is not None:
+            if corral_review:
+                if adopted:
+                    return scan
+            elif baseline_region_review:
+                if adopted:
+                    return scan
+            elif review_post_frame is not None:
                 if review_post_frame(number, scan):
                     return scan
             elif adopted and (accept_stable_frame is None or accept_stable_frame(number, scan)):
@@ -560,6 +683,8 @@ class ScanService:
             previous_quality_bad = quality_error
         if post_review:
             raise StableScanFailure(f"复扫已达 {max_frames} 帧，完整帧已留档", tuple(frames))
+        if corral_review:
+            raise StableScanFailure(f"围栏复扫 {max_frames} 帧内未取得可采用图：{last_reason}；完整帧已留档", tuple(frames))
         raise StableScanFailure(
             f"稳定扫描 {max_frames} 帧内未稳定：{last_reason}；完整帧已留档，已停止后续操作",
             tuple(frames),

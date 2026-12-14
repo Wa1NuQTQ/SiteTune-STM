@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from sitetune_stm.services.history_service import HistoryService, IVSweepView, target_result
 from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 from sitetune_stm.domain.annotation import BoundingBox
-from sitetune_stm.domain.experiment import ResultOutcome
+from sitetune_stm.domain.experiment import PixelPoint, ResultOutcome
 from sitetune_stm.domain.iv_sweep import IVSweepRecord, IVSweepStatus
 from sitetune_stm.domain.workpoint import compare_imaging_workpoints
 from sitetune_stm.science.image_change import transform_box
@@ -865,8 +865,14 @@ class HistoryPage(QWidget):
                 + (f"\n原始路径：{scan.zarr_path}" if scan is not None else "")
                 + (f"\n来源后图：{scan_id}\n对齐至前图：{sweep.before_scan_id}" if name == "Changes" else ""))
             point = view.needle_points.get(name)
-            if point is not None and self.canvases[name].image is not None:
-                self.canvases[name].set_selected_point(*point)
+            if self.canvases[name].image is not None:
+                geometry = sweep.bias_point_reference if name == "Before" else None
+                self.canvases[name].set_point_geometry(
+                    PixelPoint(*point) if point is not None else None, geometry,
+                    point_size=8, show_offset=False)
+                if name == "Before":
+                    self.image_labels[name].setToolTip(self.image_labels[name].toolTip()
+                        + "\n中点与骨架箭头来自当次保存的定位；箭头表示正偏移方向。")
 
     def _show_image_overlays(self, view: IVSweepView) -> None:
         sweep = view.sweep
@@ -886,8 +892,10 @@ class HistoryPage(QWidget):
             for name, frame in (("Before", "before"), ("After", "after"), ("Changes", "after")):
                 self.canvases[name].show_molecule_outlines(comparison, frame, aligned=name == "Changes")
         before_canvas = self.canvases["Before"]
+        corners = (sweep.bias_point_reference or {}).get("obb_corners_px")
         if not molecule_mode and focus_box is not None and before_canvas.image is not None:
-            before_canvas.add_bbox("target", (focus_box.x, focus_box.y, focus_box.width, focus_box.height), color="#d4a72c")
+            before_canvas.add_bbox("target", (focus_box.x, focus_box.y, focus_box.width, focus_box.height),
+                                   color="#d4a72c", corners=corners)
         quality = (comparison.scan_quality or {}) if comparison is not None else {}
         oriented_boxes = quality.get("molecules", {}).get("geometry") == "oriented_box"
         outline_label = "预测旋转框" if oriented_boxes else "轮廓"
@@ -900,7 +908,7 @@ class HistoryPage(QWidget):
                     canvas.add_bbox(f"scanline-{index}", tuple(bounds), color="#50c8ff")
         if transform is not None and view.after is not None:
             if sweep.local_target_bbox is not None and not molecule_mode:
-                self._add_after_box("target", sweep.local_target_bbox, transform, "#d4a72c")
+                self._add_after_box("target", sweep.local_target_bbox, transform, "#d4a72c", corners=corners)
             if not class_view:
                 for index, box in enumerate(comparison.change_regions):
                     self._add_after_box(f"change-{index}", box, transform, "#d04444")
@@ -915,7 +923,7 @@ class HistoryPage(QWidget):
             changes = self.canvases["Changes"]
             box = None if molecule_mode else view.sweep.local_target_bbox
             if box is not None:
-                changes.add_bbox("target", (box.x, box.y, box.width, box.height), color="#d4a72c")
+                changes.add_bbox("target", (box.x, box.y, box.width, box.height), color="#d4a72c", corners=corners)
             if comparison.change_regions and not class_view:
                 mark_hint = "红框标出缺失部位在对齐后图的对应位置。" if molecule_mode else "红框：变化区域；黄色框：目标"
                 self.image_labels["Changes"].setToolTip(self.image_labels["Changes"].toolTip() + "\n" + mark_hint)
@@ -942,8 +950,9 @@ class HistoryPage(QWidget):
         oriented_boxes = quality.get("molecules", {}).get("geometry") == "oriented_box"
         outline_label = "预测旋转框" if oriented_boxes else "轮廓"
         legend = []
-        if any(view.needle_points.get(k) is not None for k in ("Before", "After")):
-            legend.append('<span style="color:#d04338">●</span> 登记点')
+        placement = self.canvases["Before"].point_geometry_legend() or self.canvases["After"].point_geometry_legend()
+        if placement:
+            legend.append(placement)
         class_view = comparison is not None and comparison.classification_mode
         if class_view:
             legend.extend(f'<span style="color:{class_color(c)}">▱</span> {c} 类' for c in DBPE_MOLECULE_CLASSES)
@@ -1070,7 +1079,7 @@ class HistoryPage(QWidget):
         self.review_saved.emit(saved)
         self.refresh(batch_id=successor.batch_id, selected_id=successor.id, reload=False)
 
-    def _add_after_box(self, key, box, transform, color) -> None:
+    def _add_after_box(self, key, box, transform, color, *, corners=None) -> None:
         """Project display regions into raw After; keep analysis in Before coordinates."""
         canvas = self.canvases["After"]
         projected = transform_box(box, transform)
@@ -1081,7 +1090,8 @@ class HistoryPage(QWidget):
         right = min(float(width), projected.x + projected.width)
         bottom = min(float(height), projected.y + projected.height)
         if right > left and bottom > top:
-            canvas.add_bbox(key, (left, top, right - left, bottom - top), color=color)
+            canvas.add_bbox(key, (left, top, right - left, bottom - top), color=color,
+                            corners=corners, projection=transform)
 
     def _update_overlays(self) -> None:
         show = self.markers_button.isChecked()

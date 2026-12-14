@@ -1,7 +1,7 @@
 """Visible frame motion, independent of reaction/change classification and STM control."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 
 import cv2
@@ -45,6 +45,7 @@ class ScanStability:
     deformation_state: str = "unmeasured"
     deformation_px: float | None = None
     deformation_evidence: dict | None = None
+    analysis_region_px: tuple[int, int, int, int] | None = None
 
     @property
     def stable(self) -> bool:
@@ -437,14 +438,33 @@ def _compare_aliases(a, b, first, second, *, reference_valid=None, moving_valid=
     return evidence
 
 
+def _measured_square(valid):
+    """Largest common measured square, without filling missing image pixels."""
+    best = (0, 0, 0)
+    previous = np.zeros(valid.shape[1]+1, dtype=np.int32)
+    for y, row in enumerate(valid):
+        current = np.zeros_like(previous)
+        for x in np.flatnonzero(row):
+            current[x+1] = 1 + min(previous[x], previous[x+1], current[x])
+            side = int(current[x+1])
+            if side > best[2]:
+                best = (int(x)+1-side, y+1-side, side)
+        previous = current
+    return best
+
+
 def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
-                           tolerance_px: float = 5.0) -> ScanStability:
+                           tolerance_px: float = 5.0, *, check_scanline_quality: bool = True,
+                           allow_nonfinite: bool = False) -> ScanStability:
     """Measure apparent motion between same-view, same-scale adjacent frames.
 
     Positive dx/dy means features move right/down from previous to current.
     The same displacement budget separately bounds whole-frame translation
     and spatially supported residual deformation after subtracting translation.
     It does not change matching quality or resolve genuine position ambiguity.
+    Operator-managed surveys may disable the scanline gate and use a common
+    finite subregion. analysis_region_px then identifies the measured square;
+    overlap_fraction refers to that square, not to fabricated full-frame data.
     """
     tolerance_px = finite_float(tolerance_px,"允许位移")
     if tolerance_px < 0:
@@ -454,10 +474,22 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
     a,b = np.asarray(previous),np.asarray(current)
     if a.ndim != 2 or a.shape != b.shape or min(a.shape) < 48:
         return uncertain("需要尺寸一致、至少 48×48 的同视野图像", reason_code="input_shape")
-    if any(not np.issubdtype(v.dtype,np.number) or not np.isrealobj(v) or not np.isfinite(v).all() for v in (a,b)):
+    if any(not np.issubdtype(v.dtype,np.number) or not np.isrealobj(v) for v in (a,b)):
         return uncertain("图像包含无效像素或非实数数据", reason_code="invalid_pixels")
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        if not allow_nonfinite:
+            return uncertain("图像包含无效像素或非实数数据", reason_code="invalid_pixels")
+        x, y, side = _measured_square(np.isfinite(a) & np.isfinite(b))
+        if side < 48:
+            return uncertain("共同实测区域不足以计算二维漂移", reason_code="matching_failed")
+        # Pixel spacing and axes are unchanged. Only this measured subregion
+        # supplies motion/overlap evidence; the archived images keep every NaN.
+        result = compare_scan_stability(a[y:y+side,x:x+side], b[y:y+side,x:x+side], tolerance_px,
+                                       check_scanline_quality=check_scanline_quality)
+        return replace(result, analysis_region_px=(x,y,x+side,y+side))
     quality_issues = tuple(issue for image, frame in ((a, "previous"), (b, "current"))
-                           if (issue := _scanline_quality(subtract_plane(image), frame)) is not None)
+                           if check_scanline_quality and
+                           (issue := _scanline_quality(subtract_plane(image), frame)) is not None)
     if quality_issues:
         details = []
         for issue in quality_issues:

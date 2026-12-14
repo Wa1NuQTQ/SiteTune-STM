@@ -97,6 +97,7 @@ class MainWindow(QMainWindow):
         self.history_map = SampleMapPage("history")
         self.history_page.attach_map(self.history_map)
         self.corral_history = CorralEvidence()
+        self.corral_history.annotation_requested.connect(self._annotate_corral_record)
         self.corral_page.records_changed.connect(self.corral_history.refresh_if_visible)
         self.corral_page.records_changed.connect(self._session_touched)
         self._iv_maps = {
@@ -110,6 +111,7 @@ class MainWindow(QMainWindow):
         self._model_path = None
         self._model_session_id = None
         self._mask_path = None
+        self._experiment_model_reload_pending = False
         self.pages = QStackedWidget()
         self.pages.setObjectName("main_pages")
         self._mode_index = 0
@@ -303,13 +305,16 @@ class MainWindow(QMainWindow):
     def _switch_mode(self, mode: int) -> None:
         if mode == self._mode_index:
             return
-        if self._device_busy:
+        if self._device_busy and not self._iv_annotation_available():
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(self._mode_index)
             return
         self._mode_location[self._mode_index] = (self.pages.currentWidget(), self._expanded)
         self._mode_index = mode
         page, self._expanded = self._mode_location[mode]
+        if mode == 1 and self._iv_annotation_available():
+            page, self._expanded = self.corral_page, True
+            page.select_section("corral_label")
         self.statusBar().clearMessage()
         self._show_page(page)
         if mode == 0:
@@ -607,7 +612,8 @@ class MainWindow(QMainWindow):
         self._training_recovery = False
         session = self.session_service.current()
         store = self.corral_store_factory() if self.corral_store_factory else None
-        self.corral_history.set_context(store, self.session_service.scans.get)
+        self.corral_history.set_context(store, self.session_service.scans.get,
+                                        can_annotate=self.corral_page.pose_page.can_open)
         self.manipulation_page.set_bias_point_service(self.annotation_service.bias_points)
         self._prediction_key = None
         for surface in self._maps:
@@ -670,6 +676,14 @@ class MainWindow(QMainWindow):
         if scan is not None:
             self.modeling_page.open_annotation(scan)
 
+    def _annotate_corral_record(self, scan_id: str) -> None:
+        if self.session_service is None or (self._device_busy and not self._iv_annotation_available()):
+            return
+        if self.corral_page.open_record_annotation(scan_id):
+            self._select_page(self.corral_page)
+        else:
+            self.statusBar().showMessage(self.corral_page.status.text(), 7000)
+
     def _set_modeling_scans(self, scans):
         self._map_scans = tuple(s for s in scans if (s.grid_context or {}).get("sample_map_kind") == "local")
         models_root = self.session_service.current_models_root()
@@ -685,6 +699,10 @@ class MainWindow(QMainWindow):
             self.iv_map.map.select(scan_id)
 
     def _load_current_experiment_service(self, model: ModelRecord | None) -> None:
+        if self.manipulation_page.running:
+            self._experiment_model_reload_pending = True
+            return  # Freeze both the positioning and review predictors for the active run.
+        self._experiment_model_reload_pending = False
         pose_page = self.modeling_page.pose_page
         pose_path = pose_page.checkpoint
         path = pose_path or (model.package_path if model else None)
@@ -719,7 +737,7 @@ class MainWindow(QMainWindow):
             self._refresh_model_status()
 
     def _update_map_preview(self, *_args):
-        if self._mode_index != 0 or self.session_service is None:
+        if self._mode_index != 0 or self.session_service is None or self.manipulation_page.running:
             return
         service = self.experiment_service
         scans = self._map_scans
@@ -849,6 +867,9 @@ class MainWindow(QMainWindow):
         self.manipulation_page.set_connection_state(connected)
         self.connection_button.setText("断开" if connected else "连接")
 
+    def _iv_annotation_available(self) -> bool:
+        return self.manipulation_page.running and self._busy_sources == {"manipulation"}
+
     def _set_device_busy(self, busy: bool, *, source: str = "connection") -> None:
         # One completed page job cannot unlock another page's active operation.
         if busy:
@@ -856,11 +877,12 @@ class MainWindow(QMainWindow):
         else:
             self._busy_sources.discard(source)
         self._device_busy = bool(self._busy_sources)
-        self.mode_combo.setEnabled(not self._device_busy)
-        self.corral_page.external_busy = self._device_busy
-        self.corral_page._sync()
+        annotate_during_iv = self._iv_annotation_available()
+        self.mode_combo.setEnabled(not self._device_busy or annotate_during_iv)
+        self.corral_page.set_external_busy(self._device_busy, allow_annotation=annotate_during_iv)
         self.corral_history.locked = self._device_busy
         self.corral_history.ack.setEnabled(not self._device_busy)
+        self.corral_history.set_annotation_enabled(not self._device_busy or annotate_during_iv)
         for surface in self._maps:
             surface.set_busy(self._device_busy)
         self.modeling_page.pose_page.set_device_busy(self._device_busy)
@@ -875,6 +897,11 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not self._device_busy)
         if not self._device_busy and self.nanonis_service is not None:
             self._apply_connection_state(self.nanonis_service.is_connected())
+        if (not self._device_busy and not self.manipulation_page.running
+                and self._experiment_model_reload_pending):
+            # Refreshing training state emits busy changes synchronously.
+            self._experiment_model_reload_pending = False
+            self._refresh_model_status()
 
     def _sync_review_stop(self) -> None:
         page = self.manipulation_page

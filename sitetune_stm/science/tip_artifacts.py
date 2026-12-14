@@ -7,10 +7,10 @@ from itertools import combinations
 import cv2
 import numpy as np
 
-from sitetune_stm.science.tip_cepstrum import periodic_replica_hint
+from sitetune_stm.science.tip_cepstrum import lattice_repeat, periodic_replica_hint
 
 
-MULTI_TIP_METHOD = "spatial-cepstral-replica-v8"
+MULTI_TIP_METHOD = "spatial-cepstral-replica-v9"
 MAX_ANALYSIS_SIDE = 256
 MIN_ANALYSIS_SIDE = 96
 MIN_VALID_FRACTION = .70
@@ -315,6 +315,11 @@ def multi_tip_evidence(
                 confidence = "review"
             if "scan_axis_support" in evidence:
                 confidence = "review"
+            if confidence == "strong":
+                repeat = lattice_repeat(levels, dx, dy)
+                if repeat is not None:
+                    evidence.update(evidence_kind="lattice_repeat", **repeat)
+                    confidence = "review"
             if confidence == "strong":
                 repeated_shape = _repeated_landmark_shape(levels, coverage, dx, dy)
                 if repeated_shape is not None:

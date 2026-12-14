@@ -7,7 +7,7 @@ import numpy as np
 from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.experiment import ComparisonResult, ImageChangeOutcome
-from sitetune_stm.science.coordinates import molecule_in_view, scan_outline
+from sitetune_stm.science.coordinates import box_center_axis, molecule_in_view, scan_outline
 
 CHANGED = ImageChangeOutcome.CHANGED
 UNCHANGED = ImageChangeOutcome.UNCHANGED
@@ -109,8 +109,7 @@ def _visible_along_axis(obj, valid):
     if measured.all():
         return True
     rect = cv2.boxPoints(cv2.minAreaRect(obj.contour.astype(np.float32)))
-    edges = np.roll(rect, -1, axis=0) - rect
-    axis = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+    _, axis = box_center_axis(rect)
     y, x = np.nonzero(obj.mask)
     positions = x * axis[0] + y * axis[1]
     span = np.ptp(positions)

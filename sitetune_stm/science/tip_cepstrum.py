@@ -42,24 +42,45 @@ def _cepstrum(image, gain):
     return peaks - cv2.GaussianBlur(peaks, (0, 0), 5)
 
 
-def _lattice_exclusion(image, x, y, distance):
-    """Locate two nonparallel periodic translations and exclude lattice peaks."""
+def _lattice_peaks(image, x, y, distance, *, background_fraction=.12, min_peak=.38):
+    """Require two nonparallel translations before interpreting peaks as a lattice."""
     side = min(image.shape)
     coarse = cv2.GaussianBlur(image, (0, 0), 1.5)
-    coarse -= cv2.GaussianBlur(coarse, (0, 0), .12 * side)
+    coarse -= cv2.GaussianBlur(coarse, (0, 0), background_fraction * side)
     window = np.sqrt(_frequency_grid(image.shape)[-1])
     power = np.abs(np.fft.fft2(coarse * window)) ** 2
     ac = np.fft.fftshift(np.fft.ifft2(power).real)
     ac /= max(ac[image.shape[0] // 2, image.shape[1] // 2], np.finfo(float).tiny)
-    peaks = (ac > .38) & (distance > 8) & (ac == cv2.dilate(ac, np.ones((7, 7), np.uint8)))
+    peaks = (ac > min_peak) & (distance > 8) & (ac == cv2.dilate(ac, np.ones((7, 7), np.uint8)))
     candidates = peaks & (distance < .40 * side) & (y >= 0)
     if not np.any(candidates):
         return None
     ux, uy = x[candidates] / distance[candidates], y[candidates] / distance[candidates]
     if not any(np.any(np.abs(vx * uy - vy * ux) > .40) for vx, vy in zip(ux, uy)):
         return None
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    return cv2.dilate(peaks.astype(np.uint8), kernel).astype(bool)
+    return peaks
+
+
+def lattice_repeat(image, dx, dy):
+    """Check whether a putative copy is a lattice spacing or a repeat within a cell."""
+    y, x = np.indices(image.shape)
+    y -= image.shape[0] // 2
+    x -= image.shape[1] // 2
+    distance = np.hypot(x, y)
+    # Remove the slow intensity step at an island edge before looking for
+    # molecular repeats. Require a second direction even for a strong match.
+    peaks = _lattice_peaks(image, x, y, distance, background_fraction=.05, min_peak=.30)
+    if peaks is None:
+        return None
+    # A honeycomb can repeat a local feature before a whole cell repeats.
+    # Check the full translations, including those outside the short echo search.
+    px, py = x[peaks], y[peaks]
+    for repeat in (1, 2, 3):
+        errors = np.hypot(px - repeat*dx, py - repeat*dy)
+        i = int(errors.argmin())
+        if errors[i] <= max(2., .15 * np.hypot(px[i], py[i])):
+            return {"repeat": repeat, "lattice_shift_analysis_px": [int(px[i]), int(py[i])]}
+    return None
 
 
 _ANGLES = np.linspace(0, 2 * np.pi, 16, endpoint=False)
@@ -83,9 +104,11 @@ def periodic_replica_hint(image):
     y -= height // 2
     x -= width // 2
     distance = np.hypot(x, y)
-    exclude = _lattice_exclusion(image, x, y, distance)
-    if exclude is None:
+    lattice = _lattice_peaks(image, x, y, distance)
+    if lattice is None:
         return None
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    exclude = cv2.dilate(lattice.astype(np.uint8), kernel).astype(bool)
     side = min(image.shape)
     search = ((distance > max(8, .03 * side)) & (distance < .15 * side) & ~exclude
               & ((y > 0) | ((y == 0) & (x > 0))))

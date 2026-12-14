@@ -10,6 +10,7 @@ from sitetune_stm.domain.workpoint import compare_imaging_workpoints
 from sitetune_stm.science.corral_neighbor import explain_neighbor_gain
 from sitetune_stm.science.corral_registration import register_corral_translation
 from sitetune_stm.science.corral_tracking import track_retained_bridge
+from sitetune_stm.science.corral_scan_center import corral_frames_compatible
 from sitetune_stm.science.leveling import subtract_plane
 from sitetune_stm.science.scan_stability import scanline_artifact_mask
 
@@ -73,15 +74,16 @@ class CorralVacancy:
 
     METHOD = "axial-z-vacancy-registered-v5"
 
-    def __init__(self, before, after, tolerance_px=5., *, detect=None):
+    def __init__(self, before, after, tolerance_px=5., *, detect=None, registration=None):
         self.reason = ""
         self.registration = None
         self._scans = (before, after)
         self._detect = detect
         self._detections = {}
+        self._registration_hint = registration
         workpoint = compare_imaging_workpoints(before.workpoint, after.workpoint)
         self.workpoint_status = workpoint["status"]
-        if before.config != after.config:
+        if not corral_frames_compatible(before, after):
             self.reason = "前后图的视野或采样不一致"
             return
         if self.workpoint_status in {"mismatch", "feedback_inactive"}:
@@ -123,9 +125,20 @@ class CorralVacancy:
         if occupancy_outline is not None:
             # Several rods may already have been removed from the same ring.
             cv2.fillPoly(excluded, [np.rint(occupancy_outline).astype(np.int32)], 1)
-        self.registration = register_corral_translation(
-            self.before, self.after, before_valid=self.before_valid,
-            after_valid=self.after_valid, excluded_before=excluded.astype(bool))
+        if self._registration_hint is not None:
+            hint = self._registration_hint
+            shift = np.asarray(hint.get("shift_px"), dtype=float)
+            if (not hint.get("verified") or hint.get("reference_scan_id") != self._scans[0].id
+                    or hint.get("current_scan_id") != self._scans[1].id or shift.shape != (2,)
+                    or not np.isfinite(shift).all() or hint.get("boundary_total", 0) < 3
+                    or hint.get("boundary_confirmed", 0) < math.ceil(.8*hint["boundary_total"])):
+                raise ValueError("原位高度核对的围栏定位证据与本次前后图不一致")
+            self.registration = dict(hint)
+        else:
+            self.registration = register_corral_translation(
+                self.before, self.after, before_valid=self.before_valid,
+                after_valid=self.after_valid, excluded_before=excluded.astype(bool),
+                region_outline=occupancy_outline)
         if not self.registration["verified"]:
             self.reason = self.registration["reason"]
             return

@@ -15,6 +15,13 @@ MIN_VISIBLE_MOLECULE_FRACTION = .90
 AXIS_END_INSET_FRACTION = .05
 
 
+def box_center_axis(corners) -> tuple[np.ndarray, np.ndarray]:
+    """Center and full long-edge vector of cyclic OBB corners in native image pixels."""
+    quad = np.asarray(corners).reshape(4, 2)
+    edges = np.roll(quad, -1, axis=0) - quad
+    return quad.mean(axis=0), edges[np.argmax(np.linalg.norm(edges, axis=1))]
+
+
 def scan_outline(image_shape: tuple[int, int]) -> np.ndarray:
     height, width = image_shape
     return np.float32([[-.5, -.5], [width - .5, -.5],

@@ -1,17 +1,134 @@
-"""Compare a corral verification scan with its pre-contact Z image for imaging faults."""
+"""Compare a verification scan with its pre-contact Z image for imaging faults."""
 import math
 
 import cv2
 import numpy as np
+from scipy.ndimage import map_coordinates
+from scipy.optimize import least_squares
 
 from sitetune_stm.science.corral_registration import register_corral_translation
 from sitetune_stm.science.leveling import subtract_plane
 from sitetune_stm.science.scan_stability import scanline_artifact_mask
 
 
-CORRAL_REPLICA_METHOD = "reference-two-image-heldout-v1"
-CORRAL_LOCAL_REPLICA_METHOD = "local-reference-two-image-heldout-v1"
+CORRAL_REPLICA_METHOD = "reference-two-image-heldout-v3"
+CORRAL_LOCAL_REPLICA_METHOD = "local-reference-two-image-heldout-v2"
 CORRAL_STREAK_METHOD = "reference-row-tearing-v2"
+REFERENCE_DETAIL_STD = .10
+MAX_DETAIL_GAIN = 5.
+CORRAL_TIP_REVIEW_PROFILE = "corral-review-tolerant-v1"
+
+# Only the corral profile uses these more demanding blocking thresholds.
+# Autocorrelation measures repeated texture, not the amplitude of a second apex;
+# reference fits separately measure the relative contribution of both copies.
+CORRAL_SPATIAL_TIP_THRESHOLDS = {
+    "min_correlation": .70,
+    "min_prominence": .10,
+    "min_directional_correlation": .30,
+    "min_block_correlation": .40,
+    "min_supporting_blocks": 3,
+    "min_separated_correlation": .40,
+    "min_separated_regions": 3,
+}
+CORRAL_REFERENCE_TIP_THRESHOLDS = {
+    "min_test_r2": .80,
+    "min_residual_reduction": .45,
+    "min_secondary_weight_ratio": .40,
+    "min_support_tiles": 6,
+    "min_support_fraction": .40,
+    "min_rows_and_columns": 3,
+}
+
+
+def corral_tip_evidence(evidence):
+    """Keep replica diagnostics while requiring stronger corral blocking evidence.
+
+    Review-level hints are never promoted. A reference fit must additionally
+    show a substantial second image on held-out, spatially distributed blocks.
+    The default I-V detector and its confidence thresholds remain unchanged.
+    """
+    if evidence is None:
+        return None
+    result = dict(evidence)
+    original = evidence.get("confidence")
+    if evidence.get("review_profile") == CORRAL_TIP_REVIEW_PROFILE:
+        return result
+
+    def number(value):
+        return (isinstance(value, (int, float, np.integer, np.floating))
+                and not isinstance(value, (bool, np.bool_)) and math.isfinite(value))
+
+    def above(value, minimum):
+        return number(value) and value >= minimum
+
+    def reference_blocks(measured):
+        t = CORRAL_REFERENCE_TIP_THRESHOLDS
+        return [block for block in measured.get("block_evidence") or () if isinstance(block, dict)
+                and above(block.get("test_r2"), t["min_test_r2"])
+                and above(block.get("residual_reduction"), t["min_residual_reduction"])
+                and above(block.get("secondary_weight_ratio"), t["min_secondary_weight_ratio"])]
+
+    def reference_failures(measured):
+        t = CORRAL_REFERENCE_TIP_THRESHOLDS
+        failures = []
+        for name, threshold in (("median_test_r2", "min_test_r2"),
+                                ("median_residual_reduction", "min_residual_reduction"),
+                                ("median_secondary_weight_ratio", "min_secondary_weight_ratio")):
+            if not above(measured.get(name), t[threshold]):
+                failures.append(name)
+        supported = reference_blocks(measured)
+        total = measured.get("tested_tiles")
+        if (len(supported) < t["min_support_tiles"] or not number(total) or total <= 0
+                or len(supported) / total < t["min_support_fraction"]):
+            failures.append("distributed_support_fraction")
+        if any(len({b.get(axis) for b in supported if number(b.get(axis))}) < t["min_rows_and_columns"]
+               for axis in ("row", "col")):
+            failures.append("distributed_rows_and_columns")
+        return failures
+
+    method = evidence.get("method")
+    failures = []
+    if method == CORRAL_LOCAL_REPLICA_METHOD:
+        thresholds = CORRAL_REFERENCE_TIP_THRESHOLDS
+        windows = evidence.get("local_windows") or ()
+        qualified = [dict(window, block_evidence=reference_blocks(window))
+                     for window in windows if isinstance(window, dict) and not reference_failures(window)]
+        if not qualified:
+            failures.append("no_local_window_above_corral_thresholds")
+        elif original == "strong":
+            # Pair matching must use the same windows that justified strong
+            # classification; preserve all rejected windows as diagnostics.
+            result["local_windows"] = qualified
+            result["reviewed_local_windows"] = list(windows)
+            best = max(qualified, key=lambda window: (window["support_tiles"], window["median_test_r2"]))
+            result["dx_px"], result["dy_px"] = best["dx_px"], best["dy_px"]
+    elif method == CORRAL_REPLICA_METHOD:
+        thresholds = CORRAL_REFERENCE_TIP_THRESHOLDS
+        failures = reference_failures(evidence)
+    else:
+        thresholds = CORRAL_SPATIAL_TIP_THRESHOLDS
+        for key, threshold in (("correlation", "min_correlation"), ("prominence", "min_prominence")):
+            if not above(evidence.get(key), thresholds[threshold]):
+                failures.append(key)
+        directions = evidence.get("directional_correlation") or ()
+        if len(directions) != 2 or not all(above(v, thresholds["min_directional_correlation"]) for v in directions):
+            failures.append("directional_correlation")
+        blocks = evidence.get("supporting_blocks") or ()
+        if sum(isinstance(block, dict) and above(block.get("correlation"), thresholds["min_block_correlation"])
+               for block in blocks) < thresholds["min_supporting_blocks"]:
+            failures.append("supporting_blocks")
+        separated = evidence.get("separated_correlations") or ()
+        if sum(above(value, thresholds["min_separated_correlation"]) for value in separated) < thresholds["min_separated_regions"]:
+            failures.append("separated_regions")
+    result.update(review_profile=CORRAL_TIP_REVIEW_PROFILE, original_confidence=original,
+                  review_thresholds=dict(thresholds))
+    if original != "strong" or failures:
+        result["confidence"] = "review"
+        result["review_reason"] = ("below_corral_blocking_thresholds" if original == "strong"
+                                   else "original_review_hint")
+        if failures:
+            result["review_threshold_failures"] = failures
+    return result
 
 
 def _streak_edges(leveled):
@@ -217,6 +334,40 @@ def _proposals(ref, post, valid, training, anchor_pad, search_pad):
             if np.linalg.norm(np.subtract(secondary, main[0])) >= 5]
 
 
+def _refine_shifts(ref, post, valid, training, candidates, pad):
+    """Fit both translations together. The stronger peak can lie between two copies."""
+    if not candidates:
+        return candidates
+    first, second = candidates[0]
+    start = np.ravel((first, second)).astype(float)
+    radius = min(pad // 4, 20)
+    border = int(np.max(np.abs(start))) + radius + 1
+    region = np.s_[border:-border, border:-border]
+    rows, cols = np.nonzero((training & valid)[region])
+    if len(rows) < 128:
+        return candidates
+    # Fit only on the discovery half. The untouched blocks below must still
+    # distinguish a replica from a single broadened or displaced image.
+    step = math.ceil(len(rows) / 4096)
+    coords = np.array([rows[::step], cols[::step]]) + border
+    target = post[tuple(coords)].astype(float)
+
+    def residual(shifts):
+        a, b = (map_coordinates(ref, coords + shift[:, None], order=1, output=float)
+                for shift in shifts.reshape(2, 2))
+        design = np.column_stack((a, b, np.ones_like(a)))
+        weights = np.linalg.lstsq(design, target, rcond=None)[0]
+        return design @ weights - target
+
+    fit = least_squares(residual, start, bounds=(start-radius, start+radius), max_nfev=12)
+    main, replica = np.rint(fit.x.reshape(2, 2)).astype(int)
+    side = min(ref.shape)
+    if (np.max(np.abs(main)) >= side//6 - max(3, side//40)
+            or np.max(np.abs(replica)) > pad or np.linalg.norm(main-replica) < 5):
+        return candidates
+    return [(tuple(main), tuple(replica))] + [(tuple(main), other) for _, other in candidates[1:]]
+
+
 def _two_dimensional(z):
     gy, gx = np.gradient(z)
     gradients = np.stack((gy.ravel(), gx.ravel()))
@@ -293,7 +444,7 @@ def _validate(ref, post, ref_valid, post_valid, candidates, tile, pad, blurs):
                 if len(crops) < 2:
                     continue
                 tested[index] += 1
-                if single > .95 or min(a.std() for a in crops) < .035:
+                if single > .985 or min(a.std() for a in crops) < .035:
                     continue
                 matrix = np.stack([*crops, np.ones_like(target)], axis=-1)
                 coefficients = np.linalg.lstsq(matrix[train], target[train], rcond=None)[0]
@@ -304,17 +455,23 @@ def _validate(ref, post, ref_valid, post_valid, candidates, tile, pad, blurs):
                 # Use the same validation pixels for both single-shift alternatives.
                 single2 = max(single**2, *(np.corrcoef(a[~train], response)[0,1]**2 for a in crops))
                 improvement = (r2-single2)/max(1.e-8, 1-single2)
+                # If a single (possibly blurred) image already fits closely,
+                # a second copy must remove most of the remaining error.
+                if single > .95 and improvement < .65:
+                    continue
                 if (r2 >= .60 and improvement >= .23 and _two_dimensional(crops[0])
                         and _two_dimensional(crops[1]) and abs(np.corrcoef(*[a.ravel() for a in crops])[0,1]) < .75):
-                    records[index].append((row, col, float(r2), float(improvement)))
+                    ratio = float(min(coefficients[:2]) / max(coefficients[:2]))
+                    records[index].append((row, col, float(r2), float(improvement), ratio))
     supported = []
     for shifts, blocks, total in zip(candidates, records, tested, strict=True):
         if len(blocks) < max(5, .25*total):
             continue
-        rows, cols, r2, gain = np.asarray(blocks).T
+        rows, cols, r2, gain, ratios = np.asarray(blocks).T
         if len(set(rows)) < 3 or len(set(cols)) < 3:
             continue
-        supported.append((float(np.median(r2)), shifts, blocks, int(total), float(np.median(gain))))
+        supported.append((float(np.median(r2)), shifts, blocks, int(total),
+                          float(np.median(gain)), float(np.median(ratios))))
     return sorted(supported, reverse=True)
 
 
@@ -355,7 +512,7 @@ def _equivalent_offsets(supported, ref, ref_valid, validation, tile):
     return offsets, correlations
 
 
-def _corral_replica_in_field(reference_z, post_z):
+def _corral_replica_in_field(reference_z, post_z, *, full_field=False):
     """Test one field against its pre-contact measurement using held-out blocks."""
     if reference_z.shape != post_z.shape or reference_z.ndim != 2 or min(post_z.shape) < 128:
         return None
@@ -364,6 +521,16 @@ def _corral_replica_in_field(reference_z, post_z):
         return None
     ref, ref_valid = before
     post, post_valid = after
+    gain = 1.
+    if full_field:
+        # At high sampling density, a molecular feature can be much wider than
+        # the detail filter. Calibrate both images from the same reference;
+        # never amplify a faint post image or a small corner independently.
+        spread = float(ref[ref_valid].std())
+        if spread < REFERENCE_DETAIL_STD:
+            gain = REFERENCE_DETAIL_STD / max(spread, REFERENCE_DETAIL_STD / MAX_DETAIL_GAIN)
+            ref *= gain
+            post *= gain
     size = min(ref.shape)
     tile, pad = size//8, round(.28*size)
     yy, xx = np.indices(ref.shape)
@@ -371,6 +538,7 @@ def _corral_replica_in_field(reference_z, post_z):
     candidates = _proposals(ref, post, post_valid, training, size//9, pad)
     if not candidates:
         return None
+    candidates = _refine_shifts(ref, post, post_valid, training, candidates, pad)
     blurs = _single_apex_blurs(ref, post, training & post_valid, candidates[0][0])
     supported = _validate(ref, post, ref_valid, post_valid, candidates, tile, pad, blurs)
     if not supported:
@@ -381,16 +549,19 @@ def _corral_replica_in_field(reference_z, post_z):
         # must not turn that conflict into permission for an automatic contact.
         return {"method": CORRAL_REPLICA_METHOD, "confidence": "review",
                 "reason_code": "ambiguous_reference_offsets"}
-    r2, shifts, blocks, total, gain = supported[0]
+    r2, shifts, blocks, total, reduction, ratio = supported[0]
     # x to the right, y down. Shifting the sampling location in the reference
     # has the opposite sign to a displacement of a copy in the resulting image.
     dy, dx = np.subtract(shifts[0], shifts[1])
     return {"method": CORRAL_REPLICA_METHOD, "confidence": "strong",
             "dx_px": int(dx), "dy_px": int(dy),
+            "reference_detail_gain": gain,
             "tested_tiles": total, "support_tiles": len(blocks),
-            "median_test_r2": r2, "median_residual_reduction": gain,
-            "block_evidence": [{"row": r, "col": c, "test_r2": score, "residual_reduction": reduction}
-                               for r, c, score, reduction in blocks],
+            "median_test_r2": r2, "median_residual_reduction": reduction,
+            "median_secondary_weight_ratio": ratio,
+            "block_evidence": [{"row": r, "col": c, "test_r2": score, "residual_reduction": reduction,
+                                "secondary_weight_ratio": balance}
+                               for r, c, score, reduction, balance in blocks],
             "supported_image_offsets_px": aliases[0], "alias_source_correlations": aliases[1]}
 
 
@@ -406,7 +577,7 @@ def corral_replica_evidence(reference_z, post_z):
     """Find double imaging relative to the pre-contact Z, across the field or locally."""
     if reference_z.ndim != 2 or reference_z.shape != post_z.shape:
         return None
-    whole = _corral_replica_in_field(reference_z, post_z)
+    whole = _corral_replica_in_field(reference_z, post_z, full_field=True)
     if whole is not None:
         return whole if whole["confidence"] == "strong" else None
     # Undisturbed pores can dominate a whole-image correlation. These four fixed

@@ -54,11 +54,13 @@ class NativeScanAcquisition:
     def run(
         self, config: ScanConfig, direction: str, timeout_ms: int, cancel: Event | None,
         on_preview: Callable[[ScanConfig, np.ndarray], None] | None, *, frame_duration_s: float | None = None,
+        accept_nonfinite_pixels: bool = False,
     ) -> AcquiredScan:
         timing = None
         evidence = None
         try:
             channels = self._configure(config, cancel)
+            actual = config
             if frame_duration_s is not None:
                 self.stage = "checking scan geometry for frame timing"
                 scan = self.client.scan
@@ -68,11 +70,11 @@ class NativeScanAcquisition:
                 validate_grid_frame(config, actual, label="定时")
                 if (actual.pixels_x, actual.pixels_y) != (config.pixels_x, config.pixels_y):
                     raise ValueError("定时扫描的采样数与计划不一致，未启动扫描")
-                if cancel is not None and cancel.is_set():
-                    raise CancelledError("扫描已取消，未设置扫速")
-                self.stage = "configuring and verifying scan speed"
-                timing = NativeFrameTiming(scan, self._call, actual.size_x, actual.pixels_y, frame_duration_s)
-                evidence = timing.apply()
+            if cancel is not None and cancel.is_set():
+                raise CancelledError("扫描已取消，未设置扫速")
+            self.stage = "configuring and verifying scan speed" if frame_duration_s is not None else "reading scan speed"
+            timing = NativeFrameTiming(self.client.scan, self._call, actual.size_x, actual.pixels_y, frame_duration_s)
+            evidence = timing.apply()
             self.stage = "starting scan"
             if cancel is not None and cancel.is_set():
                 raise CancelledError("扫描已取消，未启动扫描")
@@ -82,9 +84,10 @@ class NativeScanAcquisition:
             _logger.info("Scan started at %s:%s; direction=%s; buffer=%sx%s; timeout_ms=%s",
                          self.service.connection.host, self.service.connection.port, direction,
                          config.pixels_x, config.pixels_y, timeout_ms)
-            self._wait_for_frame(config, channels, direction, timeout_ms, cancel, on_preview)
+            self._wait_for_frame(config, channels, direction, timeout_ms, cancel, on_preview, timing=timing)
             _logger.info("Scan stopped; reading frame data")
-            completed = self._read_completed_frame(config, channels)
+            completed = self._read_completed_frame(config, channels,
+                **({"accept_nonfinite_pixels": True} if accept_nonfinite_pixels else {}))
         except Exception as exc:
             _logger.warning("Scan request failed while %s: %s", self.stage, exc)
             if (self.start_attempted and not self.stop_attempted
@@ -113,8 +116,9 @@ class NativeScanAcquisition:
                 self.preview.close(wait=True)
         if timing is not None:
             try:
-                timing.restore()
-                evidence["restored"] = True
+                evidence.update(timing.restore())
+                if evidence.get("manual_speed_preserved"):
+                    _logger.info("Native scan speed changed by operator; retained current settings after completed frame")
             except Exception as error:
                 # Keep the completed image. Its caller archives it before
                 # stopping the queue on the recorded restoration failure.
@@ -161,11 +165,14 @@ class NativeScanAcquisition:
         self.stop_attempted = True
         self._call(self.client.scan.Stop)
 
-    def _wait_for_frame(self, config, indexes, direction, timeout_ms, cancel, on_preview):
+    def _wait_for_frame(self, config, indexes, direction, timeout_ms, cancel, on_preview, *, timing=None):
         self.stage = "waiting for scan to start"
         started = time.monotonic()
         deadline = started + timeout_ms / 1000
         start_deadline = min(deadline, started + self.service.connection.move_timeout_s)
+        next_speed_read = started + 1.
+        longest_duration = timing.evidence["readback_frame_s"] if timing else 0.
+        timeout_slack = max(0., timeout_ms / 1000 - longest_duration)
         observed_running = False
         while True:
             if cancel is not None and cancel.is_set():
@@ -182,6 +189,19 @@ class NativeScanAcquisition:
                     self.preview.start()
                 observed_running = True
                 self.stage = "waiting for scan completion"
+                now = time.monotonic()
+                if timing is not None and (now >= next_speed_read or now >= deadline):
+                    changed_duration = timing.observe(now - started)
+                    next_speed_read = time.monotonic() + 1.
+                    if changed_duration is not None and changed_duration > longest_duration:
+                        # A faster setting or toggling between two speeds must not
+                        # keep an unresponsive scan alive indefinitely.
+                        longest_duration = changed_duration
+                        deadline = max(deadline, time.monotonic() + longest_duration + timeout_slack)
+                        timing.evidence.setdefault("timeout_extensions", []).append(
+                            dict(elapsed_s=now-started, deadline_elapsed_s=deadline-started))
+                        _logger.info("Native scan speed changed during frame; nominal frame %.3f s; wait deadline %.3f s",
+                                     changed_duration, deadline-started)
                 if self.preview is not None and on_preview is not None:
                     image = self.preview.take()
                     if image is not None:
@@ -195,6 +215,9 @@ class NativeScanAcquisition:
                 # Initial idle replies can still refer to the previous frame.
                 if self.preview is not None:
                     self.preview.close()
+                if timing is not None:
+                    timing.evidence.update(wait_elapsed_s=time.monotonic()-started,
+                                           wait_timeout_s=deadline-started, configured_timeout_ms=timeout_ms)
                 return
             remaining = (deadline if observed_running else start_deadline) - time.monotonic()
             if remaining <= 0:
@@ -203,10 +226,10 @@ class NativeScanAcquisition:
                 self.stage = waiting_stage
                 if not observed_running:
                     raise TimeoutError("扫描启动后未确认进入运行状态；已停止，未读取或接受扫描缓存")
-                raise TimeoutError(f"scan timed out after {timeout_ms} ms")
+                raise TimeoutError(f"scan timed out after {round((deadline-started)*1000)} ms")
             time.sleep(min(0.2 if observed_running else 0.05, remaining))
 
-    def _read_completed_frame(self, config, indexes):
+    def _read_completed_frame(self, config, indexes, *, accept_nonfinite_pixels=False):
         data_direction = 1 if config.direction is ScanDirection.FORWARD else 0
         channels = {}
         names = {}
@@ -216,7 +239,8 @@ class NativeScanAcquisition:
             self._stop("stopping completed scan")
             for name, index in zip(config.channels, indexes, strict=True):
                 self.stage = f"reading {name} scan data"
-                names[name], channels[name] = self._read_channel(index, data_direction)
+                names[name], channels[name] = self._read_channel(index, data_direction,
+                    **({"accept_nonfinite_pixels": True} if accept_nonfinite_pixels else {}))
             self.stage = "reading scan metadata"
             frame = tuple(self._call(scan.FrameGet))
             buffer = scan_buffer_tuple(self._call(scan.BufferGet))
@@ -227,11 +251,11 @@ class NativeScanAcquisition:
                 raise ValueError(f"Nanonis channel {name!r} returned {array.shape}; scan buffer reports {shape}")
         return AcquiredScan(config, channels, names, frame, buffer)
 
-    def _read_channel(self, index, direction):
+    def _read_channel(self, index, direction, *, accept_nonfinite_pixels=False):
         for attempt in range(2):
             name, data, _ = self._call(lambda: self.client.scan.FrameDataGrab(index, direction))
             array = np.asarray(data, dtype=np.float32)
-            if np.isfinite(array).all():
+            if accept_nonfinite_pixels or np.isfinite(array).all():
                 return str(name), array
             if attempt == 0:
                 time.sleep(0.1)

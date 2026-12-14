@@ -71,9 +71,10 @@ def _block_shifts(a, b, ma, mb, seed, radius):
     return blocks, unmatched
 
 
-def _candidate(a, b, ma, mb, search_mask, seed, radius):
+def _candidate(a, b, ma, mb, search_mask, seed, radius, *, distributed=True):
     blocks, unmatched = _block_shifts(a, b, ma, search_mask, seed, radius)
-    if len(blocks) < 5:
+    minimum_blocks = 5 if distributed else 3
+    if len(blocks) < minimum_blocks:
         return None
     shifts = np.array([block["shift_px"] for block in blocks])
     shift = np.median(shifts, axis=0)
@@ -82,7 +83,10 @@ def _candidate(a, b, ma, mb, search_mask, seed, radius):
     extent = np.array([width, height])-np.abs(shift)
     centers = np.array([block["center_px"] for block in blocks])
     agreeing = residuals <= 1.25
-    if agreeing.sum() < 5 or min(np.ptp(centers[agreeing], axis=0)/extent) < .35:
+    if agreeing.sum() < minimum_blocks:
+        return None
+    spread = float(min(np.ptp(centers[agreeing], axis=0)/extent))
+    if distributed and spread < .35:
         return None
     matrix = np.float32([[1, 0, shift[0]], [0, 1, shift[1]]])
     flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
@@ -100,17 +104,22 @@ def _candidate(a, b, ma, mb, search_mask, seed, radius):
     return {"shift_px": shift.tolist(), "score": score, "overlap_fraction": overlap,
             "background_fraction": float(support.mean()), "background_blocks": blocks,
             "unmatched_textured_blocks": unmatched,
+            "agreeing_blocks": int(agreeing.sum()), "background_spread_fraction": spread,
             "residual_p90_px": float(np.percentile(residuals, 90))}
 
 
 def register_corral_translation(before_z, after_z, *, before_valid=None, after_valid=None,
-                                excluded_before=None):
+                                excluded_before=None, region_outline=None):
     """Estimate apparent sample drift in original pixels, with x right and y down.
 
     Positive shifts map a feature in the before frame to its position in the
     after frame. The exclusion mask is in before coordinates and can contain
     multiple manipulated molecules. Only measured background can verify a
-    shift. The returned diagnostic dictionary contains no hardware coordinates.
+    shift. With region_outline, locate a complete fence by translation without
+    requiring distributed agreement or uniform motion outside that fence.
+    Callers must still check the detected boundary and occupants. The default
+    remains the stricter registration used for molecular vacancy comparisons.
+    The returned diagnostic dictionary contains no hardware coordinates.
     """
     evidence = {"method": "masked-background-ncc-block-translation-v1", "verified": False,
                 "shift_px": None, "uncertainty_px": None}
@@ -121,6 +130,15 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
     a, b = np.asarray(before_z), np.asarray(after_z)
     if a.ndim != 2 or b.shape != a.shape or min(a.shape) < 48:
         return reject("input_shape", "漂移配准需要尺寸相同且至少 48×48 的前后图")
+    region = None
+    if region_outline is not None:
+        region = np.asarray(region_outline, dtype=np.float64)
+        if (region.ndim != 2 or region.shape[1] != 2 or len(region) < 3 or
+                not np.isfinite(region).all() or (region < 0).any() or
+                (region > (a.shape[1]-1, a.shape[0]-1)).any() or
+                cv2.contourArea(region.astype(np.float32)) < 1):
+            return reject("input_region", "原始围栏边界无效或超出扫描视野")
+        evidence["method"] = "fence-translation-background-advisory-v2"
     ma, mb = np.isfinite(a), np.isfinite(b)
     for support, requested in ((ma, before_valid), (mb, after_valid)):
         if requested is not None:
@@ -158,12 +176,22 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
         if any(np.linalg.norm(seed-other) < .9 for other in tested):
             continue
         tested.append(seed)
-        entry = _candidate(a, b, ma, mb, search_mask, seed, radius)
+        entry = _candidate(a, b, ma, mb, search_mask, seed, radius,
+                           distributed=region is None)
+        if entry is not None and region is not None:
+            mapped = region + entry["shift_px"]
+            if ((mapped < 0).any() or (mapped > (width-1, height-1)).any()):
+                continue
+            roi = np.zeros(a.shape, np.uint8)
+            cv2.fillPoly(roi, [np.rint(mapped).astype(np.int32)], 1)
+            if not mb[roi.astype(bool)].all():
+                continue
         if entry is not None and not any(
                 np.linalg.norm(np.subtract(entry["shift_px"], item["shift_px"])) < 1.5 for item in candidates):
             candidates.append(entry)
     if not candidates:
-        return reject("matching_failed", "目标外缺少能一致确认平移的分散背景图块")
+        return reject("matching_failed", "未找到覆盖完整围栏的可靠平移候选" if region is not None else
+                      "目标外缺少能一致确认平移的分散背景图块")
     candidates.sort(key=lambda item: -item["score"])
     best = candidates[0]
     evidence["candidates"] = [{k: item[k] for k in ("shift_px", "score", "overlap_fraction")}
@@ -183,14 +211,23 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
             return reject("ambiguous_translation", "重复分子结构给出多个可行位移，背景不足以区分")
         best = contenders[wins.index(max(wins))]
     evidence.update({k: v for k, v in best.items() if k != "shift_px"})
-    if best["overlap_fraction"] < MIN_OVERLAP_FRACTION:
+    if region is None and best["overlap_fraction"] < MIN_OVERLAP_FRACTION:
         return reject("insufficient_overlap", "漂移后前后图的共同视野不足一半")
     unmatched = {tuple(tile) for tile in best["unmatched_textured_blocks"]}
     # A displaced scan band can fall outside all local searches in that
     # band. The surviving blocks alone would then underestimate the error.
     adjacent_failures = any((r+1, c) in unmatched or (r, c+1) in unmatched for r, c in unmatched)
-    if adjacent_failures or best["residual_p90_px"] > 1.25:
+    if region is None and (adjacent_failures or best["residual_p90_px"] > 1.25):
         return reject("nonuniform_motion", "不同背景图块的位移不一致，单一平移不足以定位原位")
+    if region is not None:
+        evidence["background_warnings"] = {
+            "few_agreeing_blocks": best["agreeing_blocks"] < 5,
+            "narrow_distribution": best["background_spread_fraction"] < .35,
+            "adjacent_unmatched_blocks": adjacent_failures,
+            "nonuniform_motion": best["residual_p90_px"] > 1.25,
+            "limited_overlap": best["overlap_fraction"] < MIN_OVERLAP_FRACTION,
+        }
     return {**evidence, "verified": True, "shift_px": best["shift_px"], "reason_code": "verified",
             "uncertainty_px": max(.5, .3 + best["residual_p90_px"]),
-            "reason": "目标外分散背景一致确认前后帧的整体平移"}
+            "reason": "平移定位完整围栏，圈外图块分布及局部偏差仅作提示" if region is not None else
+                      "目标外分散背景一致确认前后帧的整体平移"}

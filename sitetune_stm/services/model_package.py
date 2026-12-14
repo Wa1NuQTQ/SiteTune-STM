@@ -6,10 +6,16 @@ from pathlib import Path
 
 from sitetune_stm.domain.model import ModelRecord, ModelState
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
 
 
 DETECTOR_CHECKPOINT = "detector/detector.pt"
 CLASSIFIER_CHECKPOINT = "classifier/classifier_head.pt"
+
+
+def supports_dbpe_comparison(model) -> bool:
+    categories = getattr(model, "categories", ())
+    return all(name in categories for name in DBPE_MOLECULE_CLASSES)
 
 
 def read_model_manifest(package: Path) -> dict | None:

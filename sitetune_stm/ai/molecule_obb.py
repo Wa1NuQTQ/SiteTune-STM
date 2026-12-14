@@ -22,6 +22,7 @@ from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, MORPHOL
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.pose import PosePrediction
 from sitetune_stm.domain.scan import MAP_PIXELS
+from sitetune_stm.science.coordinates import box_center_axis
 from sitetune_stm.science.leveling import subtract_plane
 from sitetune_stm.workers.launcher import worker_command
 
@@ -219,18 +220,34 @@ class MoleculeOBBModel:
         self.corral_full_frame = corral_full_frame
         self.model_id = sha256(path.read_bytes()).hexdigest()
         self._lock = RLock()
+        self._recent = []
 
     def predict_rectangles(self, z):
         return [(obs.corners, obs.score) for obs in self.predict_observations(z)]
 
     def predict_observations(self, z):
-        gray, valid, scale, offset = _image(z, self.padding, inference=True)
+        # The same immutable Scan is used for positioning and for both post-scan
+        # comparisons. Never reuse results for writable buffers or array views.
+        cacheable = isinstance(z, np.ndarray) and z.flags.owndata and not z.flags.writeable
         with self._lock:
-            obb = self._model.predict(cv.cvtColor(gray, cv.COLOR_GRAY2BGR), imgsz=_INPUT, conf=.25,
-                                      predictor=_local_predictor, verbose=False, save=False)[0].obb
-            quads = (obb.xyxyxyxy.detach().cpu().numpy() - offset) / scale
-            scores = obb.conf.detach().cpu().numpy()
-            class_ids = obb.cls.detach().cpu().numpy()
+            if cacheable:
+                for image, observations in self._recent:
+                    if image is z:
+                        return list(observations)
+            result = self._infer(z)
+            if cacheable:
+                for obs in result:
+                    obs.corners.setflags(write=False)
+                self._recent = [(z, tuple(result)), *self._recent[:1]]
+            return result
+
+    def _infer(self, z):
+        gray, valid, scale, offset = _image(z, self.padding, inference=True)
+        obb = self._model.predict(cv.cvtColor(gray, cv.COLOR_GRAY2BGR), imgsz=_INPUT, conf=.25,
+                                  predictor=_local_predictor, verbose=False, save=False)[0].obb
+        quads = (obb.xyxyxyxy.detach().cpu().numpy() - offset) / scale
+        scores = obb.conf.detach().cpu().numpy()
+        class_ids = obb.cls.detach().cpu().numpy()
         result = []
         for corners, score, class_id in zip(quads, scores, class_ids, strict=True):
             if not np.isfinite(corners).all() or not 0 <= score <= 1 or cv.contourArea(corners) <= 0:
@@ -247,14 +264,13 @@ class MoleculeOBBModel:
         return kept
 
     def predict_poses(self, z):
-        if np.shape(z) != (MAP_PIXELS, MAP_PIXELS):
-            raise ValueError("分子定位需要 512 × 512 的局部 Z 图。")
+        # Archives include 256 px scans. predict_observations maps back to native pixels.
+        if np.shape(z) not in ((256, 256), (MAP_PIXELS, MAP_PIXELS)):
+            raise ValueError("分子定位需要 256 × 256 或 512 × 512 的局部 Z 图。")
         poses = []
         for obs in self.predict_observations(z):
             corners = obs.corners
-            x, y = corners.mean(axis=0)
-            edges = np.roll(corners, -1, axis=0) - corners
-            dx, dy = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+            (x, y), (dx, dy) = box_center_axis(corners)
             vertices = tuple((float(u), float(v)) for u, v in corners)
             poses.append(OrientedBoxPose(float(x), float(y), math.degrees(math.atan2(dy, dx)),
                                          obs.score, vertices, obs.morphology, obs.category))

@@ -23,7 +23,8 @@ MIN_CLUSTER_BANDS = 3
 MAX_CLUSTER_HEIGHT_FRACTION = .12
 
 
-def scanline_artifact_evidence(image: np.ndarray, valid: np.ndarray | None = None) -> dict | None:
+def scanline_artifact_evidence(image: np.ndarray, valid: np.ndarray | None = None, *,
+                               check_dense_texture: bool = True) -> dict | None:
     """Identify isolated scars and dense disturbances on native horizontal scan axes.
 
     Hard/soft line evidence follows SPM scar marking: values must be outliers
@@ -32,6 +33,8 @@ def scanline_artifact_evidence(image: np.ndarray, valid: np.ndarray | None = Non
     noise estimate. Detection is separate from the reacquisition policy: an
     isolated thin line need not reject the whole frame. Very faint/short lines
     can be missed, and a genuinely narrow horizontal ridge remains ambiguous.
+    The dense two-dimensional texture check can be disabled independently of
+    the horizontal scar and sustained noise-band checks for I–V survey frames.
     """
     raw = np.asarray(image)
     if raw.ndim != 2 or not np.isrealobj(raw) or not np.issubdtype(raw.dtype, np.number):
@@ -117,7 +120,7 @@ def scanline_artifact_evidence(image: np.ndarray, valid: np.ndarray | None = Non
     safe = cv2.erode(measured.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     noise_regions = []
     dense_core = np.zeros(raw.shape, np.uint8)
-    if safe.any():
+    if check_dense_texture and safe.any():
         fast_limit = max(.055 * contrast, 8 * float(np.median(fast[safe])))
         slow_limit = max(.09 * contrast, 6 * float(np.median(slow[safe])))
         seeds = (fast > fast_limit) & (slow > slow_limit) & safe
@@ -161,7 +164,8 @@ def _separate_scanline_bands(lines: list[dict]) -> list[dict]:
     return bands
 
 
-def scanline_rescan_evidence(image: np.ndarray, valid: np.ndarray | None = None) -> dict | None:
+def scanline_rescan_evidence(image: np.ndarray, valid: np.ndarray | None = None, *,
+                            check_dense_texture: bool = True) -> dict | None:
     """Request a bounded retry for substantial damage, tolerate isolated fine lines.
 
     Exclusion of minor scanlines remains independent in scanline_artifact_mask.
@@ -169,7 +173,7 @@ def scanline_rescan_evidence(image: np.ndarray, valid: np.ndarray | None = None)
     new measured frame; this does not diagnose a particular tip fault.
     """
     raw = np.asarray(image)
-    evidence = scanline_artifact_evidence(raw, valid)
+    evidence = scanline_artifact_evidence(raw, valid, check_dense_texture=check_dense_texture)
     if evidence is None:
         return None
     height, width = raw.shape

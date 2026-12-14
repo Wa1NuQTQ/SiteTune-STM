@@ -628,6 +628,7 @@ class NanonisService:
         *, operator_confirmed: bool = False, cancel_event: Event | None = None,
         scan_direction: str = "up", frame_duration_s: float | None = None,
         on_preview: Callable[[ScanConfig, np.ndarray], None] | None = None,
+        accept_nonfinite_pixels: bool = False,
     ) -> AcquiredScan:
         """Acquire one frame; scan_direction selects the slow-axis sweep.
 
@@ -635,6 +636,10 @@ class NanonisService:
         """
         if operator_confirmed is not True:
             raise PermissionError("扫描参数、开始扫描及结束/超时后 Stop 处理须先获得操作人员确认")
+        if type(accept_nonfinite_pixels) is not bool or (accept_nonfinite_pixels and not any(
+                all(np.isclose(extent, side, rtol=1e-6, atol=0) for extent in (config.size_x, config.size_y))
+                for side in (100e-9, 20e-9))):
+            raise ValueError("人工负责图像完整性仅适用于 100 nm 概览或 20 nm 围栏初扫")
         if scan_direction not in ("up", "down"):
             raise ValueError("Scan direction must be up or down")
         if frame_duration_s is not None:
@@ -657,7 +662,8 @@ class NanonisService:
             max(self._SCAN_DATA_TIMEOUT_S, float(self.connection.response_timeout)),
         )
         return acquisition.run(effective_config, scan_direction, timeout_ms, cancel_event, on_preview,
-                               frame_duration_s=frame_duration_s)
+                               frame_duration_s=frame_duration_s,
+                               **({"accept_nonfinite_pixels": True} if accept_nonfinite_pixels else {}))
 
     @_serialized
     def tip_position(
@@ -870,11 +876,15 @@ class NanonisService:
     def prepare_iv_tip_lift(
         self, tip_lift_m: float, *, expected_state: dict, expected_xy: tuple[float, float],
         operator_confirmed: bool = False, cancel_event: Event | None = None,
+        feedback_off_wait_s: float = 0.,
     ) -> dict:
-        """Set and verify native TipLift, then switch feedback Off exactly once."""
+        """Verify native TipLift, optionally wait with feedback On, then switch Off once."""
         if operator_confirmed is not True:
             raise PermissionError("I–V 前 Tip Lift 与关闭反馈须包含在本轮授权中")
         tip_lift_m = tip_lift_value(tip_lift_m)
+        feedback_off_wait_s = finite_float(feedback_off_wait_s, "Wait before feedback Off")
+        if feedback_off_wait_s < 0:
+            raise ValueError("设置 Tip Lift 后、关闭反馈前的等待时间不能小于零")
         self._native_start_token = None
         client = self._require_client()
         evidence = {"requested_m": tip_lift_m, "feedback_off_requested": False}
@@ -901,10 +911,50 @@ class NanonisService:
             evidence["tip_lift_readback_m"] = actual
             if not np.isclose(actual, tip_lift_m, rtol=1e-6, atol=1e-15):
                 raise ValueError("Tip Lift 读回不一致，未关闭反馈")
+            if feedback_off_wait_s:
+                started = time.monotonic()
+                deadline = started + feedback_off_wait_s
+                waiting = {"requested_s": feedback_off_wait_s,
+                           "started_at_utc": datetime.now(timezone.utc).isoformat(), "samples": []}
+                evidence["feedback_off_wait"] = waiting
+                while True:
+                    check_cancel()
+                    fresh = self.read_relocation_state()
+                    if not target.matches(fresh) or not fresh["z_feedback"] or fresh["z_status"] != 2:
+                        raise ValueError("关闭反馈前等待期间工作点或反馈已改变，未关闭反馈")
+                    self._check_iv_tip_xy(expected_xy)
+                    retained = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift before feedback Off")
+                    if not np.isclose(retained, tip_lift_m, rtol=1e-6, atol=1e-15):
+                        raise ValueError("关闭反馈前等待期间 Tip Lift 已改变，未关闭反馈")
+                    waiting["elapsed_s"] = time.monotonic() - started
+                    waiting["samples"].append({"elapsed_s": waiting["elapsed_s"],
+                                               "z_m": fresh["z_m"], "current_a": fresh["current_a"]})
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if cancel_event is not None:
+                        cancel_event.wait(min(.1, remaining))
+                    else:
+                        time.sleep(min(.1, remaining))
+                waiting["end_readback"] = fresh
+                # Closed-loop Z can change during this extra wait. Measure the
+                # subsequent native approach from its latest On reference.
+                evidence["before_tip_lift_wait"] = before
+                before = fresh
+                evidence["before"] = before
             fresh = self.read_relocation_state()
             if not target.matches(fresh) or not fresh["z_feedback"] or fresh["z_status"] != 2:
                 raise ValueError("设置 Tip Lift 后工作点或反馈已改变，未关闭反馈")
             self._check_iv_tip_xy(expected_xy)
+            if feedback_off_wait_s:
+                retained = finite_float(self._execute(client.zctrl.TipLiftGet), "Final Tip Lift before feedback Off")
+                if not np.isclose(retained, tip_lift_m, rtol=1e-6, atol=1e-15):
+                    raise ValueError("关闭反馈前 Tip Lift 已改变，未关闭反馈")
+                before = fresh
+                evidence["before"] = before
+                waiting["end_readback"] = before
+                waiting["tip_lift_readback_before_off_m"] = retained
+                waiting["elapsed_s"] = time.monotonic() - started
             check_cancel()
             evidence["feedback_off_requested"] = True
             self._execute(lambda: client.zctrl.OnOffSet(0))
@@ -912,6 +962,8 @@ class NanonisService:
             while True:
                 check_cancel()
                 if not self.z_feedback_enabled() and self._execute(client.zctrl.StatusGet)[0] == 1:
+                    evidence["feedback_off_confirmed_monotonic"] = time.monotonic()
+                    evidence["feedback_off_confirmed_at_utc"] = datetime.now(timezone.utc).isoformat()
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError("关闭反馈后未确认 Z 控制器为 Off，未启动 I–V")
@@ -944,6 +996,7 @@ class NanonisService:
     def read_settled_iv_tip_lift(
         self, evidence: dict, *, expected_xy: tuple[float, float],
         cancel_event: Event | None = None,
+        timeout_s: float | None = None,
     ) -> dict:
         """After the planned wait, confirm a stable Z using bounded reads only.
 
@@ -958,16 +1011,44 @@ class NanonisService:
         target = Workpoint(evidence["before"]["bias_v"], evidence["before"]["setpoint_a"])
         estimated_z = finite_float(evidence["before"]["z_m"], "Pre-lift Z") + requested
         client = self._require_client()
-        timeout_s = min(5.0, self.connection.move_timeout_s)
+        wait_limit_s = min(5.0, self.connection.move_timeout_s)
+        bounded_wait = timeout_s is not None
+        if bounded_wait:
+            timeout_s = finite_float(timeout_s, "Tip Lift read-only wait timeout")
+            if timeout_s < 0:
+                raise ValueError("Tip Lift 只读等待超时不能小于零")
+            wait_limit_s = min(wait_limit_s, timeout_s)
         started = time.monotonic()
-        deadline = started + timeout_s
+        deadline = started + wait_limit_s
         samples = []
+        state = span = None
+
+        def bounded_timeout(last_readback=None, span=None):
+            elapsed = time.monotonic() - started
+            error = TimeoutError("Tip Lift 读回核对超过本次关闭反馈停留期限，未继续接近")
+            error.height_check = {"samples": samples, "last_readback": last_readback,
+                                  "span_m": span, "tolerance_m": self.IV_FROZEN_Z_TOLERANCE_M,
+                                  "requested_timeout_s": timeout_s, "effective_timeout_s": wait_limit_s,
+                                  "elapsed_s": elapsed, "overrun_s": max(0., elapsed - wait_limit_s),
+                                  "deadline_monotonic": deadline,
+                                  "deadline_basis": "bounded_read_only_tip_lift_check"}
+            return error
+
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise CancelledError("Tip Lift 稳定读回已取消，未启动 I–V")
-            state = self.read_relocation_state()
-            actual = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift readback")
-            self._check_iv_tip_xy(expected_xy)
+            if bounded_wait and time.monotonic() >= deadline:
+                raise bounded_timeout(state, span)
+            try:
+                state = self.read_relocation_state()
+                actual = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift readback")
+                self._check_iv_tip_xy(expected_xy)
+            except Exception as error:
+                if bounded_wait:
+                    error.height_check = {**getattr(error, "height_check", {}),
+                                          **bounded_timeout(state, span).height_check,
+                                          "read_error": f"{type(error).__name__}: {error}"}
+                raise
             if state["z_feedback"] or state["z_status"] != 1 or not target.matches(state):
                 raise ValueError("Tip Lift 等待后反馈或工作点已改变，未启动 I–V")
             if not np.isclose(actual, requested, rtol=1e-6, atol=1e-15):
@@ -975,18 +1056,27 @@ class NanonisService:
             samples.append({"elapsed_s": time.monotonic() - started, "z_m": state["z_m"]})
             recent = samples[-3:]
             span = max(sample["z_m"] for sample in recent) - min(sample["z_m"] for sample in recent)
+            if bounded_wait and time.monotonic() >= deadline:
+                # A TCP read cannot be interrupted here. Retain its measured
+                # overrun and never treat a late response as permission to hold.
+                raise bounded_timeout(state, span)
             if len(recent) == 3 and span <= self.IV_FROZEN_Z_TOLERANCE_M:
                 if cancel_event is not None and cancel_event.is_set():
                     raise CancelledError("Tip Lift 稳定读回已取消，未启动 I–V")
+                timing = ({"requested_timeout_s": timeout_s, "effective_timeout_s": wait_limit_s,
+                           "elapsed_s": time.monotonic() - started, "deadline_monotonic": deadline}
+                          if bounded_wait else {})
                 return {"readback": state, "tip_lift_readback_m": actual, "samples": samples,
                         "tolerance_m": self.IV_FROZEN_Z_TOLERANCE_M, "span_m": span,
                         "estimated_target_z_m": estimated_z,
                         "estimated_target_difference_m": state["z_m"] - estimated_z,
                         "measured_change_m": state["z_m"] - evidence["before"]["z_m"],
                         "pre_lift_reference": "feedback_on_sample_not_native_switch_off_reference",
-                        "captured_at_utc": _utc_now()}
+                        "captured_at_utc": _utc_now(), **timing}
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if bounded_wait:
+                    raise bounded_timeout(state, span)
                 error = TimeoutError(f"Tip Lift 等待后 Z 仍未稳定（末三次跨度 {span * 1e12:.3f} pm），未启动 I–V")
                 error.height_check = {"samples": samples, "last_readback": state,
                                       "span_m": span, "tolerance_m": self.IV_FROZEN_Z_TOLERANCE_M}
@@ -1002,10 +1092,14 @@ class NanonisService:
         operator_confirmed: bool = False, cancel_event: Event | None = None,
         restored_tip_lift_m: float | None = None,
         reset_tip_lift: bool = True,
+        feedback_on_wait_s: float = 0.,
     ) -> dict:
         """Restore feedback On, then optionally reset TipLift before imaging."""
         if operator_confirmed is not True:
             raise PermissionError("I–V 后恢复 Tip Lift 和反馈须包含在本轮授权中")
+        feedback_on_wait_s = finite_float(feedback_on_wait_s, "Feedback-On wait")
+        if feedback_on_wait_s < 0:
+            raise ValueError("开启反馈后的等待时间不能小于零")
         self._native_start_token = None
         if cancel_event is not None and cancel_event.is_set():
             raise CancelledError("已停止，未恢复反馈或继续复扫")
@@ -1028,10 +1122,42 @@ class NanonisService:
         feedback_on = self.read_relocation_state()
         if not target.matches(feedback_on) or not feedback_on["z_feedback"] or feedback_on["z_status"] != 2:
             raise ValueError("恢复时反馈未确认为 On，未改写 Tip Lift 或继续复扫")
+        feedback_on_confirmed_monotonic = time.monotonic()
+        feedback_on_confirmed_at_utc = datetime.now(timezone.utc).isoformat()
         self._check_iv_tip_xy(expected_xy)
         # Finish the selected restoration after feedback On. The caller checks
         # Stop before any subsequent move or acquisition.
         order = ["feedback_on"]
+        feedback_on_wait = None
+        if feedback_on_wait_s:
+            started = feedback_on_confirmed_monotonic
+            deadline = started + feedback_on_wait_s
+            feedback_on_wait = {"requested_s": feedback_on_wait_s,
+                                "started_at_utc": feedback_on_confirmed_at_utc,
+                                "samples": []}
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(.1, remaining))
+                waiting = self.read_relocation_state()
+                if not target.matches(waiting) or not waiting["z_feedback"] or waiting["z_status"] != 2:
+                    raise ValueError("反馈开启后等待期间工作点或反馈改变，未重设 Tip Lift")
+                self._check_iv_tip_xy(expected_xy)
+                feedback_on_wait["samples"].append({"elapsed_s": time.monotonic() - started,
+                                                     "z_m": waiting["z_m"], "current_a": waiting["current_a"]})
+                if time.monotonic() >= deadline:
+                    break
+            retained_lift = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift after feedback-On wait")
+            if not np.isclose(retained_lift, requested, rtol=1e-6, atol=1e-15):
+                raise ValueError("反馈开启后等待期间 Tip Lift 改变，未继续重设或复扫")
+            reset_ready = self.read_relocation_state()
+            if not target.matches(reset_ready) or not reset_ready["z_feedback"] or reset_ready["z_status"] != 2:
+                raise ValueError("反馈开启后的等待已结束，但反馈或工作点已改变，未重设 Tip Lift")
+            self._check_iv_tip_xy(expected_xy)
+            feedback_on_wait["elapsed_s"] = time.monotonic() - started
+            feedback_on_wait["tip_lift_readback_before_reset_m"] = retained_lift
+            feedback_on_wait["end_readback"] = reset_ready
+            order.append("feedback_on_wait")
         if reset_tip_lift:
             self._execute(lambda: client.zctrl.TipLiftSet(restore_to))
             order.append("tip_lift_set")
@@ -1042,9 +1168,12 @@ class NanonisService:
         if not target.matches(after) or not after["z_feedback"] or after["z_status"] != 2:
             raise ValueError("I–V 后反馈未恢复为 On，未继续复扫")
         self._check_iv_tip_xy(expected_xy)
+        timing = {"feedback_on_wait": feedback_on_wait} if feedback_on_wait is not None else {}
         return {"before": before, "feedback_on": feedback_on, "after": after, "tip_lift_readback_m": actual,
                 "restored_tip_lift_m": restore_to, "tip_lift_reset": reset_tip_lift, "restoration_order": order,
-                "completed_at_utc": datetime.now(timezone.utc).isoformat()}
+                "feedback_on_confirmed_monotonic": feedback_on_confirmed_monotonic,
+                "feedback_on_confirmed_at_utc": feedback_on_confirmed_at_utc,
+                "completed_at_utc": datetime.now(timezone.utc).isoformat(), **timing}
 
     @_serialized
     def read_workpoint(self) -> dict:

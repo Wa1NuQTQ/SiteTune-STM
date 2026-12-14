@@ -7,9 +7,10 @@ import numpy as np
 
 from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, ScanConfig
-from sitetune_stm.science.coordinates import pixel_to_stm, stm_to_pixel
-from sitetune_stm.science.corral_region import boundary_outline, find_boundary, mapped_region, region_center, region_occupants
+from sitetune_stm.science.coordinates import box_center_axis, pixel_to_stm, stm_to_pixel
+from sitetune_stm.science.corral_region import boundary_outline, locate_detected_region, region_center, region_occupants
 from sitetune_stm.science.corral_vacancy import CorralVacancy, observed_ridge_at_pickup
+from sitetune_stm.science.corral_scan_center import corral_frames_compatible
 from sitetune_stm.science.scan_stability import compare_scan_stability
 from sitetune_stm.science.survey import survey_assembly_mask
 
@@ -102,9 +103,7 @@ class CorralMolecule:
     @classmethod
     def from_box(cls, corners, score):
         quad = np.asarray(corners, dtype=float).reshape(4, 2)
-        edges = np.roll(quad, -1, axis=0) - quad
-        long_edge = edges[np.argmax(np.linalg.norm(edges, axis=1))]
-        center = quad.mean(axis=0)
+        center, long_edge = box_center_axis(quad)
         return cls(tuple(center), (tuple(center - long_edge/2), tuple(center + long_edge/2)),
                    tuple(map(tuple, quad)), float(score))
 
@@ -200,11 +199,11 @@ class _TiledBoxes:
         self.model = model
         self._recent = []
 
-    def inspect(self, image, *, with_coverage=False):
+    def inspect(self, image, *, with_coverage=False, category=None):
         from sitetune_stm.ai.molecule_masks import MoleculeImageQualityError
 
-        for cached_image, result, coverage in self._recent:
-            if cached_image is image:
+        for cached_image, cached_category, result, coverage in self._recent:
+            if cached_image is image and cached_category == category:
                 return (result, coverage) if with_coverage else result
         height, width = image.shape
         # A bare patch can lack contrast. Give overlaps to the nearest usable window.
@@ -216,7 +215,12 @@ class _TiledBoxes:
             views = ((0, 0, width),)
         for x, y, tile in views:
             try:
-                boxes = self.model.predict_rectangles(image[y:y+tile, x:x+tile])
+                patch = image[y:y+tile, x:x+tile]
+                if category is None:
+                    boxes = self.model.predict_rectangles(patch)
+                else:
+                    boxes = [(obj.corners, obj.score) for obj in self.model.predict_observations(patch)
+                             if obj.category == category]
             except MoleculeImageQualityError:
                 continue
             margin = max(1, tile//8)
@@ -247,7 +251,7 @@ class _TiledBoxes:
                 unique.append((quad, score))
         coverage = owner >= 0
         if not image.flags.writeable:
-            self._recent = [(image, unique, coverage), *self._recent[:1]]
+            self._recent = [(image, category, unique, coverage), *self._recent[:1]]
         return (unique, coverage) if with_coverage else unique
 
 
@@ -278,6 +282,10 @@ def _matches_retained_bridge(observed, end, point, bridge, planned_direction):
 class CorralGeometry:
     def __init__(self, model):
         self.tiles = _TiledBoxes(model) if model is not None else None
+        self._region_evidence = {}
+
+    def region_evidence(self, scan_id):
+        return self._region_evidence.get(scan_id, {})
 
     def _check(self, scan):
         if self.tiles is None:
@@ -297,33 +305,56 @@ class CorralGeometry:
                 if np.all((quad > 0) & (quad < (width-1, height-1)))]
 
     def inspect_region(self, reference, latest, outline, *, tolerance_px=5., boundary_molecules):
-        """Locate the original ring on a stable rescan and read its current occupants."""
+        """Locate the original ring from at least 80% of its detected wall members."""
         self._check(reference)
         self._check(latest)
         original = np.asarray(boundary_outline(boundary_molecules))
         if np.shape(outline) != original.shape or not np.allclose(outline, original, rtol=0, atol=1e-4):
             raise ValueError("清除范围与所选边界分子不一致。")
-        mapped = mapped_region(reference, latest, original, tolerance_px)
         image = latest.channels["Z"]
         boxes, coverage = self.tiles.inspect(image, with_coverage=True)
+        limit = (image.shape[1]-1, image.shape[0]-1)
+        molecules = tuple(CorralMolecule.from_box(quad, score) for quad, score in boxes)
+        observed = [obj for obj in molecules if np.all(np.asarray(obj.center) >= 0)
+                    and np.all(np.asarray(obj.center) <= limit)
+                    and coverage[round(obj.center[1]), round(obj.center[0])]
+                    and np.isfinite(image[round(obj.center[1]), round(obj.center[0])])]
+        evidence = {}
+        try:
+            mapped, wall = locate_detected_region(reference, latest, original, boundary_molecules, observed,
+                                                  evidence=evidence)
+        finally:
+            self._region_evidence = {latest.id: evidence}
+        # Missing wall detections retain their original protected location.
+        # Do not close a new polygon across a missing 20% of the boundary.
+        shift = mapped[0]-original[0]
+        protected = [np.asarray(old.corners, np.float32)+shift.astype(np.float32) for old in boundary_molecules]
+        inside = []
+        for obj in region_occupants(observed, mapped, boundary_molecules=wall):
+            if any(cv2.pointPolygonTest(quad, obj.center, False) >= 0 for quad in protected):
+                continue
+            quad = np.asarray(obj.corners)
+            if not np.all((quad >= 0) & (quad <= limit)):
+                continue
+            roi = np.zeros(image.shape, np.uint8)
+            cv2.fillPoly(roi, [np.rint(quad).astype(np.int32)], 1)
+            if coverage[roi.astype(bool)].all() and np.isfinite(image[roi.astype(bool)]).all():
+                inside.append(obj)
+        inside = tuple(inside)
+        evidence["occupants"] = len(inside)
+        # Completion is stricter than locating an occupied fence: every wall
+        # member and the whole interior must be observed on this same frame.
         roi = np.zeros(image.shape, np.uint8)
         cv2.fillPoly(roi, [np.rint(mapped).astype(np.int32)], 1)
-        if not coverage[roi.astype(bool)].all():
-            raise ValueError("模型未能观察完整围栏，需重新扫描。")
-        limit = (image.shape[1]-1, image.shape[0]-1)
-        contour = mapped.astype(np.float32)
-        molecules = []
-        for quad, score in boxes:
-            obj = CorralMolecule.from_box(quad, score)
-            if not np.all((quad > 0) & (quad < limit)) and cv2.pointPolygonTest(contour, obj.center, False) >= 0:
-                raise ValueError("围栏有分子超出采样范围，无法可靠定位。")
-            # Even a partially seen outside molecule can overlap a pickup site.
-            molecules.append(obj)
-        wall = find_boundary(boundary_molecules, molecules, mapped[0] - original[0])
-        latest_ring = boundary_outline(wall)
-        inside = region_occupants(molecules, mapped, boundary_molecules=wall)
-        if inside != region_occupants(molecules, latest_ring, boundary_molecules=wall):
-            raise ValueError("边界位置有变，无法可靠区分圈内与圈外分子。")
+        interior = roi.astype(bool)
+        interior_complete = bool(np.all((mapped >= 0) & (mapped <= limit))
+                                 and interior.any() and coverage[interior].all()
+                                 and np.isfinite(image[interior]).all())
+        other_inside = region_occupants(molecules, mapped, boundary_molecules=wall)
+        boundary_complete = len(wall) == len(boundary_molecules)
+        evidence["completion"] = {"boundary_complete": boundary_complete,
+            "interior_complete": interior_complete, "inside_count": len(other_inside),
+            "confirmed": boundary_complete and interior_complete and not other_inside}
         return tuple(map(tuple, mapped)), tuple(molecules), inside
 
     def locate(self, reference, current, molecule, end_index, *, keep_polygon=(), tolerance_px=5., offset_nm=None):
@@ -338,7 +369,7 @@ class CorralGeometry:
         """Return the observed molecule, selected end and reference-to-current pixel shift."""
         self._check(reference)
         self._check(current)
-        if reference.config != current.config or end_index not in (0, 1):
+        if not corral_frames_compatible(reference, current) or end_index not in (0, 1):
             raise ValueError("目标视野或选定末端与计划不一致。")
         displacement = np.zeros(2)
         if reference.id != current.id:
@@ -412,9 +443,9 @@ class CorralGeometry:
         return obj, end, (float(displacement[0]), float(displacement[1]))
 
     def compare(self, before, after, molecule, *, pickup=None, tolerance_px=5., track_present=False,
-                occupancy_outline=None):
+                occupancy_outline=None, registration=None):
         analysis = CorralVacancy(before, after, tolerance_px=tolerance_px,
-                                 detect=self.detect if self.tiles is not None else None)
+                                 detect=self.detect if self.tiles is not None else None, registration=registration)
         return analysis.check(molecule, point=pickup, track_present=track_present,
                               occupancy_outline=occupancy_outline)
 

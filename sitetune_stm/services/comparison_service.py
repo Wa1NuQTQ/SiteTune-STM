@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from sitetune_stm.ai.preprocessing import has_image_contrast
-from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
+from sitetune_stm.services.model_package import supports_dbpe_comparison
 from sitetune_stm.domain.annotation import BoundingBox
 from sitetune_stm.domain.experiment import MOLECULE_CLASS_METHOD, ComparisonResult, ImageChangeOutcome, PixelPoint
 from sitetune_stm.domain.molecule import Classification, Detection
@@ -63,15 +63,16 @@ class ComparisonService:
 
     @property
     def supports_class_comparison(self) -> bool:
-        categories = getattr(self.molecule_model, "categories", ())
-        return all(name in categories for name in DBPE_MOLECULE_CLASSES)
+        return supports_dbpe_comparison(self.molecule_model)
 
     def __init__(self, classifier: ClassifierAdapter | None, *, target_match_distance: float = 64.0,
                  unchanged_similarity_threshold: float = .90, changed_similarity_threshold: float = .70,
                  classification_confidence_threshold: float = .50,
-                molecule_model=None, require_molecule_masks: bool = False, molecular_field_nm: float = 7.) -> None:
+                molecule_model=None, molecule_model_source: str | None = None,
+                require_molecule_masks: bool = False, molecular_field_nm: float = 7.) -> None:
         self.classifier = classifier
         self.molecule_model = molecule_model
+        self.molecule_model_source = molecule_model_source
         self.molecular_field_nm = finite_float(molecular_field_nm, "分子比较视野")
         self.require_molecule_masks = require_molecule_masks
         self.target_match_distance = finite_float(target_match_distance, "target_match_distance")
@@ -106,11 +107,18 @@ class ComparisonService:
                         structure_threshold=None if molecular else STRUCTURE_THRESHOLD,
                         current_jump_detected=current_jump_detected,
                         current_jump_voltage_v=current_jump_voltage_v)
+        if molecular:
+            evidence["scan_quality"] = {"comparison_model": {
+                "source": self.molecule_model_source,
+                "categories": list(getattr(self.molecule_model, "categories", ())),
+                "model_id": str(getattr(self.molecule_model, "model_id", "") or "") or None,
+                "inference_started": False,
+            }}
         conditions = compare_imaging_workpoints(before.workpoint, after.workpoint)
         evidence["imaging_conditions"] = conditions
         epochs = tuple((scan.workpoint or {}).get("tip_epoch") or "" for scan in (before, after))
         if epochs[0] != epochs[1]:
-            evidence["scan_quality"] = {"reason_code": "tip_intervention", "retry_post_scan": False}
+            evidence.setdefault("scan_quality", {}).update(reason_code="tip_intervention", retry_post_scan=False)
             return _uncertain(evidence, "前后图之间进行了针尖处理，须人工复核并重新建立基准")
         workpoint_reason = _imaging_workpoint_issue(before.workpoint, after.workpoint, conditions)
         if workpoint_reason:
@@ -161,7 +169,7 @@ class ComparisonService:
         field_only = target is None and target_center is None
         if target_center is None and not field_only:
             return _uncertain(evidence, "缺少施压前选定的分子中心")
-        model_id = str(getattr(self.molecule_model, "model_id", "") or "") or None
+        model_id = evidence["scan_quality"]["comparison_model"]["model_id"]
         report = {"before": [], "after": [], "target_before": None, "target_after": None,
                   "model_id": model_id, "pairs": []}
         if getattr(self.molecule_model, "geometry_kind", None) == "oriented_box":
@@ -175,6 +183,7 @@ class ComparisonService:
             quality.update(reason_code="molecule_inference", retry_post_scan=False)
             return _uncertain(evidence, f"无法加载分子识别组件：{error}")
         try:
+            quality["comparison_model"]["inference_started"] = True
             old_instances = molecule_change.predict_instances(self.molecule_model, reference)
             report["before"] = [obj.evidence() for obj in old_instances]
             instance_index = molecule_change.target_instance(old_instances, target_center)
@@ -631,14 +640,14 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
     before_requires_rescan = before_rescan is not None
     after_requires_rescan = after_rescan is not None
     if before_requires_rescan or after_requires_rescan:
-        evidence["scan_quality"] = {
+        evidence.setdefault("scan_quality", {}).update({
             "reason_code": "pre_scanline_detected" if before_requires_rescan else "post_scanline_detected",
             "before_scanline_rescan": before_rescan,
             "after_scanline_rescan": after_rescan,
             "before_requires_rescan": before_requires_rescan,
             "after_requires_rescan": after_requires_rescan,
             "retry_post_scan": after_requires_rescan and not before_requires_rescan,
-        }
+        })
     for name, inspection in zip(("before", "after"), inspections, strict=True):
         if "tip_replica_hint" in inspection:
             evidence.setdefault("scan_quality", {})[f"{name}_tip_replica_hint"] = inspection["tip_replica_hint"]
@@ -686,6 +695,8 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
                        after_multi_tip=after_ghost,
                        retry_post_scan=not (before_ghost is not None or before_requires_rescan or severe_before))
         label = "施压前图" if before_ghost is not None else "复扫图"
+        if (before_ghost or after_ghost).get("confidence") == "review":
+            return _uncertain(evidence, f"{label}疑似重影，前后图未确认新增副像")
         return _uncertain(evidence, f"{label}存在高可信多针尖重影")
     return _PreparedFrames((reference, moving), leveled, source_valid, bad_lines,
                            (before_requires_rescan, after_requires_rescan),

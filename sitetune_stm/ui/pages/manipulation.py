@@ -508,6 +508,9 @@ class ManipulationPage(QWidget):
             return f"参数待完善：{error}"
         if not self._model_ready or self.experiment_service is None:
             return "请先在「分子标注与训练」训练模型"
+        comparison = self.experiment_service.comparison_service
+        if comparison.compares_molecules and not comparison.supports_class_comparison:
+            return "I–V 复核模型须同时支持 1、2 类分子，请检查复核模型"
         if not self._connected:
             return "连接 STM 后可开始实验"
         return ""
@@ -905,13 +908,14 @@ class ManipulationPage(QWidget):
             return
         blocker = self._start_blocker()
         plan_note = blocker
-        if not blocker and self.experiment_service is not None:
-            comparison = self.experiment_service.comparison_service
-            if comparison.compares_molecules and not comparison.supports_class_comparison:
-                plan_note = "自动比较需要同时识别 1、2 类的模型。本次可采集，变化结果需人工判断。"
         if not plan_note:
             region = self.read_region_config()
             plan_note = f"区域 {region.size_x_nm:g} × {region.size_y_nm:g} nm · 只扫描分子组装区内的 7 × 7 nm 局部格"
+        if self.experiment_service is not None:
+            comparison = self.experiment_service.comparison_service
+            source = getattr(comparison, "molecule_model_source", None)
+            if source and comparison.supports_class_comparison:
+                plan_note += f" · 复核：{source}（1、2 类）"
         self.plan_summary.setText(plan_note)
         self.plan_summary.setVisible(bool(plan_note))
         self.start_button.setToolTip(blocker)
@@ -1042,7 +1046,8 @@ class ManipulationPage(QWidget):
             if class_score is not None and class_score != confidence:
                 score += f" · 类 {class_score:.0%}"
             self.selection_canvas.add_bbox(str(index), (box.x, box.y, box.width, box.height),
-                                           color, label=f"#{index + 1} {name} · {score}")
+                                           color, label=f"#{index + 1} {name} · {score}",
+                                           corners=candidate.get("obb_corners_px"))
         self.selection_summary.setText(
             f"检测到 {len(candidates)} 个分子 · 框上为类别和检测置信度 · 目标类别 {data['target_class']}")
 
@@ -1334,12 +1339,13 @@ class ManipulationPage(QWidget):
         self._tip_arrived = False
         self.tip_canvas.clear()
         self.tip_canvas.set_image(self._tip_scan.channels[ANALYSIS_CHANNEL], level=True)
+        placement = pending.point_placement or {}
         if pending.local_target_bbox is not None:
             box = pending.local_target_bbox
             self.tip_canvas.add_bbox("selected", (box.x, box.y, box.width, box.height),
-                                     self._class_color(pending.target.class_id, pending.target.class_name))
+                                     self._class_color(pending.target.class_id, pending.target.class_name),
+                                     corners=placement.get("obb_corners_px"))
         point = pending.selected_point
-        placement = pending.point_placement or {}
         if placement.get("axis_endpoints_px") is not None:
             self.tip_canvas.set_point_geometry(point, placement)
         else:
