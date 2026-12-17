@@ -60,8 +60,13 @@ class CorralStore:
                    FROM corral_events e JOIN corral_runs r ON r.id=e.run_id
                    WHERE json_extract(e.event_json, '$.stage')='clean'
                      AND json_array_length(e.event_json, '$.xy_m')=2
-                     AND (r.session_id=? OR json_extract(r.plan_json, '$.coordinate_id')=?)""",
-                (self.session_id, coordinate_id),
+                     AND (r.session_id=? OR json_extract(r.plan_json, '$.coordinate_id')=?)
+                   UNION
+                   SELECT json_extract(evidence_json, '$.xy_m') FROM tip_recovery_events
+                   WHERE json_extract(evidence_json, '$.method')='bare_gold'
+                     AND json_array_length(evidence_json, '$.xy_m')=2
+                     AND (session_id=? OR json_extract(evidence_json, '$.coordinate_id')=?)""",
+                (self.session_id, coordinate_id, self.session_id, coordinate_id),
             )
             return tuple(tuple(json.loads(row[0])) for row in rows)
 
@@ -71,6 +76,8 @@ class CorralStore:
         with self.database.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._require_idle(db)
+            if db.execute("SELECT 1 FROM tip_recovery_events WHERE state IN ('pending','executing','unknown') LIMIT 1").fetchone():
+                raise RuntimeError("针尖处理尚未核实，已阻止构筑")
             source = db.execute("SELECT json_extract(plan_json, '$.source_id') FROM corral_runs "
                                 "WHERE id=? AND session_id=? AND state='planned'", (run_id, self.session_id)).fetchone()
             if source is None:

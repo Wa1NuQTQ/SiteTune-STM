@@ -4,11 +4,11 @@ import math
 from dataclasses import dataclass, field
 
 from sitetune_stm.domain.bias_spectroscopy import NativeIVConfig
-from sitetune_stm.domain.scan import ScanConfig
-from sitetune_stm.domain.tip_recovery import TipRecoveryPlan
+from sitetune_stm.domain.scan import ScanConfig, ScanSettings
+from sitetune_stm.domain.tip_recovery import CleanRecipe
 from sitetune_stm.domain.workpoint import ManipulationWorkpoints
 from sitetune_stm.science.scan_grid import GRID_SIDE_M
-from sitetune_stm.services.scan_service import ScanService, iv_frame_duration_s
+from sitetune_stm.science.corral_surface import SITE_CLEARANCE_M
 
 
 def _same_frame(actual: ScanConfig, expected: ScanConfig) -> bool:
@@ -31,9 +31,11 @@ class MapRunAuthorization:
     frames: tuple[ScanConfig, ...]
     iv_config: NativeIVConfig
     workpoints: ManipulationWorkpoints | None
-    recovery: TipRecoveryPlan | None
-    stability_tolerance_px: float
+    recovery: CleanRecipe | None
+    scan_settings: ScanSettings
     overview: ScanConfig | None = None
+    gold_overview: tuple[str, ScanConfig] | None = None
+    _cleaned: bool = field(init=False, default=False)
     _region_planned: bool = field(init=False, default=False)
     _active_cell: int = field(init=False, default=0)
     _frame_numbers: dict[tuple[int, str], int] = field(init=False, default_factory=dict)
@@ -79,7 +81,7 @@ class MapRunAuthorization:
             raise ValueError("尚未确定本次区域的局部格计划")
         if action in {"wide_scan", "rescan", "tip_baseline_scan"}:
             self._check_scan(action, payload, frame)
-        elif action in {"tip_recovery_move", "tip_condition", "tip_verification_scan"}:
+        elif action == "clean_on_gold":
             self._check_recovery(action, payload, frame)
         elif action in {"open_native_iv_module", "configure_native_iv", "native_start"}:
             if payload["config"] != self.iv_config:
@@ -108,16 +110,17 @@ class MapRunAuthorization:
             raise ValueError(f"未知设备操作：{action}")
 
     def _check_scan(self, action: str, payload: dict, frame: ScanConfig) -> None:
-        if payload.get("frame_duration_s") != iv_frame_duration_s(frame):
+        duration = self.scan_settings.overview_s if action == "overview_scan" else self.scan_settings.local_s
+        if payload.get("frame_duration_s") != duration:
             raise ValueError("单帧扫描用时超出本次 I–V 计划")
-        limit = ScanService.POST_MAX_FRAMES if action == "rescan" else ScanService.STABILITY_MAX_FRAMES
+        limit = self.scan_settings.max_frames
         number = payload.get("frame_number")
-        if action == "tip_baseline_scan" and self.recovery is None:
+        if action == "tip_baseline_scan" and not self._cleaned:
             raise ValueError("修针后基准扫描未纳入本次计划")
         key = (self._active_cell, action)
         if (type(number) is not int or not 1 <= number <= limit or payload.get("frame_count") != limit
                 or number != self._frame_numbers.get(key, 0) + 1
-                or payload.get("stability_tolerance_px") != self.stability_tolerance_px):
+                or payload.get("stability_tolerance_px") != self.scan_settings.tolerance_px):
             raise ValueError("稳定扫描帧序号、预算或允许位移超出本次计划")
         if action == "rescan" and payload.get("post_attempt") != number:
             raise ValueError("复扫帧序号不一致")
@@ -126,36 +129,19 @@ class MapRunAuthorization:
         self._frame_numbers[key] = number
 
     def _check_recovery(self, action: str, payload: dict, frame: ScanConfig) -> None:
-        plan = self.recovery
-        if plan is None or payload.get("plan") != plan:
-            raise ValueError("针尖恢复操作超出本轮已确认计划")
-
-        def at_treatment_point(x_m, y_m):
-            return (math.isclose(x_m, plan.x_nm * 1e-9, rel_tol=0, abs_tol=1e-12)
-                    and math.isclose(y_m, plan.y_nm * 1e-9, rel_tol=0, abs_tol=1e-12))
-
-        if action == "tip_condition":
-            expected = payload.get("expected_snapshot")
-            if (not isinstance(expected, dict)
-                    or any(expected.get(key) != plan.recipe_snapshot.get(key)
-                           for key in ("recipe", "endpoint", "version"))
-                    or payload.get("timeout_s") != plan.timeout_s):
-                raise ValueError("针尖恢复配方或超时超出本轮计划")
-            device = expected.get("device", {})
-            xy = device.get("xy_m") if isinstance(device, dict) else None
-            if (not isinstance(xy, (list, tuple)) or len(xy) != 2 or not at_treatment_point(*xy)
-                    or device.get("z_feedback") is not True or device.get("z_status") != 2
-                    or device.get("scan_running") is not False):
-                raise ValueError("针尖恢复启动位置或反馈状态不符合本轮计划")
-        elif action == "tip_recovery_move":
-            x, y = payload["x_m"], payload["y_m"]
-            phase = payload.get("phase")
-            if not ((phase == "to_region" and at_treatment_point(x, y))
-                    or (phase == "return" and _inside(frame, x, y))):
-                raise ValueError("针尖恢复移动超出已确认区域或返回范围")
-        else:  # tip_verification_scan
-            limit = ScanService.STABILITY_MAX_FRAMES
-            actual = payload["config"]
-            if (not 1 <= payload.get("frame_number", 0) <= limit or payload.get("max_frames") != limit
-                    or not isinstance(actual, ScanConfig) or not _same_frame(actual, plan.region_config(frame))):
-                raise ValueError("针尖恢复验证扫描超出已确认区域或帧数")
+        if self._cleaned or self.recovery is None or payload.get("recipe") != self.recovery:
+            raise ValueError("裸金清针未授权、配方已改变或本次已执行")
+        cfg = payload["overview"]
+        if not ((self.overview and _same_frame(cfg, self.overview))
+                or (self.gold_overview and self.gold_overview[0] == payload["overview_id"]
+                    and _same_frame(cfg, self.gold_overview[1]))):
+            raise ValueError("清针概览超出本次授权范围")
+        x, y = payload["x_m"], payload["y_m"]
+        if not _inside(cfg, x, y):
+            raise ValueError("裸金点不在已核对的概览内")
+        for area in self.frames or (frame,):
+            dx = max(0., abs(x-area.center_x) - area.size_x/2)
+            dy = max(0., abs(y-area.center_y) - area.size_y/2)
+            if math.hypot(dx, dy) < SITE_CLEARANCE_M:
+                raise ValueError("裸金点距作业格过近，已停止")
+        self._cleaned = True

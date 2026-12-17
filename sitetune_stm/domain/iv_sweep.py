@@ -398,6 +398,11 @@ class IVBatchResult:
     grid_cells: tuple[dict, ...] = ()
 
     @property
+    def pause_reason(self) -> str:
+        comparison = self.records[-1].comparison if self.records else None
+        return (comparison.scan_quality or {}).get("pause_reason", "") if comparison else ""
+
+    @property
     def review_required(self) -> bool:
         return any(record.needs_review for record in self.records)
 

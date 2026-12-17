@@ -61,7 +61,9 @@ Ultralytics/
 *.sqlite*
 Nanonis-Session.ini
 
-# Track only the two weights shipped with the application.
+# Only bundled model weights belong in Git, not exported scans or training runs.
+*.npz
+!/assets/double_tip.npz
 *.pt
 !/assets/molecule_obb.pt
 !/assets/yolo26n-obb.pt

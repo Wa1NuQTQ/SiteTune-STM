@@ -96,7 +96,8 @@ class IVParameters(QGroupBox):
     ) -> None:
         selector = QComboBox()
         selector.setObjectName(f"{self._prefix}_iv_unit_{name}")
-        selector.setFixedWidth(62)
+        selector.setMinimumWidth(94)
+        selector.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         for unit, unit_scale in units:
             selector.addItem(unit, unit_scale)
         selector.setCurrentText(default_unit)

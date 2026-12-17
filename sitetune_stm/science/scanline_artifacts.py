@@ -182,8 +182,11 @@ def scanline_rescan_evidence(image: np.ndarray, valid: np.ndarray | None = None,
         measured &= valid
     area = int(np.count_nonzero(measured))
     dense_area = sum(region["area_px"] for region in evidence["noise_regions"])
+    # On a coarse survey a whole lattice row can resemble a thick horizontal scar.
+    # Require narrow scan-line support there, while retaining sustained noise bands.
     strong = [line for line in evidence["lines"]
-              if line["median_over_contrast"] >= MIN_STRONG_LINE_CONTRAST]
+              if line["median_over_contrast"] >= MIN_STRONG_LINE_CONTRAST
+              and (check_dense_texture or line["width_px"] <= 2)]
     long_bands = _separate_scanline_bands(
         [line for line in strong if line["length_px"] >= MIN_LONG_LINE_FRACTION * width])
     bands = _separate_scanline_bands(strong)

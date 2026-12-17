@@ -6,7 +6,6 @@ from threading import Event
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -14,7 +13,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -26,13 +24,13 @@ from sitetune_stm.domain.scan import (
     ScanDirection,
 )
 from sitetune_stm.services.scan_service import (
-    ScanBatchResult, ScanService, iv_frame_duration_s, validate_tip_scan_resolution,
+    ScanBatchResult, ScanService, validate_tip_scan_resolution,
 )
 from sitetune_stm.device.scan_acquisition import align_scan_config
 from sitetune_stm.science.survey import MAP_PIXELS
 from sitetune_stm.science.scan_grid import GRID_SIDE_M
 from sitetune_stm.ui.background import run_in_thread
-from sitetune_stm.ui.widgets.number_input import CompactDoubleSpinBox
+from sitetune_stm.ui.widgets.experiment_settings import ExperimentSettings, xy_inputs
 
 
 _logger = logging.getLogger(__name__)
@@ -48,8 +46,9 @@ class ExperimentPage(QWidget):
     frame_preview = Signal(object)
     map_started = Signal(str)
 
-    def __init__(self) -> None:
+    def __init__(self, settings=None) -> None:
         super().__init__()
+        self.settings_dialog = settings or ExperimentSettings(self)
         self.scan_service: ScanService | None = None
         self._queued_configs: list[ScanConfig] = []
         self._running = False
@@ -79,57 +78,19 @@ class ExperimentPage(QWidget):
         scan_form.setFieldGrowthPolicy(
             QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
         )
-        self.center_x = self._nanometre_input(0.0)
-        self.center_y = self._nanometre_input(0.0)
-        self.size_x = self._nanometre_input(100.0, minimum=0.001)
-        self.size_y = self._nanometre_input(100.0, minimum=0.001)
-        self.stability_tolerance = QDoubleSpinBox()
-        self.stability_tolerance.setReadOnly(False)
-        self.stability_tolerance.setKeyboardTracking(False)
-        self.stability_tolerance.setMinimumWidth(120)
-        self.stability_tolerance.setRange(0, 1_000_000)
-        self.stability_tolerance.setDecimals(3)
-        self.stability_tolerance.setValue(5.0)
-        self.stability_tolerance.setSuffix(" px")
-        self.stability_tolerance.setToolTip("同一像素上限分别检查整体平移与扣除平移后的局部形变；每项至少两帧，最多五帧。")
-        self._configuration_inputs = (
-            self.center_x,
-            self.center_y,
-            self.size_x,
-            self.size_y,
-            self.stability_tolerance,
-        )
-        for label, x_field, y_field in (
-            ("中心", self.center_x, self.center_y),
-            ("范围", self.size_x, self.size_y),
-        ):
-            pair = QHBoxLayout()
-            pair.setSpacing(6)
-            for axis, field in (("X", x_field), ("Y", y_field)):
-                field.setAccessibleName(f"{label} {axis}")
-                field.setToolTip(f"{label} {axis}")
-                field.setSizePolicy(QSizePolicy.Policy.Ignored, field.sizePolicy().verticalPolicy())
-                pair.addWidget(field, 1)
-            scan_form.addRow(f"{label} X/Y", pair)
-        scan_form.addRow("允许位移", self.stability_tolerance)
+        self.center_x, self.center_y = xy_inputs(scan_form, "中心", 0.)
+        self.size_x, self.size_y = xy_inputs(scan_form, "范围", 100., GRID_SIDE_M * 1e9)
+        self.settings_button = QPushButton("扫描设置…")
+        self.settings_button.clicked.connect(lambda: self.settings_dialog.show_for("scan"))
+        self.overview_only = QPushButton("仅扫概览")
+        self.overview_only.clicked.connect(lambda: self._start_scan(overview_only=True))
+        self._configuration_inputs = (self.center_x, self.center_y, self.size_x, self.size_y, self.settings_button)
         scan_layout.addLayout(scan_form)
-        more = QPushButton("更多参数")
-        more.setCheckable(True)
-        advanced = (
-            scan_form.getLayoutPosition(pair)[0],
-            scan_form.getWidgetPosition(self.stability_tolerance)[0],
-        )
-        for row_index in advanced:
-            scan_form.setRowVisible(row_index, False)
-        def show_advanced(checked):
-            for row_index in advanced:
-                scan_form.setRowVisible(row_index, checked)
-            more.setText("收起参数" if checked else "更多参数")
-        more.toggled.connect(show_advanced)
+        scan_layout.addWidget(self.settings_button)
         self.add_scan_button = QPushButton("加入队列")
         self.add_scan_button.clicked.connect(self._add_to_queue)
         params_actions = QHBoxLayout()
-        params_actions.addWidget(more)
+        params_actions.addWidget(self.overview_only)
         params_actions.addWidget(self.add_scan_button)
         scan_layout.addLayout(params_actions)
         scan_layout.addSpacing(12)
@@ -162,7 +123,7 @@ class ExperimentPage(QWidget):
         actions = QHBoxLayout()
         self.scan_button = QPushButton("开始扫描")
         self.scan_button.setProperty("role", "primary")
-        self.scan_button.clicked.connect(self._start_scan)
+        self.scan_button.clicked.connect(lambda: self._start_scan())
         actions.addWidget(self.scan_button, 2)
         self.stop_button = QPushButton("停止")
         self.stop_button.setProperty("role", "danger")
@@ -172,17 +133,6 @@ class ExperimentPage(QWidget):
         panel_layout.addLayout(actions)
         self.stability_progress.connect(self._set_scan_status)
         self._update_queue_state()
-
-    @staticmethod
-    def _nanometre_input(
-        value: float, minimum: float = -1_000_000.0
-    ) -> QDoubleSpinBox:
-        field = CompactDoubleSpinBox()
-        field.setRange(minimum, 1_000_000.0)
-        field.setDecimals(3)
-        field.setSuffix(" nm")
-        field.setValue(value)
-        return field
 
     def read_scan_config(self) -> ScanConfig:
         if min(self.size_x.value(), self.size_y.value()) < GRID_SIDE_M * 1e9:
@@ -215,7 +165,6 @@ class ExperimentPage(QWidget):
         self.center_y.setValue(0.0)
         self.size_x.setValue(100.0)
         self.size_y.setValue(100.0)
-        self.stability_tolerance.setValue(5.0)
         self._set_scan_status("")
         self._update_queue_state()
 
@@ -268,17 +217,20 @@ class ExperimentPage(QWidget):
         self.add_scan_button.setEnabled(editable)
         self.scan_button.setText(f"开始队列 · {count} 项" if count else "开始扫描")
         self.scan_button.setEnabled(editable and self._connected)
+        self.overview_only.setEnabled(editable and self._connected)
         self.stop_button.setEnabled(self._running and not self._stop_requested.is_set())
 
-    def _start_scan(self) -> None:
+    def _start_scan(self, *, overview_only=False) -> None:
         if self.scan_service is None or not self._connected or self._device_busy or self._running:
             return
         try:
             configs = tuple(self._queued_configs) or (self.read_scan_config(),)
             for config in configs:
                 validate_tip_scan_resolution(config)
-            tolerance_px = self.stability_tolerance.value()
-            if not self._confirm_scan_queue(configs):
+            settings = self.settings_dialog.scan_settings()
+            imaging = self.settings_dialog.imaging()
+            settings.validate_timeout(self.scan_service.nanonis_service.connection.scan_timeout_ms)
+            if not self._confirm_scan_queue(configs, overview_only):
                 return
         except Exception as error:
             _logger.exception("Could not prepare the initial scan queue")
@@ -293,7 +245,8 @@ class ExperimentPage(QWidget):
 
         def acquire() -> ScanBatchResult:
             return service.scan_sample_map(
-                configs, tolerance_px, operator_confirmed=True, cancel_event=self._stop_requested,
+                configs, operator_confirmed=True, cancel_event=self._stop_requested,
+                settings=settings, imaging=imaging, overview_only=overview_only,
                 on_scan=self.scan_ready.emit, on_progress=self.stability_progress.emit,
                 on_preview=lambda _number, cfg, image: self.frame_preview.emit(
                     Scan(replace(cfg, channels=(ANALYSIS_CHANNEL,)), {ANALYSIS_CHANNEL: image})),
@@ -309,25 +262,23 @@ class ExperimentPage(QWidget):
         self.stop_button.setEnabled(False)
         self.stop_button.setText("正在停止")
 
-    def _confirm_scan_queue(self, configs: tuple[ScanConfig, ...]) -> bool:
+    def _confirm_scan_queue(self, configs, overview_only) -> bool:
         nanonis = self.scan_service.nanonis_service
         descriptions = []
         for index, config in enumerate(configs, 1):
             effective = align_scan_config(config)
-            duration = iv_frame_duration_s(effective)
             descriptions.append(
                 f"{index}. 中心 ({effective.center_x_nm:.3f}, {effective.center_y_nm:.3f}) nm；"
                 f"范围 {effective.size_x_nm:.3f} × {effective.size_y_nm:.3f} nm；"
                 f"实际像素 {effective.pixels_x} × {effective.pixels_y}；"
                 f"通道 {', '.join(effective.channels)}；读回方向 {effective.direction.value}"
-                + (f" · 目标帧时长 {duration:g} 秒" if duration is not None else "")
             )
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("开始初扫")
+        dialog.setWindowTitle("开始扫描")
         dialog.setText(f"开始扫描 {len(configs)} 项？")
-        summary = (f"允许位移 {self.stability_tolerance.value():g} px · 每个视野 2–5 帧\n"
-                   f"单帧超时 {nanonis.connection.scan_timeout_ms / 1000:g} s\n"
-                   "每项先扫概览，再对蜂窝组装内部的格子逐个实扫 7 × 7 nm。")
+        mode = "仅扫概览" if overview_only else "先扫概览，再实扫组装区内的 7 × 7 nm 格"
+        summary = f"{mode}。\n" + self.settings_dialog.scan_summary()
+        summary += f"\n单帧超时 {nanonis.connection.scan_timeout_ms / 1000:g} s"
         if len(configs) == 1:
             summary += "\n" + descriptions[0].removeprefix("1. ")
         dialog.setInformativeText(summary)

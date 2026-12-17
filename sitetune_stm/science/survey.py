@@ -11,6 +11,7 @@ from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan, ScanCon
 from sitetune_stm.science.leveling import subtract_plane
 from sitetune_stm.science.scan_grid import GRID_SIDE_M
 from sitetune_stm.science.scan_stability import scanline_artifact_mask
+from sitetune_stm.science.scanline_artifacts import scanline_artifact_evidence
 
 
 SMOOTHING_M = 0.25e-9
@@ -26,14 +27,25 @@ def _ellipse(radius_m: float, dx: float, dy: float) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rx + 1, 2 * ry + 1))
 
 
-def _assembly_mask(raw: np.ndarray, dx: float, dy: float, *, exclude_scanline_artifacts=True) -> np.ndarray:
+def coarse_survey(dx: float, dy: float) -> bool:
+    # A molecular ridge sampled in fewer than three pixels looks like a noisy band.
+    return max(dx, dy) * 3 > RIDGE_GAP_RADIUS_M
+
+
+def _assembly_mask(raw: np.ndarray, dx: float, dy: float) -> np.ndarray:
     valid = np.isfinite(raw)
     empty = np.zeros_like(valid)
     if not valid.any():
         return empty
     leveled = subtract_plane(raw)
     leveled[~valid] = np.median(leveled[valid])
-    if exclude_scanline_artifacts:
+    if coarse_survey(dx, dy):
+        evidence = scanline_artifact_evidence(leveled, valid, check_dense_texture=False)
+        for line in (evidence or {}).get("lines", ()):
+            if line["width_px"] <= 2:
+                x0, y0, x1, y1 = line["box"]
+                valid[y0:y1, x0:x1] = False
+    else:
         valid &= ~scanline_artifact_mask(leveled, valid)
     if not valid.any():
         return empty
@@ -75,11 +87,7 @@ def survey_assembly_mask(overview: Scan, cell_side_m: float) -> np.ndarray | Non
     dy = config.size_y / (config.pixels_y - 1)
     if cell_side_m / max(dx, dy) < 4:
         return None
-    preparation = overview.preparation or {}
-    operator_quality = (preparation.get("frame_quality_profile") in {"iv_overview", "corral_initial"}
-                        and preparation.get("image_quality_source") == "operator")
-    area = _assembly_mask(overview.channels[ANALYSIS_CHANNEL], dx, dy,
-                          exclude_scanline_artifacts=not operator_quality)[::-1]
+    area = _assembly_mask(overview.channels[ANALYSIS_CHANNEL], dx, dy)[::-1]
     if not area.any():
         return None
     if config.direction is ScanDirection.BACKWARD:

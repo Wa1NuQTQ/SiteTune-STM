@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import dataclass, field
-import json
-import math
+from dataclasses import dataclass
 
-from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, ScanConfig
+from sitetune_stm.domain.workpoint import Workpoint
 from sitetune_stm.domain.values import finite_float, integer_at_least
 
 
@@ -66,78 +63,17 @@ def validate_tip_shaper_device(value: object) -> None:
 
 
 @dataclass(frozen=True)
-class TipRecoveryPlan:
-    """One explicitly confirmed bare-substrate treatment for a single motor position."""
+class CleanRecipe:
+    """Only the contact settings are shared. Enabling recovery is a separate choice."""
 
-    x_nm: float
-    y_nm: float
-    radius_nm: float
-    clearance_nm: float
-    timeout_s: float
-    recipe_snapshot: dict
-    confirmed: bool = False
-    _snapshot_json: str = field(init=False, repr=False, compare=False)
+    hold_s: float
+    bias_v: float = -.5
+    setpoint_pa: float = 100.
+    clean_pm: float = -900.
 
-    def __post_init__(self) -> None:
-        for name in ("x_nm", "y_nm", "radius_nm", "clearance_nm", "timeout_s"):
-            object.__setattr__(self, name, finite_float(getattr(self, name), name))
-        if self.radius_nm <= 0 or self.clearance_nm < 0:
-            raise ValueError("处理区半宽必须大于零，安全间距不能小于零")
-        if not 1 <= self.timeout_s <= 300:
-            raise ValueError("针尖处理等待上限须为 1–300 s")
-        if self.confirmed is not True:
-            raise ValueError("请先验证裸基底处理区和原生针尖处理配方")
-        snapshot = deepcopy(self.recipe_snapshot)
-        if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("recipe"), dict)
-                or not isinstance(snapshot.get("device"), dict)
-                or not isinstance(snapshot.get("endpoint"), dict)
-                or not snapshot.get("endpoint", {}).get("host")
-                or not snapshot.get("endpoint", {}).get("port")
-                or snapshot.get("version") is None):
-            raise ValueError("请先读取当前连接的原生针尖处理配方")
-        recipe = tip_shaper_recipe(snapshot["recipe"])
-        if recipe["restore_feedback"] != 1:
-            raise ValueError("原生针尖处理配方必须恢复反馈")
-        duration = tip_shaper_nominal_duration(recipe)
-        if duration <= 0 or duration >= self.timeout_s:
-            raise ValueError("针尖处理等待上限必须大于完整原生配方时长")
-        validate_tip_shaper_device(snapshot["device"])
-        device = snapshot["device"]
-        if device["scan_running"] or not device["z_feedback"] or device["z_status"] != 2:
-            raise ValueError("确认针尖处理配方时须扫描空闲、反馈开启且处于工作状态")
-        endpoint = snapshot["endpoint"]
-        if not isinstance(endpoint["host"], str) or not endpoint["host"].strip():
-            raise ValueError("针尖处理连接主机无效")
-        port = integer_at_least(endpoint["port"], "针尖处理连接端口", 1)
-        if port > 65535:
-            raise ValueError("针尖处理连接端口须为 1–65535")
-        if not isinstance(snapshot["version"], dict):
-            raise ValueError("缺少针尖处理设备版本读回")
-        integer_at_least(snapshot["version"].get("build"), "针尖处理设备版本", 1)
-        encoded = json.dumps(snapshot, sort_keys=True, allow_nan=False)
-        object.__setattr__(self, "recipe_snapshot", snapshot)
-        object.__setattr__(self, "_snapshot_json", encoded)
-
-    def validate_frames(self, frames) -> None:
-        if json.dumps(self.recipe_snapshot, sort_keys=True, allow_nan=False) != self._snapshot_json:
-            raise ValueError("针尖处理快照已改变，请重新读取和确认")
-        frames = tuple(frames)
-        if not frames or any(not isinstance(frame, ScanConfig) for frame in frames):
-            raise ValueError("缺少本轮实验视野，不能核对处理区")
-        # Protect the whole acquisition field, including undetected molecules.
-        # The actual verification field is a square, so check its full extent.
-        for frame in frames:
-            gap_x = max(0.0, abs(self.x_nm - frame.center_x_nm)
-                        - self.radius_nm - frame.size_x_nm / 2)
-            gap_y = max(0.0, abs(self.y_nm - frame.center_y_nm)
-                        - self.radius_nm - frame.size_y_nm / 2)
-            if math.hypot(gap_x, gap_y) <= self.clearance_nm:
-                raise ValueError("针尖处理区与实验视野或安全间距重叠")
-
-    def region_config(self, base_config: ScanConfig) -> ScanConfig:
-        self.validate_frames((base_config,))
-        return ScanConfig.from_nanometres(
-            self.x_nm, self.y_nm, self.radius_nm * 2, self.radius_nm * 2,
-            base_config.pixels_x, base_config.pixels_y, (ANALYSIS_CHANNEL,),
-            base_config.direction,
-        )
+    def __post_init__(self):
+        if not 0 < finite_float(self.hold_s, "关闭反馈后停留") <= 5:
+            raise ValueError("请设置大于 0、至多 5 s 的反馈关闭时间")
+        if not -900 <= finite_float(self.clean_pm, "清针深度") < 0:
+            raise ValueError("清针深度须为负，下降幅度不超过 900 pm")
+        Workpoint(self.bias_v, finite_float(self.setpoint_pa, "清针电流") * 1e-12)

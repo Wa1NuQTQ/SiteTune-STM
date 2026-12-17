@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QStackedWidget,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -18,10 +17,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QSpinBox,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -42,7 +39,6 @@ from sitetune_stm.domain.iv_sweep import (
 )
 from sitetune_stm.domain.workpoint import ManipulationWorkpoints, Workpoint
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan, ScanConfig
-from sitetune_stm.domain.tip_recovery import TipRecoveryPlan
 from sitetune_stm.science.coordinates import stm_to_pixel
 from sitetune_stm.services.experiment_service import ExperimentService, MapTarget
 from sitetune_stm.services.bias_point_service import BiasPointService
@@ -54,6 +50,9 @@ from sitetune_stm.ui.widgets.iv_parameters import IVParameters
 from sitetune_stm.ui.widgets.review_iv_plot import LiveIVPanel
 from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
 from sitetune_stm.ui.widgets.number_input import CompactDoubleSpinBox
+from sitetune_stm.ui.widgets.experiment_settings import (
+    ExperimentSettings, number, read_workpoint, workpoint_inputs, xy_inputs,
+)
 
 
 _logger = logging.getLogger(__name__)
@@ -97,8 +96,9 @@ class ManipulationPage(QWidget):
         ExperimentStage.RESULT: "判断",
     }
 
-    def __init__(self) -> None:
+    def __init__(self, settings=None) -> None:
         super().__init__()
+        self.settings_dialog = settings or ExperimentSettings(self)
         self.setObjectName("manipulation_page")
         self.experiment_service: ExperimentService | None = None
         self.bias_points: BiasPointService | None = None
@@ -129,9 +129,7 @@ class ManipulationPage(QWidget):
         self._reviews_during_run: dict[str, IVSweepRecord] = {}
         self._review_batch_id: str | None = None
         self._review_only = True
-        self._tip_recipe_snapshot: dict | None = None
-        self._tip_recipe_reading = False
-        self._tip_recipe_token = None
+
         self._loading_point_settings = False
 
         self.target_category = QComboBox()
@@ -381,43 +379,30 @@ class ManipulationPage(QWidget):
         self.category_label.setBuddy(self.target_category)
         layout.addWidget(self.category_label)
         layout.addWidget(self.target_category)
-        self.center_offset = CompactDoubleSpinBox()
+        self.center_offset = number(.6, " nm", -100000., 100000., step=.1)
         self.center_offset.setObjectName("manipulation_center_offset")
-        self.center_offset.setDecimals(3)
-        self.center_offset.setRange(-100000., 100000.)
-        self.center_offset.setSingleStep(.1)
-        self.center_offset.setValue(.6)
         self.center_offset.setAccessibleName("中心偏移")
         self.center_offset.setToolTip("从识别中心沿主轴偏移。正负值选择不同轴端，0 位于中心。")
-        self.center_offset.setSuffix(" nm")
         self.center_offset.setFixedWidth(108)
         self.offset_label = QLabel("施压偏移")
         self.offset_label.setBuddy(self.center_offset)
         layout.addWidget(self.offset_label)
         layout.addWidget(self.center_offset)
-        self.center_offset.setKeyboardTracking(False)
         self.center_offset.valueChanged.connect(self._point_settings_changed)
 
-        self.settings_dialog = QDialog(self)
-        self.settings_dialog.setWindowTitle("实验设置")
-        self.settings_dialog.resize(510, 550)
-        settings_layout = QVBoxLayout(self.settings_dialog)
-        self.controls_tabs = QTabWidget()
-        settings_layout.addWidget(self.controls_tabs, 1)
-        done = QPushButton("完成")
-        done.clicked.connect(self.settings_dialog.accept)
-        settings_layout.addWidget(done, alignment=Qt.AlignmentFlag.AlignRight)
         self.settings_button = QPushButton("实验设置…")
-        self.settings_button.clicked.connect(self.settings_dialog.open)
+        self.settings_button.clicked.connect(lambda: self.settings_dialog.show_for("iv"))
         self.region_group = self._build_region_group()
         self.iv_parameters = IVParameters()
-        self._add_settings_tab("I–V", self.iv_parameters)
-        self._add_settings_tab("工作点", self._build_workpoint_group())
-        self._add_settings_tab("针尖恢复", self._build_tip_recovery_group())
+        self.settings_dialog.add_page("iv", "I–V", self.iv_parameters)
+        self.settings_dialog.add_page("workpoint", "工作点", self._build_workpoint_group())
+        self.tip_recovery_enabled = self.settings_dialog.auto_clean
+        self.tip_recovery_confirmed = QCheckBox("已核对清针配方")
+        self.tip_recovery_confirmed.setToolTip("仅授权本轮实验在连续图像异常时到未用裸金点清针一次。")
+        self.settings_dialog.changed.connect(self._settings_changed)
         self._configuration_inputs = (
             self.region_center_x, self.region_center_y, self.region_width, self.region_height,
-            self.center_offset, self.iv_tip_lift, self.target_category, self.stability_tolerance,
-            self.tip_recovery_enabled, *self._tip_recovery_fields,
+            self.center_offset, self.iv_tip_lift, self.target_category, self.tip_recovery_confirmed,
             *(widget for pair in self._workpoint_inputs.values() for widget in pair),
         )
         self.start_button = QPushButton("开始操纵")
@@ -426,16 +411,17 @@ class ManipulationPage(QWidget):
         self.plan_summary = QLabel()
         self.plan_summary.setObjectName("page_meta")
         self.plan_summary.setWordWrap(True)
+        self.plan_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.step_label = QLabel("待开始")
         self.step_label.setObjectName("page_meta")
         layout.addWidget(self.step_label)
-        layout.addStretch(1)
         self.follow_live_button = QPushButton("返回实时实验")
         self.follow_live_button.clicked.connect(self._return_to_live)
         self.follow_live_button.hide()
         layout.addWidget(self.follow_live_button)
-        layout.addWidget(self.plan_summary)
+        layout.addWidget(self.plan_summary, 1)
         layout.addWidget(self.settings_button)
+        layout.addWidget(self.tip_recovery_confirmed)
         self.result_summary = QLabel()
         self.result_summary.hide()
         self.result_summary.setObjectName("automation_status")
@@ -460,34 +446,29 @@ class ManipulationPage(QWidget):
         self._update_enabled()
         return panel
 
-    def _read_plan_parameters(self, frames):
+    def _settings_changed(self):
+        self.tip_recovery_confirmed.setChecked(False)
+        self._update_enabled()
+
+    def _read_plan_parameters(self):
         config = self.read_iv_config()
         workpoints = self.read_workpoints()
         ExperimentService.validate_tip_lift_plan(workpoints, config)
-        recovery = self.read_tip_recovery_plan()
-        if recovery is not None and frames:
-            recovery.validate_frames(frames)
+        recovery = None
+        if self.tip_recovery_enabled.isChecked():
+            recovery = self.settings_dialog.recipe()
+            if not self.tip_recovery_confirmed.isChecked():
+                raise ValueError("请核对裸金清针配方")
         return config, workpoints, recovery
 
     def _build_region_group(self) -> QGroupBox:
         group = QGroupBox("扫描区域")
-        group.setMaximumWidth(280)
+        group.setFixedWidth(320)
         form = QFormLayout(group)
-        for name, label, initial, minimum in (
-            ("region_center_x", "中心 X", 0., -1_000_000.),
-            ("region_center_y", "中心 Y", 0., -1_000_000.),
-            ("region_width", "宽度", 21., 7.),
-            ("region_height", "高度", 21., 7.),
-        ):
-            field = CompactDoubleSpinBox()
-            field.setObjectName(name)
-            field.setDecimals(3)
-            field.setRange(minimum, 1_000_000.)
-            field.setSuffix(" nm")
-            field.setValue(initial)
-            field.setKeyboardTracking(False)
-            setattr(self, name, field)
-            form.addRow(label, field)
+        self.region_center_x, self.region_center_y = xy_inputs(form, "中心", 0.)
+        self.region_width, self.region_height = xy_inputs(form, "范围", 21., 7.)
+        for name in ("region_center_x", "region_center_y", "region_width", "region_height"):
+            getattr(self, name).setObjectName(name)
         return group
 
     def read_region_config(self) -> ScanConfig:
@@ -497,13 +478,11 @@ class ManipulationPage(QWidget):
             (ANALYSIS_CHANNEL, "Current"))
 
     def _start_blocker(self) -> str:
-        if self._tip_recipe_reading:
-            return "正在读取针尖配方"
         if self._device_busy:
             return "请等待当前任务完成"
         try:
-            region = self.read_region_config()
-            self._read_plan_parameters((region,))
+            self.read_region_config()
+            self._read_plan_parameters()
         except (TypeError, ValueError) as error:
             return f"参数待完善：{error}"
         if not self._model_ready or self.experiment_service is None:
@@ -513,6 +492,11 @@ class ManipulationPage(QWidget):
             return "I–V 复核模型须同时支持 1、2 类分子，请检查复核模型"
         if not self._connected:
             return "连接 STM 后可开始实验"
+        try:
+            self.settings_dialog.scan_settings().validate_timeout(
+                self.experiment_service.nanonis_service.connection.scan_timeout_ms)
+        except ValueError as error:
+            return str(error)
         return ""
 
     def _set_error(self, message: str) -> None:
@@ -525,141 +509,15 @@ class ManipulationPage(QWidget):
         self.result_summary.style().polish(self.result_summary)
         _logger.error("自动操纵：%s", message)
 
-    def _add_settings_tab(self, title: str, group: QWidget) -> None:
-        if isinstance(group, QGroupBox):
-            group.setTitle("")
-        body = QWidget()
-        layout = QVBoxLayout(body)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(group)
-        layout.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(body)
-        self.controls_tabs.addTab(scroll, title)
-
-    def _build_tip_recovery_group(self) -> QGroupBox:
-        group = QGroupBox("恢复设置")
-        form = QFormLayout(group)
-        self.tip_recovery_form = form
-        self.tip_recovery_enabled = QCheckBox("启用针尖恢复")
-        self.tip_recovery_enabled.setToolTip("默认关闭；持续异常时最多处理一次，不重复施压。不能与马达换位同时启用。")
-        form.addRow(self.tip_recovery_enabled)
-        fields = []
-        for name, label in (("tip_region_x", "处理区 X / nm"),
-                            ("tip_region_y", "处理区 Y / nm"),
-                            ("tip_region_radius", "处理区半宽 / nm"),
-                            ("tip_target_clearance", "安全间距 / nm")):
-            field = QLineEdit()
-            field.setPlaceholderText("必填")
-            field.setAccessibleName(label)
-            setattr(self, name, field)
-            form.addRow(label, field)
-            fields.append(field)
-        self.tip_region_radius.setToolTip("正方形处理区的半边长；整个验证视野须经现场确认，黑色孔洞不能默认视作裸基底。")
-        self.tip_target_clearance.setToolTip("处理区与本轮目标扫描范围之间的最小安全间距。")
-        self.tip_recipe_button = QPushButton("读取当前 TipShaper 配方")
-        self.tip_recipe_button.setToolTip("只读取 Nanonis 当前配方，不修改参数或启动处理。")
-        self.tip_recipe_button.clicked.connect(self._read_tip_recipe)
-        form.addRow(self.tip_recipe_button)
-        self.tip_recipe_status = QLabel("未读取配方")
-        self.tip_recipe_status.setObjectName("page_meta")
-        self.tip_recipe_status.setWordWrap(True)
-        form.addRow(self.tip_recipe_status)
-        self.tip_recovery_confirmed = QCheckBox("已验证处理区和原生配方")
-        self.tip_recovery_confirmed.setToolTip("现场确认区域可用于针尖处理、原生配方已在本样品验证；不依据图像黑孔自动推定。")
-        form.addRow(self.tip_recovery_confirmed)
-        self._tip_recovery_fields = (*fields, self.tip_recovery_confirmed)
-        for field in fields:
-            field.textChanged.connect(lambda _text: self.tip_recovery_confirmed.setChecked(False))
-        return group
-
-    def _invalidate_tip_recipe(self) -> None:
-        self._tip_recipe_token = None
-        self._tip_recipe_snapshot = None
-        self.tip_recovery_confirmed.setChecked(False)
-        self.tip_recipe_status.setText("未读取配方")
-        self.tip_recipe_status.setToolTip("")
-
-    def _read_tip_recipe(self) -> None:
-        if (self.experiment_service is None or not self._connected or self._device_busy
-                or self._running or self._tip_recipe_reading):
-            return
-        service = self.experiment_service
-        token = object()
-        self._invalidate_tip_recipe()
-        self._tip_recipe_token = token
-        self._tip_recipe_reading = True
-        self.tip_recipe_status.setText("读取配方…")
-        self._update_enabled()
-        self.device_busy_changed.emit(True)
-        def finish(snapshot=None, error=None):
-            current = (self._tip_recipe_token is token and self.experiment_service is service
-                       and self._connected)
-            self._tip_recipe_reading = False
-            self.device_busy_changed.emit(False)
-            if current:
-                if error is not None:
-                    self.tip_recipe_status.setText(f"读取失败：{error}")
-                else:
-                    self._tip_recipe_snapshot = snapshot
-                    self.tip_recipe_status.setText("配方已读取")
-                    self.tip_recipe_status.setToolTip(str(snapshot))
-            self._update_enabled()
-        run_in_thread(self, lambda: service.nanonis_service.read_tip_shaper_snapshot(
-            operator_read_confirmed=True), lambda value: finish(snapshot=value),
-            lambda error: finish(error=error))
-
-    def read_tip_recovery_plan(self) -> TipRecoveryPlan | None:
-        if not self.tip_recovery_enabled.isChecked():
-            return None
-        values = []
-        for field, label in ((self.tip_region_x, "处理区 X"), (self.tip_region_y, "处理区 Y"),
-                             (self.tip_region_radius, "处理区半宽"),
-                             (self.tip_target_clearance, "安全间距")):
-            if not field.text().strip():
-                raise ValueError(f"针尖恢复缺少{label}")
-            try:
-                value = float(field.text())
-            except ValueError as error:
-                raise ValueError(f"针尖恢复{label}必须为数值") from error
-            if not math.isfinite(value):
-                raise ValueError(f"针尖恢复{label}必须为有限数值")
-            values.append(value)
-        if self._tip_recipe_snapshot is None:
-            raise ValueError("针尖恢复尚未读取当前 TipShaper 配方")
-        if not self.tip_recovery_confirmed.isChecked():
-            raise ValueError("请先现场验证处理区和原生配方，再勾选确认")
-        return TipRecoveryPlan(x_nm=values[0], y_nm=values[1], radius_nm=values[2],
-                               clearance_nm=values[3], timeout_s=60.,
-                               recipe_snapshot=self._tip_recipe_snapshot, confirmed=True)
-
     def _build_workpoint_group(self) -> QGroupBox:
         group = QGroupBox("分阶段工作点")
-        group.setToolTip("分别设置各阶段的偏压和反馈电流；留空沿用启动读值。I–V 按自身起止范围扫压。")
+        group.setToolTip("成像偏压与电流在「扫描」设置。复扫留空时与扫描一致。")
         layout = QVBoxLayout(group)
         self._workpoint_inputs = {}
-        for name, title in (("scan", "扫描"),
-                            ("manipulation", "I–V 前"), ("rescan", "复扫")):
+        for name, title in (("manipulation", "I–V 前"), ("rescan", "复扫")):
             section = QGroupBox(title)
             form = QFormLayout(section)
-            voltage, current = QLineEdit(), QLineEdit()
-            voltage.setObjectName(f"{name}_workpoint_voltage")
-            current.setObjectName(f"{name}_workpoint_current")
-            for field in (voltage, current):
-                field.setPlaceholderText("沿用当前值")
-                field.setToolTip("可输入普通数值或科学计数法；留空继承本轮启动时的读回值。")
-            form.addRow("偏压 (V)", voltage)
-            form.addRow("反馈电流 (pA)", current)
-            if name == "scan":
-                self.stability_tolerance = QDoubleSpinBox()
-                self.stability_tolerance.setKeyboardTracking(False)
-                self.stability_tolerance.setRange(0, 1_000_000)
-                self.stability_tolerance.setDecimals(3)
-                self.stability_tolerance.setValue(5)
-                self.stability_tolerance.setSuffix(" px")
-                form.addRow("扫描允许位移", self.stability_tolerance)
+            voltage, current = workpoint_inputs(form, name, "沿用扫描值" if name == "rescan" else "沿用当前值")
             if name == "manipulation":
                 self.iv_tip_lift = CompactDoubleSpinBox()
                 self.iv_tip_lift.setObjectName("manipulation_workpoint_tip_lift")
@@ -668,27 +526,25 @@ class ManipulationPage(QWidget):
                 self.iv_tip_lift.setSingleStep(10)
                 self.iv_tip_lift.setSuffix(" pm")
                 self.iv_tip_lift.setAccessibleName("I–V 前 Tip Lift")
-                self.iv_tip_lift.setToolTip("原生 ZCtrl.TipLift；负值靠近样品，例如 -100 pm；0 不改变高度。关闭反馈时生效。")
+                self.iv_tip_lift.setToolTip("原生 ZCtrl.TipLift；负值靠近样品，例如 -100 pm；0 表示关闭反馈时不额外改变高度。")
                 form.addRow("Tip Lift", self.iv_tip_lift)
             self._workpoint_inputs[name] = voltage, current
             layout.addWidget(section)
         return group
 
     def read_workpoints(self) -> ManipulationWorkpoints | None:
-        points = {}
-        for name, (voltage, current) in self._workpoint_inputs.items():
-            try:
-                points[name] = Workpoint(float(voltage.text()) if voltage.text().strip() else None,
-                    float(current.text()) * 1e-12 if current.text().strip() else None)
-            except ValueError as error:
-                title = {"scan": "扫图", "manipulation": "操纵", "rescan": "复扫"}[name]
-                raise ValueError(f"{title}工作点无效（偏压用 V，电流用 pA）：{error}") from error
-        result = ManipulationWorkpoints(**points, tip_lift_m=self.iv_tip_lift.value() * 1e-12)
+        scan = self.settings_dialog.imaging()
+        result = ManipulationWorkpoints(
+            scan=scan,
+            manipulation=read_workpoint(self._workpoint_inputs["manipulation"], "I–V 前"),
+            rescan=read_workpoint(self._workpoint_inputs["rescan"], "复扫", scan),
+            tip_lift_m=self.iv_tip_lift.value() * 1e-12,
+        )
         return result if result.configured else None
 
     def set_experiment_service(self, service: ExperimentService | None) -> None:
         if self.experiment_service is not service:
-            self._invalidate_tip_recipe()
+            self.tip_recovery_confirmed.setChecked(False)
         self.experiment_service = service
         if service is not None:
             self.set_bias_point_service(service.bias_points)
@@ -727,7 +583,7 @@ class ManipulationPage(QWidget):
     def set_connection_state(self, connected: bool) -> None:
         self._connected = bool(connected)
         if not self._connected:
-            self._invalidate_tip_recipe()
+            self.tip_recovery_confirmed.setChecked(False)
         if not self._connected and self._running:
             self._request_stop()
         self._update_enabled()
@@ -874,7 +730,7 @@ class ManipulationPage(QWidget):
         self.archive_steps.to_live.setVisible(True)
         self.archive_steps.to_live.setText("返回实时实验" if self._running else "设置新实验")
         self.follow_live_button.setVisible(self.map_pinned)
-        editable = not self._device_busy and not self._running and not self._tip_recipe_reading
+        editable = not self._device_busy and not self._running
         self.review_button.setEnabled(editable or (self._running and self._review_batch_id is not None))
         self.iv_parameters.setEnabled(editable)
         for widget in self._configuration_inputs:
@@ -888,13 +744,7 @@ class ManipulationPage(QWidget):
         self.settings_button.setEnabled(editable)
         self.region_group.setVisible(not self._running)
         self.step_label.setVisible(self._running)
-        for widget in self._tip_recovery_fields:
-            widget.setEnabled(editable and self.tip_recovery_enabled.isChecked())
-        for row in range(1, self.tip_recovery_form.rowCount()):
-            self.tip_recovery_form.setRowVisible(row, self.tip_recovery_enabled.isChecked())
-        self.tip_recipe_button.setEnabled(
-            editable and self.tip_recovery_enabled.isChecked() and self._connected
-            and self.experiment_service is not None)
+        self.tip_recovery_confirmed.setVisible(not self._running and self.tip_recovery_enabled.isChecked())
         role = "danger" if self._running else "primary"
         if self.start_button.property("role") != role:
             self.start_button.setProperty("role", role)
@@ -1129,8 +979,10 @@ class ManipulationPage(QWidget):
             region = self.read_region_config()
             category = self.target_category.currentText() or "分子"
             offset_nm = self.current_offset_nm
-            iv_config, workpoints, tip_recovery = self._read_plan_parameters((region,))
-            stability_tolerance_px = self.stability_tolerance.value()
+            iv_config, workpoints, tip_recovery = self._read_plan_parameters()
+            settings = self.settings_dialog.scan_settings()
+            settings.validate_timeout(self.experiment_service.nanonis_service.connection.scan_timeout_ms)
+            gold = self.experiment_service.scan_service.covering_overview(region) if tip_recovery else None
             self._store_point_settings()
         except Exception as error:
             self._set_error(f"未启动 · 参数无效：{error}")
@@ -1145,6 +997,7 @@ class ManipulationPage(QWidget):
         self._review_batch_id = None
         self.review_button.hide()
         self._running = True
+        self.tip_recovery_confirmed.setChecked(False)
         self._stop_requested = False
         self.device_busy_changed.emit(True)
         self._last_progress = ""
@@ -1159,8 +1012,8 @@ class ManipulationPage(QWidget):
         _logger.info("启动区域自动操纵：类别=%s；区域=%s；I–V=%s；工作点=%s",
                      category, region, iv_config, workpoints)
 
-        authorization = MapRunAuthorization((), iv_config, workpoints, tip_recovery,
-                                            stability_tolerance_px, overview=region)
+        authorization = MapRunAuthorization((), iv_config, workpoints, tip_recovery, settings,
+            overview=region, gold_overview=(gold.id, gold.config) if gold else None)
 
         def confirm_operation(action: str, payload: dict) -> bool:
             # Permission belongs only to this explicit Start. A cancelled,
@@ -1182,7 +1035,7 @@ class ManipulationPage(QWidget):
                 raise ExperimentCancelled("本轮区域实验已停止")
             return experiment_service.run_region_experiment(
                 region, category, iv_config, offset_nm=offset_nm, operator_confirmed=True,
-                workpoints=workpoints, stability_tolerance_px=stability_tolerance_px, tip_recovery=tip_recovery,
+                workpoints=workpoints, scan_settings=settings, tip_recovery=tip_recovery,
                 confirm_operation=confirm_operation, cells_ready=authorization.install_frames,
                 cell_started=authorization.select_cell, stage_ready=stage_ready,
                 progress=lambda progress: stage_ready("progress", progress),
@@ -1207,17 +1060,9 @@ class ManipulationPage(QWidget):
                 "读回核对后关闭反馈；确认 Off 后等待 3 s，再开始 I–V。")
         if action == "restore_iv_tip_lift":
             return "I–V 后恢复反馈", "恢复原生 Tip Lift 设置和 Z 反馈，核对后进入复扫。"
-        if action == "tip_recovery_move":
-            return "针尖恢复移动", (
-                f"阶段 {payload.get('phase')}；STM X={payload['x_m'] * 1e9:g} nm，"
-                f"Y={payload['y_m'] * 1e9:g} nm；核对本轮处理区与返回范围。")
-        if action == "tip_condition":
-            return "执行已确认针尖配方", (
-                f"原生 TipShaper；本轮最多 1 次；超时 {payload['timeout_s']:g} s。"
-                "执行前核对原生配方；不重复施压。")
-        if action == "tip_verification_scan":
-            return "针尖恢复验证扫描", (
-                f"已确认处理区；第 {payload['frame_number']}/{payload['max_frames']} 帧。")
+        if action == "clean_on_gold":
+            return "裸金清针", (f"X {payload['x_m'] * 1e9:.2f} nm · Y {payload['y_m'] * 1e9:.2f} nm · "
+                              f"{payload['recipe'].clean_pm:g} pm · {payload['recipe'].hold_s:g} s")
         if action == "set_workpoint":
             title = {"scan": "扫图", "manipulation": "操纵", "rescan": "复扫"}[payload["phase"]]
             before, target = payload["before"], payload["target"]
@@ -1240,7 +1085,7 @@ class ManipulationPage(QWidget):
         if action == "open_native_iv_module":
             return "确认打开原生谱测模块", "打开 Nanonis Bias Spectroscopy 窗口，不启动谱测。"
         if action in {"overview_scan", "wide_scan", "rescan", "tip_baseline_scan"}:
-            titles = {"overview_scan": "区域概览扫描", "wide_scan": "施压前稳定扫描", "tip_baseline_scan": "修针后基准扫描",
+            titles = {"overview_scan": "区域概览扫描", "wide_scan": "施压前稳定扫描", "tip_baseline_scan": "清针后基准扫描",
                       "rescan": f"操纵后复扫 · 第 {payload.get('post_attempt', 1)} 帧"}
             config = align_scan_config(payload["config"])
             direction = {"up": "下→上", "down": "上→下"}[payload["scan_direction"]]
@@ -1259,7 +1104,7 @@ class ManipulationPage(QWidget):
                 + stop_detail
             )
         if action in {"move_tip", "grid_origin"}:
-            return ("确认移动到九宫格中心" if action == "grid_origin" else "确认移动针尖"), (
+            return ("确认移动到格中心" if action == "grid_origin" else "确认移动针尖"), (
                 f"目标 STM 坐标：X={payload['x_m'] * 1e9:.5f} nm，"
                 f"Y={payload['y_m'] * 1e9:.5f} nm。\n"
                 "通过 Follow Me 移动到该点；移动超时会尝试停止移动。"
@@ -1474,10 +1319,11 @@ class ManipulationPage(QWidget):
             pending = [record for record in records if record.needs_review]
             reasons = tuple(dict.fromkeys(reason for record in pending for reason in record.review_reasons))
             self.result_summary.setText(
+                f"已暂停 · {result.pause_reason} · {len(pending)} 条待复核" if result.pause_reason else
                 f"已完成 · {grid_summary}{len(records)} 个目标 · {len(pending)} 条待人工复核"
             )
             self.result_summary.setToolTip(
-                "\n".join(reasons) + "\n本轮计划已执行完毕，已保存全部证据；复核结果不会触发重复施压。"
+                "\n".join(reasons) + "\n已保存实验记录，复核不会重复施压。"
             )
             self._review_batch_id = result.batch_id
             self.review_button.show()

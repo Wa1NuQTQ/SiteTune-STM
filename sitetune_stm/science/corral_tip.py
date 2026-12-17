@@ -16,9 +16,9 @@ CORRAL_LOCAL_REPLICA_METHOD = "local-reference-two-image-heldout-v2"
 CORRAL_STREAK_METHOD = "reference-row-tearing-v2"
 REFERENCE_DETAIL_STD = .10
 MAX_DETAIL_GAIN = 5.
-CORRAL_TIP_REVIEW_PROFILE = "corral-review-tolerant-v1"
+CORRAL_TIP_REVIEW_PROFILE = "shared-spatial-support-v2"
 
-# Only the corral profile uses these more demanding blocking thresholds.
+# Both modes share the same conservative scan and rescan evidence limits.
 # Autocorrelation measures repeated texture, not the amplitude of a second apex;
 # reference fits separately measure the relative contribution of both copies.
 CORRAL_SPATIAL_TIP_THRESHOLDS = {
@@ -41,11 +41,11 @@ CORRAL_REFERENCE_TIP_THRESHOLDS = {
 
 
 def corral_tip_evidence(evidence):
-    """Keep replica diagnostics while requiring stronger corral blocking evidence.
+    """Filter single-frame and reference fits for both experimental modes.
 
-    Review-level hints are never promoted. A reference fit must additionally
+    A single review-level hint never permits contact. A reference fit must
     show a substantial second image on held-out, spatially distributed blocks.
-    The default I-V detector and its confidence thresholds remain unchanged.
+    Both experiment modes use the same criteria, including periodic surfaces.
     """
     if evidence is None:
         return None
@@ -122,6 +122,27 @@ def corral_tip_evidence(evidence):
             failures.append("separated_regions")
     result.update(review_profile=CORRAL_TIP_REVIEW_PROFILE, original_confidence=original,
                   review_thresholds=dict(thresholds))
+    if method == CORRAL_REPLICA_METHOD and original == "strong" and above(evidence.get("tested_tiles"), 1):
+        # A uniformly faint copy is evidence only when it explains almost all
+        # of the residual across most of the field. Keep the usual spatial gate.
+        weak = "median_secondary_weight_ratio"
+        if (weak in failures and above(evidence.get("median_secondary_weight_ratio"), .20)
+                and above(evidence.get("median_test_r2"), .95)
+                and above(evidence.get("median_residual_reduction"), .80)):
+            support = [item for item in evidence.get("block_evidence") or ()
+                       if isinstance(item, dict) and above(item.get("test_r2"), .95) and above(item.get("residual_reduction"), .80)
+                       and above(item.get("secondary_weight_ratio"), .20)]
+            if (len(support) >= max(6, .75 * evidence["tested_tiles"])
+                    and all(len({item[axis] for item in support if number(item.get(axis))}) >= 3
+                            for axis in ("row", "col"))):
+                failures = []
+                result["distributed_weak_copy"] = True
+        if failures and set(failures) <= {"distributed_support_fraction", "median_residual_reduction"}:
+            strong_sites = [b for b in reference_blocks(evidence) if number(b.get("row")) and number(b.get("col"))]
+            if (len(strong_sites) >= thresholds["min_support_tiles"]
+                    and len(evidence["block_evidence"]) >= thresholds["min_support_fraction"] * evidence["tested_tiles"]
+                    and len(evidence.get("supported_image_offsets_px") or ()) == 1):
+                result["repeat_check_tiles"] = [[b["row"], b["col"]] for b in strong_sites]
     if original != "strong" or failures:
         result["confidence"] = "review"
         result["review_reason"] = ("below_corral_blocking_thresholds" if original == "strong"
@@ -444,7 +465,7 @@ def _validate(ref, post, ref_valid, post_valid, candidates, tile, pad, blurs):
                 if len(crops) < 2:
                     continue
                 tested[index] += 1
-                if single > .985 or min(a.std() for a in crops) < .035:
+                if min(a.std() for a in crops) < .035:
                     continue
                 matrix = np.stack([*crops, np.ones_like(target)], axis=-1)
                 coefficients = np.linalg.lstsq(matrix[train], target[train], rcond=None)[0]
@@ -472,7 +493,13 @@ def _validate(ref, post, ref_valid, post_valid, candidates, tile, pad, blurs):
             continue
         supported.append((float(np.median(r2)), shifts, blocks, int(total),
                           float(np.median(gain)), float(np.median(ratios))))
-    return sorted(supported, reverse=True)
+    # A lattice alias can score almost perfectly in a handful of patches. Give
+    # every held-out tile one vote, weighted by the error the second copy removes.
+    return sorted(supported, key=_spatial_gain, reverse=True)
+
+
+def _spatial_gain(fit):
+    return sum(block[3] for block in fit[2])
 
 
 def _equivalent_offsets(supported, ref, ref_valid, validation, tile):
@@ -482,8 +509,10 @@ def _equivalent_offsets(supported, ref, ref_valid, validation, tile):
     offsets = []
     correlations = []
     h, w = ref.shape
-    for other_score, (_, second), blocks, *_ in supported:
-        if score-other_score > .06:
+    best_gain = _spatial_gain(supported[0])
+    for alternative in supported:
+        other_score, (_, second), blocks, *_ = alternative
+        if score-other_score > .06 or _spatial_gain(alternative) < .5*best_gain:
             continue
         dy, dx = first
         sy, sx = second

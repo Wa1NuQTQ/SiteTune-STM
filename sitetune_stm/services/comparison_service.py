@@ -651,6 +651,13 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
     for name, inspection in zip(("before", "after"), inspections, strict=True):
         if "tip_replica_hint" in inspection:
             evidence.setdefault("scan_quality", {})[f"{name}_tip_replica_hint"] = inspection["tip_replica_hint"]
+    # The scan gate already rejected a streak relative to the pre-action frame.
+    # Do not let a model prediction on that image appear in the experiment history.
+    for index, quality in enumerate(frame_quality):
+        if quality.get("corral_streaks"):
+            evidence.setdefault("scan_quality", {}).update(
+                reason_code="reference_streaks", streaks=quality["corral_streaks"])
+            return _uncertain(evidence, quality["reason"], retry_post=index == 1)
     if not has_image_contrast(reference):
         return _uncertain(evidence, "前图缺少对比度")
     if not has_image_contrast(moving):

@@ -42,6 +42,7 @@ from sitetune_stm.ui.pages.modeling import ModelingPage
 from sitetune_stm.ui.pages.annotation import AnnotationPage
 from sitetune_stm.ui.pages.pose import PosePage
 from sitetune_stm.ui.pages.scan import ExperimentPage
+from sitetune_stm.ui.widgets.experiment_settings import ExperimentSettings
 from sitetune_stm.ui.pages.history import HistoryPage
 from sitetune_stm.ui.background import has_background_calls, run_in_thread
 from sitetune_stm.ui.theme import APP_STYLE
@@ -72,13 +73,14 @@ class MainWindow(QMainWindow):
         screen = self.screen().availableGeometry()
         self.resize(min(1440, screen.width()), min(900, screen.height() - 40))
 
-        self.experiment_page = ExperimentPage()
+        self.experiment_settings = ExperimentSettings(self)
+        self.experiment_page = ExperimentPage(self.experiment_settings)
         self.map_page = SampleMapPage()
         self.map_page.annotate_requested.connect(self._annotate_map_tile)
         self.annotation_page = AnnotationPage(region_workflow=True)
         self.modeling_page = ModelingPage(self.map_page, self.experiment_page, self.annotation_page)
-        self.manipulation_page = ManipulationPage()
-        self.corral_page = CorralPage(PosePage(corral=True))
+        self.manipulation_page = ManipulationPage(self.experiment_settings)
+        self.corral_page = CorralPage(PosePage(corral=True), self.experiment_settings)
         self.corral_factory = self.corral_store_factory = None
         self.iv_map = SampleMapPage("experiment", plan_queue=False)
         self.manipulation_page.attach_planning_map(self.iv_map)
@@ -89,10 +91,7 @@ class MainWindow(QMainWindow):
         self.manipulation_page.cell_started.connect(self._select_running_cell)
         self.modeling_page.pose_page.model_changed.connect(self._pose_changed)
         self.modeling_page.pose_page.busy_changed.connect(lambda busy: self._set_device_busy(busy, source="pose"))
-        self.experiment_page.stability_tolerance.valueChanged.connect(
-            self.manipulation_page.stability_tolerance.setValue)
-        self.manipulation_page.stability_tolerance.valueChanged.connect(
-            self.experiment_page.stability_tolerance.setValue)
+
         self.history_page = HistoryPage()
         self.history_map = SampleMapPage("history")
         self.history_page.attach_map(self.history_map)
@@ -309,6 +308,9 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(self._mode_index)
             return
+        # A reviewed recipe is authorized only from the mode that displayed it.
+        self.manipulation_page.tip_recovery_confirmed.setChecked(False)
+        self.corral_page.confirm.setChecked(False)
         self._mode_location[self._mode_index] = (self.pages.currentWidget(), self._expanded)
         self._mode_index = mode
         page, self._expanded = self._mode_location[mode]
@@ -618,6 +620,7 @@ class MainWindow(QMainWindow):
         self._prediction_key = None
         for surface in self._maps:
             surface.invalidate(clear=True)
+        self.experiment_settings.reset_common()
         self.experiment_page.clear_session()
         scans = self.session_service.initial_scans()
         corral_sources = [scan for scan in scans if (scan.grid_context or {}).get("corral_stage") == "source"]
@@ -877,6 +880,7 @@ class MainWindow(QMainWindow):
         else:
             self._busy_sources.discard(source)
         self._device_busy = bool(self._busy_sources)
+        self.experiment_settings.setEnabled(not self._device_busy)
         annotate_during_iv = self._iv_annotation_available()
         self.mode_combo.setEnabled(not self._device_busy or annotate_during_iv)
         self.corral_page.set_external_busy(self._device_busy, allow_annotation=annotate_during_iv)

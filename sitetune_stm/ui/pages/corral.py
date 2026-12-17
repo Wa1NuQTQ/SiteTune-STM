@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
+from dataclasses import asdict
 from datetime import datetime
 from threading import Event
 from time import monotonic
@@ -12,7 +13,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame,
+    QCheckBox, QComboBox, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
     QVBoxLayout, QWidget,
 )
@@ -25,23 +26,12 @@ from sitetune_stm.science.corral import (CELL_EDGE_TOLERANCE_NM, SOURCE_NM, boun
                                          region_occupants, region_pickup)
 from sitetune_stm.science.corral_scan_center import CORRAL_RECENTER_POLICY
 from sitetune_stm.science.corral_region import CORRAL_COMPLETION_POLICY, REGION_MATCH_POLICY
-from sitetune_stm.services.corral import (
-    CORRAL_IMAGE_RECOVERY_POLICY, PICKUP_DEPTHS_PM, CorralRecipe, CorralService,
-)
+from sitetune_stm.services.corral import PICKUP_DEPTHS_PM, CorralRecipe
 from sitetune_stm.services.sample_map import MapFrame
 from sitetune_stm.ui.background import run_in_thread
-from sitetune_stm.ui.widgets.number_input import CompactDoubleSpinBox
+from sitetune_stm.ui.widgets.experiment_settings import ExperimentSettings, number, xy_inputs
 from sitetune_stm.ui.widgets.sample_map import SampleMap, prepare_preview
 from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
-
-
-def _number(lo, hi, value, decimals, suffix):
-    field = QDoubleSpinBox()
-    field.setRange(lo, hi)
-    field.setDecimals(decimals)
-    field.setValue(value)
-    field.setSuffix(suffix)
-    return field
 
 
 def _button(label, action):
@@ -220,10 +210,13 @@ class CorralEvidence(QWidget):
         if recipe.get("pickup_pm"):
             depths = "、".join(f"{v:g}" for v in recipe["pickup_pm"])
             details.append(f"提取 {depths} pm")
-        if plan.get("region_match_policy") == REGION_MATCH_POLICY:
+        if "scan_settings" in plan:
+            settings = plan["scan_settings"]
+            details.append(f"局部 {settings['local_s']:g} s · 每批最多 {settings['max_frames']} 帧")
+            details.append("异常补清一次" if plan.get("auto_clean") else "异常补清关闭")
+        elif plan.get("region_match_policy") == REGION_MATCH_POLICY:
             details.append("边界确认达到 80% 可定位，新增重影须连续两帧确认"
-                           if plan.get("image_recovery_policy") == CORRAL_IMAGE_RECOVERY_POLICY else
-                           "边界确认达到 80% 继续；成像提示留档")
+                           if plan.get("image_recovery_policy") else "边界确认达到 80% 继续，成像提示留档")
         elif plan.get("post_block_recovery") == "clean-and-rescan-v1":
             details.append("未确认目标围栏时自动补清重扫")
         elif plan.get("recover_local_streaks") is True and plan.get("recover_double_tip") is True:
@@ -460,8 +453,9 @@ class CorralPage(QWidget):
         ("corral_run", "构筑进度"),
     )
 
-    def __init__(self, pose_page):
+    def __init__(self, pose_page, settings=None):
         super().__init__()
+        self.settings_dialog = settings or ExperimentSettings(self)
         self.pose_page = pose_page
         self.factory = self.store = self.models_root = self.load_scan = None
         self.checkpoint = self.overview = self.run_id = self.cancel = None
@@ -504,7 +498,7 @@ class CorralPage(QWidget):
         map_layout.setContentsMargins(0, 0, 0, 0)
         map_layout.addWidget(self._build_sample_map(), 1)
         self.scan_settings = self._build_scan()
-        self.scan_settings.setFixedWidth(288)
+        self.scan_settings.setFixedWidth(320)
         map_layout.addWidget(self.scan_settings)
         self.views.addWidget(self.map_view)
         self.label_view = QWidget()
@@ -533,9 +527,6 @@ class CorralPage(QWidget):
         run_layout.addWidget(self.evidence, 1)
         self.views.addWidget(self.run_view)
         layout.addWidget(self.plan_actions)
-        plan_size = self.plan_actions.sizePolicy()
-        plan_size.setRetainSizeWhenHidden(True)
-        self.plan_actions.setSizePolicy(plan_size)
 
         bar = QHBoxLayout()
         self.status = QLabel()
@@ -603,37 +594,21 @@ class CorralPage(QWidget):
     def _build_scan(self):
         page, controls = self._inspector()
         form = QFormLayout()
-        self.x = _number(-100000, 100000, 0, 2, " nm")
-        self.y = _number(-100000, 100000, 0, 2, " nm")
-        self.stability_tolerance = _number(0, 1_000_000, 5, 3, " px")
-        self.stability_tolerance.setKeyboardTracking(False)
-        self.stability_tolerance.setToolTip("用于初扫和操纵前相邻帧的整体漂移与局部形变检查；操纵后复扫按单图区域核对，不设累计位移上限。")
-        self.stability_tolerance.valueChanged.connect(self._invalidate_confirmation)
-        pair = QHBoxLayout()
-        for axis, field in (("X", self.x), ("Y", self.y)):
-            field.setAccessibleName(f"中心 {axis}")
-            field.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            pair.addWidget(field, 1)
-        form.addRow("中心 X/Y", pair)
-        form.addRow("允许位移", self.stability_tolerance)
-        form.setRowVisible(self.stability_tolerance, False)
+        self.x, self.y = xy_inputs(form, "中心", 0.)
+        form.addRow("范围 X/Y", QLabel("100 × 100 nm"))
         controls.addLayout(form)
-        self.scan_more = QPushButton("更多参数")
-        self.scan_more.setCheckable(True)
-        self.scan_more.toggled.connect(
-            lambda checked: (form.setRowVisible(self.stability_tolerance, checked),
-                             self.scan_more.setText("收起参数" if checked else "更多参数"))
-        )
+        self.scan_more = _button("扫描设置…", lambda: self.settings_dialog.show_for("scan"))
         controls.addWidget(self.scan_more)
-        self.scan_overview = _button("自动扫描", lambda: self._scan_overview())
+        self.scan_overview = _button("开始扫描", lambda: self._scan_overview())
         self.scan_overview.setProperty("role", "primary")
         self.scan_overview.setToolTip("先扫 100 × 100 nm 概览，自动识别组装区域，再实扫优先推荐的 20 × 20 nm 区域。")
-        controls.addWidget(self.scan_overview)
         self.overview_only = _button("仅扫概览", lambda: self._scan_overview(only_overview=True))
-        controls.addWidget(self.overview_only)
-        self.scan_direct = _button("直接扫 20×20 nm", self._scan_direct_source)
+        self.scan_direct = _button("直接扫 20 nm 格", self._scan_direct_source)
         self.scan_direct.setToolTip("按中心 X/Y 直接采集新的 20 nm 图，复用已有概览定位裸金；构筑中止后无需重扫概览。")
-        controls.addWidget(self.scan_direct)
+        actions = QHBoxLayout()
+        actions.addWidget(self.overview_only)
+        actions.addWidget(self.scan_direct)
+        controls.addLayout(actions)
         self.grid_numbers = QLabel()
         self.grid_numbers.setWordWrap(True)
         controls.addWidget(self.grid_numbers)
@@ -644,6 +619,7 @@ class CorralPage(QWidget):
         self.scan_source = _button("实扫所选 20 nm 格", self._scan_sources)
         controls.addWidget(self.scan_source)
         controls.addStretch()
+        controls.addWidget(self.scan_overview)
         self.scan_lines = {name: self._line(self.scan_canvas, color) for name, color in
                            (("candidate", "#75b4bc"), ("selected", "#ffd166"))}
         return page
@@ -671,35 +647,9 @@ class CorralPage(QWidget):
         layout.addLayout(row)
         layout.addWidget(self.plan_canvas, 1)
 
-        self.settings_dialog = QDialog(self)
-        self.settings_dialog.setWindowTitle("实验设置")
-        self.settings_dialog.resize(380, 220)
-        settings_layout = QVBoxLayout(self.settings_dialog)
-        form = QFormLayout()
-        self.hold = _number(0, 5, 0, 3, " s")
-        self.hold.setSingleStep(.01)
-        self.hold.setSpecialValueText("请设置")
-        self.hold.setToolTip("提取和裸金清针共用；从反馈确认关闭开始计时，Z 读回核对包含在这段时间内。")
-        form.addRow("关闭反馈后停留", self.hold)
-        self.retry_policy_text = QLabel("每颗最多 5 次。用完后换下一颗，从首档开始。")
-        self.retry_policy_text.setWordWrap(True)
-        form.addRow("目标重试", self.retry_policy_text)
-        recipe = CorralRecipe(hold_s=1.)
-        form.addRow("操纵工作点", QLabel(f"{recipe.bias_v * 1000:g} mV · {recipe.setpoint_pa:g} pA"))
-        self.recipe_text = QLabel()
-        self.recipe_text.setWordWrap(True)
-        form.addRow("提取深度", self.recipe_text)
-        form.addRow("裸金处理深度", QLabel(f"{recipe.clean_pm:g} pm"))
-        wait_text = QLabel(f"到位后至少 {CorralService.SETTLE_S:g} s；开反馈后 {CorralService.FEEDBACK_RECOVERY_WAIT_S:g} s。清针后等满再设 −400 pm。")
-        wait_text.setWordWrap(True)
-        form.addRow("提取与清针等待", wait_text)
-        recovery_text = QLabel("每批最多 5 帧。新增重影须连续两帧确认，明显扫线异常可直接补清。区域核对失败可再次补清。")
-        recovery_text.setWordWrap(True)
-        form.addRow("成像异常补清", recovery_text)
-        settings_layout.addLayout(form)
-        settings_layout.addStretch()
-        settings_layout.addWidget(_button("完成", self.settings_dialog.accept),
-                                  alignment=Qt.AlignmentFlag.AlignRight)
+        depths = "、".join(f"{v:g}" for v in PICKUP_DEPTHS_PM)
+        self.settings_dialog.pickup_note.setText(
+            f"提取沿用上方工作点和停留时间。深度依次为 {depths} pm，换目标后从首档开始。")
 
         self.plan_actions = QWidget()
         self.plan_actions.setProperty("surface", "inspector")
@@ -712,14 +662,8 @@ class CorralPage(QWidget):
         panel.addWidget(self.count)
         actions = QHBoxLayout()
         panel.addLayout(actions)
-        self.offset = CompactDoubleSpinBox()
-        self.offset.setRange(0, 5)
-        self.offset.setDecimals(3)
-        self.offset.setValue(.6)
-        self.offset.setSuffix(" nm")
-        self.offset.setSingleStep(.1)
+        self.offset = number(.6, " nm", 0, 5, step=.1)
         self.offset.setFixedWidth(108)
-        self.offset.setKeyboardTracking(False)
         self.offset.setAccessibleName("提取偏移")
         self.offset.setToolTip("从分子中心沿主轴向围栏内侧偏移。")
         actions.addWidget(QLabel("提取偏移"))
@@ -727,7 +671,7 @@ class CorralPage(QWidget):
         actions.addStretch(1)
         self.infer = _button("识别全部格", self._predict)
         actions.addWidget(self.infer)
-        self.settings_button = _button("实验设置…", self.settings_dialog.open)
+        self.settings_button = _button("实验设置…", lambda: self.settings_dialog.show_for("corral"))
         actions.addWidget(self.settings_button)
         self.confirm = QCheckBox("已核对配方")
         self.confirm.setToolTip("核对 Z 方向和本轮提取配方。裸金清针点由软件选取。")
@@ -743,9 +687,8 @@ class CorralPage(QWidget):
         self.landing_points.setZValue(15)
         self.plan_canvas.plot.addItem(self.landing_points, ignoreBounds=True)
         self.offset.valueChanged.connect(self._refresh_plan)
-        for field in (self.offset, self.hold):
-            field.valueChanged.connect(self._invalidate_confirmation)
-            field.valueChanged.connect(self._sync)
+        self.offset.valueChanged.connect(self._settings_changed)
+        self.settings_dialog.changed.connect(self._settings_changed)
         self.confirm.toggled.connect(self._sync)
         return page
 
@@ -828,10 +771,7 @@ class CorralPage(QWidget):
         self.run_id = None
         self.x.setValue(0.)
         self.y.setValue(0.)
-        self.hold.setValue(0)
         self.offset.setValue(.6)
-        self.stability_tolerance.setValue(5)
-        self.scan_more.setChecked(False)
         self._clear_live()
         if saved_overview is not None:
             recent = [scan for scan in self.sources.values()
@@ -860,6 +800,7 @@ class CorralPage(QWidget):
 
     def set_connected(self, connected):
         if self.connected and not connected:
+            self._invalidate_confirmation()
             self._clear_live()
         self.connected = connected
         self._sync()
@@ -924,6 +865,10 @@ class CorralPage(QWidget):
         self._refresh_plan()
         self._invalidate_confirmation()
 
+    def _settings_changed(self, *_):
+        self._invalidate_confirmation()
+        self._sync()
+
     def _invalidate_confirmation(self, *_):
         self.confirm.setChecked(False)
 
@@ -981,20 +926,22 @@ class CorralPage(QWidget):
         if not self.scan_overview.isEnabled():
             return
         center = self.x.value(), self.y.value()
-        tolerance, factory = self.stability_tolerance.value(), self.factory
         if not self._confirm_scan(
             f"中心 ({center[0]:g}, {center[1]:g}) nm · 100 × 100 nm",
             "只扫描概览。" if only_overview else "扫完概览后，自动实扫并打开优先推荐的 20 × 20 nm 格。",
         ):
             return
+        settings = self.settings_dialog.scan_settings()
+        imaging = self.settings_dialog.imaging()
+        factory = self.factory
         self._clear_live()
         self._render_map(fit=True, show_archive=False)
 
         def work(stop):
             service = factory(None)
-            service.tolerance_px = tolerance
+            service.scan_settings = settings
             overview = service.acquire_overview(
-                center, operator_confirmed=True, cancel_event=stop,
+                center, operator_confirmed=True, cancel_event=stop, imaging=imaging,
                 on_progress=self.progress.emit, on_preview=self._preview_scan)
             self.progress.emit("100 × 100 nm 概览已完成 · 正在识别分子组装区域")
             suggested = service.suggest_cells(overview)
@@ -1013,7 +960,12 @@ class CorralPage(QWidget):
         self._job(work, lambda count: self._scan_done(count, open_first=not only_overview))
 
     def _confirm_scan(self, detail, action):
-        text = f"{detail}\n{action}\n512 × 512 px · 每个视野 2–5 帧"
+        try:
+            summary = self.settings_dialog.scan_summary()
+        except ValueError as error:
+            QMessageBox.warning(self, "扫描设置", str(error))
+            return False
+        text = f"{detail}\n{action}\n512 × 512 px\n{summary}"
         answer = QMessageBox.question(
             self, "开始扫描", text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -1042,12 +994,13 @@ class CorralPage(QWidget):
         cells = tuple((key, cfg) for key, cfg in self.cells.items() if key in keys)
         if not self._confirm_scan(f"局部实扫 {len(cells)} 格 · 20 × 20 nm", "实扫当前选定的格子。"):
             return
-        tolerance, factory = self.stability_tolerance.value(), self.factory
+        settings, factory = self.settings_dialog.scan_settings(), self.factory
+        imaging = self.settings_dialog.imaging()
 
         def work(stop):
             service = factory(None)
-            service.tolerance_px = tolerance
-            self._acquire_cells(service, overview, cells, stop)
+            service.scan_settings = settings
+            self._acquire_cells(service, overview, cells, stop, imaging=imaging)
             return len(cells)
 
         self._job(work, self._scan_done)
@@ -1063,7 +1016,8 @@ class CorralPage(QWidget):
                 f"中心 ({center[0]:g}, {center[1]:g}) nm · 20 × 20 nm",
                 "直接采集局部图，复用已有 100 nm 概览及裸金区域。"):
             return
-        tolerance, factory = self.stability_tolerance.value(), self.factory
+        settings, factory = self.settings_dialog.scan_settings(), self.factory
+        imaging = self.settings_dialog.imaging()
         cells = self.cells if self.overview is overview else {}
         key = next((key for key, cfg in cells.items()
                     if abs(cfg.center_x_nm-center[0]) < .001 and abs(cfg.center_y_nm-center[1]) < .001), None)
@@ -1075,10 +1029,10 @@ class CorralPage(QWidget):
 
         def work(stop):
             service = factory(None)
-            service.tolerance_px = tolerance
+            service.scan_settings = settings
             # The shared acquisition validates overview ownership, coordinates,
             # containment and idle hardware state before issuing any scan.
-            return service.acquire_source(overview, center, operator_confirmed=True,
+            return service.acquire_source(overview, center, operator_confirmed=True, imaging=imaging,
                 cell_id=key, cancel_event=stop, on_progress=self.progress.emit,
                 on_preview=self._preview_scan)
 
@@ -1092,12 +1046,12 @@ class CorralPage(QWidget):
 
         self._job(work, ready)
 
-    def _acquire_cells(self, service, overview, cells, stop):
+    def _acquire_cells(self, service, overview, cells, stop, *, imaging=None):
         for index, (key, cfg) in enumerate(cells, 1):
             if stop.is_set():
                 raise CancelledError("扫描已停止")
             scan = service.acquire_source(
-                overview, (cfg.center_x_nm, cfg.center_y_nm), operator_confirmed=True, cell_id=key,
+                overview, (cfg.center_x_nm, cfg.center_y_nm), operator_confirmed=True, cell_id=key, imaging=imaging,
                 cancel_event=stop, on_preview=self._preview_scan,
                 on_progress=lambda text: self.progress.emit(f"局部格 {index}/{len(cells)} · {text}"))
             self.source_ready.emit(key, scan)
@@ -1572,8 +1526,10 @@ class CorralPage(QWidget):
         fields = tuple(self._planned_fields())
         overview = self.overview
         factory, checkpoint = self.factory, self.checkpoint
-        offset, tolerance = self.offset.value(), self.stability_tolerance.value()
-        recipe = CorralRecipe(hold_s=self.hold.value())
+        offset = self.offset.value()
+        settings = self.settings_dialog.scan_settings()
+        auto_clean = self.settings_dialog.auto_clean.isChecked()
+        recipe = CorralRecipe(**asdict(self.settings_dialog.recipe()))
         self._invalidate_confirmation()
         self.record_pinned = False
         self.run_id = None
@@ -1583,12 +1539,13 @@ class CorralPage(QWidget):
 
         def work(stop):
             service = factory(checkpoint)
-            service.tolerance_px = tolerance
+            service.scan_settings = settings
             completed = 0
             for index, (source, boundary) in enumerate(fields, 1):
                 if stop.is_set():
                     raise CancelledError("围栏任务已停止")
-                run_id = service.create_region_plan(overview, source, boundary, recipe, offset_nm=offset)
+                run_id = service.create_region_plan(overview, source, boundary, recipe,
+                                                     offset_nm=offset, auto_clean=auto_clean)
                 self.run_started.emit(run_id, source.id)
                 try:
                     state = service.run(
@@ -1659,8 +1616,10 @@ class CorralPage(QWidget):
             return "请在作业格内依次点选相连的边界分子，然后闭合边界。"
         if any(not self._can_execute(scan.id) for scan, _ in planned):
             return "请用本次连接实扫的作业格圈定边界。"
-        if self.hold.value() <= 0:
-            return "请在「实验设置」填写大于 0 的「关闭反馈后停留」。"
+        try:
+            self.settings_dialog.recipe()
+        except ValueError as error:
+            return f"实验设置 · {error}"
         for scan, _ in planned:
             sites = list(self._preview_sites(scan))
             if sites and all(point is None for _, point in sites):
@@ -1717,10 +1676,8 @@ class CorralPage(QWidget):
         self.evidence.locked = not idle
         self.evidence.ack.setEnabled(idle)
         self.evidence.set_annotation_enabled(annotation_available)
-        for field in (self.x, self.y, self.stability_tolerance, self.hold, self.offset):
+        for field in (self.x, self.y, self.offset):
             field.setEnabled(idle)
-        depths = "、".join(f"{v:g}" for v in PICKUP_DEPTHS_PM)
-        self.recipe_text.setText(f"{depths} pm")
         self.grid_numbers.setText(f"建议 {len(self.recommended_cells)} 格 · 已选 {len(self.selected_cells)} · 已扫 {len(self.live_sources)}"
                                   if located else "100 × 100 nm 概览 · 自动实扫首个建议格")
         self.grid_legend.setVisible(located)
