@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 import cv2
 import numpy as np
 
-from sitetune_stm.ai.double_tip import MAX_FRAME_BYTES, load_z, texture_features
+from sitetune_stm.ai.double_tip import MAX_FRAME_BYTES, load_z, model_input, texture_features
 
 
 def augment(z: np.ndarray, seed: int) -> Iterator[np.ndarray]:
@@ -72,7 +72,7 @@ def read_labels(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             labels.append(int(row["label"] == "bad"))
             if PurePosixPath(row["raw_file"]).stem != name:
                 raise ValueError(f"原始数据与标注图号不符，{name}")
-            z = load_z(read(row["raw_file"]), meta)
+            z = model_input(load_z(read(row["raw_file"]), meta))
             sample = [texture_features(z)]
             sample.extend(texture_features(frame) for frame in augment(z, 864395 + i))
             features.append(sample)

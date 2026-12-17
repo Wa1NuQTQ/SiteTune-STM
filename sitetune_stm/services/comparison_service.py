@@ -7,6 +7,7 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from sitetune_stm.ai.double_tip import DOUBLE_TIP_METHOD, bundled_double_tip, is_double_tip_field
 from sitetune_stm.ai.preprocessing import has_image_contrast
 from sitetune_stm.services.model_package import supports_dbpe_comparison
 from sitetune_stm.domain.annotation import BoundingBox
@@ -33,7 +34,6 @@ from sitetune_stm.science.image_change import (
 )
 from sitetune_stm.science.scan_stability import SEVERE_SCANLINE_FRACTION, scanline_artifact_mask
 from sitetune_stm.science.target_appearance import review_target_appearance, target_shape_agreement
-from sitetune_stm.science.tip_artifacts import MULTI_TIP_METHOD
 from sitetune_stm.services.scan_service import inspect_frame_quality
 
 
@@ -630,11 +630,17 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
     inspections = []
     for scan, image, valid in zip((before, after), (reference, moving), source_valid, strict=True):
         metadata = scan.preparation or {}
-        if (channel == ANALYSIS_CHANNEL and valid_masks is None and "frame_quality" in metadata
-                and metadata.get("tip_check_method") == MULTI_TIP_METHOD):
+        cached = channel == ANALYSIS_CHANNEL and valid_masks is None and "frame_quality" in metadata
+        if cached and is_double_tip_field(scan.config.size_x, scan.config.size_y):
+            cached = (metadata.get("tip_check_method") == DOUBLE_TIP_METHOD
+                      and (metadata.get("double_tip") or {}).get("model_sha256") == bundled_double_tip().sha256)
+        elif cached:
+            # Recheck old all-field decisions without carrying a ghost flag into a 7 nm comparison.
+            cached = "tip_check_method" in metadata and metadata["tip_check_method"] is None
+        if cached:
             inspections.append(metadata)
         else:
-            inspections.append(inspect_frame_quality(image, valid if valid_masks is not None else None))
+            inspections.append(inspect_frame_quality(image, scan.config, valid if valid_masks is not None else None))
     frame_quality = [inspection["frame_quality"] or {} for inspection in inspections]
     before_rescan, after_rescan = (quality.get("scanline_rescan") for quality in frame_quality)
     before_requires_rescan = before_rescan is not None
@@ -649,8 +655,16 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
             "retry_post_scan": after_requires_rescan and not before_requires_rescan,
         })
     for name, inspection in zip(("before", "after"), inspections, strict=True):
-        if "tip_replica_hint" in inspection:
-            evidence.setdefault("scan_quality", {})[f"{name}_tip_replica_hint"] = inspection["tip_replica_hint"]
+        if "double_tip" in inspection:
+            evidence.setdefault("scan_quality", {})[f"{name}_double_tip"] = inspection["double_tip"]
+    for index, quality in enumerate(frame_quality):
+        if quality.get("reason_code") in {"multi_tip", "invalid_tip_input"}:
+            evidence.setdefault("scan_quality", {}).update(
+                reason_code=quality["reason_code"], before_multi_tip=frame_quality[0].get("multi_tip"),
+                after_multi_tip=frame_quality[1].get("multi_tip"))
+            label = "施压前图" if index == 0 else "复扫图"
+            return _uncertain(evidence, f"{label}，{quality['reason']}",
+                              retry_post=index == 1 and not before_requires_rescan)
     # The scan gate already rejected a streak relative to the pre-action frame.
     # Do not let a model prediction on that image appear in the experiment history.
     for index, quality in enumerate(frame_quality):
@@ -692,19 +706,6 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
     # The exclusion is independent of the target position. The same
     # measured-pixel mask is used for target and background comparisons.
     source_valid = tuple(valid & ~lines for valid, lines in zip(source_valid, bad_lines, strict=True))
-    before_ghost, after_ghost = (
-        None if severe else quality.get("multi_tip")
-        for quality, severe in zip(frame_quality, (severe_before, severe_after), strict=True)
-    )
-    if before_ghost is not None or after_ghost is not None:
-        quality = evidence.setdefault("scan_quality", {})
-        quality.update(reason_code="multi_tip", before_multi_tip=before_ghost,
-                       after_multi_tip=after_ghost,
-                       retry_post_scan=not (before_ghost is not None or before_requires_rescan or severe_before))
-        label = "施压前图" if before_ghost is not None else "复扫图"
-        if (before_ghost or after_ghost).get("confidence") == "review":
-            return _uncertain(evidence, f"{label}疑似重影，前后图未确认新增副像")
-        return _uncertain(evidence, f"{label}存在高可信多针尖重影")
     return _PreparedFrames((reference, moving), leveled, source_valid, bad_lines,
                            (before_requires_rescan, after_requires_rescan),
                            (severe_before, severe_after), after_fraction)

@@ -13,28 +13,23 @@ from uuid import uuid4
 
 import numpy as np
 
+from sitetune_stm.ai.double_tip import DOUBLE_TIP_METHOD, MIN_ANALYSIS_SIDE, bundled_double_tip, is_double_tip_field
 from sitetune_stm.ai.preprocessing import has_image_contrast
 from sitetune_stm.data.repositories import ScanRepository
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAX_SCAN_FRAMES, Scan, ScanConfig, ScanRole, ScanSettings
 from sitetune_stm.domain.values import finite_float, integer_at_least
 from sitetune_stm.domain.workpoint import Workpoint, imaging_readback
-from sitetune_stm.science.corral_tip import (
-    CORRAL_LOCAL_REPLICA_METHOD, CORRAL_REFERENCE_TIP_THRESHOLDS, CORRAL_REPLICA_METHOD, CORRAL_STREAK_METHOD,
-    consistent_replica_offsets, corral_replica_evidence, corral_tip_evidence,
-)
+from sitetune_stm.science.corral_tip import corral_streak_evidence
 from sitetune_stm.science.scan_stability import compare_scan_stability
 from sitetune_stm.science.scanline_artifacts import scanline_rescan_evidence
 from sitetune_stm.science.scan_grid import GRID_SIDE_M, validate_grid_frame
 from sitetune_stm.science.survey import MAP_PIXELS, coarse_survey, survey_tiles
-from sitetune_stm.science.tip_artifacts import (
-    MIN_ANALYSIS_SIDE, MULTI_TIP_METHOD, multi_tip_evidence, tip_resolution_supported,
-)
 from sitetune_stm.device.controller import NanonisService
 from sitetune_stm.science.corral_region import REGION_MATCH_POLICY
 
 
 _logger = logging.getLogger(__name__)
-TIP_PROBLEM_LABELS = {"multi_tip": "连续两帧检出一致的新副像", "scanlines": "连续两帧检出异常扫线"}
+TIP_PROBLEM_LABELS = {"multi_tip": "连续两帧提示双针尖重影，建议清针"}
 
 
 def apply_imaging_workpoint(device, point: Workpoint | None, confirmed, stop, authorize=None, phase="scan"):
@@ -69,174 +64,75 @@ def _scan_workpoint_matches(readback: dict, reference: dict) -> bool:
 
 
 def validate_tip_scan_resolution(config: ScanConfig) -> None:
-    if not tip_resolution_supported((config.pixels_y, config.pixels_x)):
+    if not is_double_tip_field(config.size_x, config.size_y):
+        return
+    if min(config.pixels_y, config.pixels_x) < MIN_ANALYSIS_SIDE:
         raise ValueError(f"针尖质量检查的有效短边至少需要 {MIN_ANALYSIS_SIDE} 像素，请提高扫描分辨率")
+    bundled_double_tip()  # Fail before any scan when the installed weights are missing or invalid.
 
 
-def _multi_tip_quality(ghosts):
-    message = ("操纵前后对照检出局部重影" if ghosts.get("method") == CORRAL_LOCAL_REPLICA_METHOD
-               else "检测到高可信重影")
-    if ghosts.get("repeat_check_tiles"):
-        message = "发现局部副像，等待独立复扫核对"
-    elif ghosts.get("reference_scan_id"):
-        message = "复扫检出明显重影"
-    return {"state": "quality_error", "reason_code": "multi_tip",
-            "reason": message, "multi_tip": ghosts}
-
-
-def against_reference(reference: Scan, detector=corral_replica_evidence):
-    """Bind each post-contact check to the same pre-contact Z measurement."""
-    def inspect(frame):
-        evidence = detector(reference.channels[ANALYSIS_CHANNEL], frame.channels[ANALYSIS_CHANNEL])
-        return {**evidence, "reference_scan_id": reference.id} if evidence is not None else None
-    return inspect
-
-
-def inspect_frame_quality(image, valid=None, *, profile="default", coarse=False) -> dict:
-    """Keep nonblocking replica hints alongside the frame's rescan decision."""
-    if profile not in {"default", "corral"}:
-        raise ValueError("未知的扫描图像质量检查配置")
-    result = {"tip_check_method": MULTI_TIP_METHOD, "frame_quality": None,
+def inspect_frame_quality(image, config: ScanConfig, valid=None, *, coarse=False) -> dict:
+    """Check scan lines in every field and double tips only at the model's training scale."""
+    check_tip = is_double_tip_field(config.size_x, config.size_y)
+    result = {"tip_check_method": DOUBLE_TIP_METHOD if check_tip else None, "frame_quality": None,
               "tip_quality_profile": "common", "image_quality_source": "automatic"}
     if not has_image_contrast(image):
         result["frame_quality"] = {"state": "quality_error", "reason_code": "no_contrast",
                                    "reason": "Z 图像缺少对比度"}
         return result
+
+    if check_tip:
+        model = bundled_double_tip()
+        try:
+            score = model.score(image)
+        except ValueError as exc:
+            result["frame_quality"] = {"state": "quality_error", "reason_code": "invalid_tip_input",
+                                       "reason": f"无法判读针尖状态，{exc}"}
+            return result
+        prediction = {"model_sha256": model.sha256, "score": score, "cutoff": model.cutoff,
+                      "suspected": score > model.cutoff}
+        result["double_tip"] = prediction
+
+        if prediction["suspected"]:
+            reason = f"模型提示双针尖重影（得分 {score:.3f}，阈值 {model.cutoff:g}）"
+            result["frame_quality"] = {"state": "quality_error", "reason_code": "multi_tip",
+                                       "reason": reason, "multi_tip": prediction}
+
     scanlines = scanline_rescan_evidence(image, valid, check_dense_texture=not coarse)
     if scanlines is not None:
-        result["frame_quality"] = {"state": "quality_error", "reason_code": "scanline_rescan",
-                                   "reason": "发现异常扫线", "scanline_rescan": scanlines}
-        return result
-    ghosts = corral_tip_evidence(multi_tip_evidence(image, valid))
-    if ghosts is not None:
-        if ghosts["confidence"] == "strong":
-            result["frame_quality"] = _multi_tip_quality(ghosts)
-        elif ghosts.get("evidence_kind") in {"lattice_repeat", "periodic_cepstrum"}:
-            result["periodic_structure"] = ghosts
+        quality = result["frame_quality"]
+        if quality is None:
+            quality = {"state": "quality_error", "reason_code": "scanline_rescan", "reason": "发现异常扫线"}
         else:
-            result["tip_replica_hint"] = ghosts
+            quality["reason"] += "，同时发现异常扫线"
+        quality["scanline_rescan"] = scanlines
+        result["frame_quality"] = quality
     return result
 
 
-def _strong_tip_offsets(evidence):
-    if not evidence or evidence.get("confidence") != "strong":
-        return ()
-    primary = (evidence.get("dx_px"), evidence.get("dy_px"))
-
-    def valid(pair):
-        return (isinstance(pair, (list, tuple)) and len(pair) == 2
-                and all(isinstance(v, (int, float, np.integer, np.floating)) and math.isfinite(v) for v in pair)
-                and math.hypot(*pair) > 0)
-
-    if not valid(primary):
-        return ()
-    if evidence.get("method") == CORRAL_REPLICA_METHOD:
-        # Only the reference comparison publishes independently validated equivalent
-        # image offsets. Other detectors may publish unverified search candidates.
-        offsets = evidence.get("supported_image_offsets_px")
-        if isinstance(offsets, (list, tuple)):
-            verified = [tuple(pair) for pair in offsets if valid(pair)]
-            if primary in verified:
-                return verified
-    return (primary,)
-
-
-def _local_replica_pair(first, second):
-    if (first.get("method") != CORRAL_LOCAL_REPLICA_METHOD or second.get("method") != CORRAL_LOCAL_REPLICA_METHOD
-            or not first.get("reference_scan_id") or first["reference_scan_id"] != second.get("reference_scan_id")):
-        return None
-    for a in first.get("local_windows") or ():
-        for b in second.get("local_windows") or ():
-            if a["bounds_px"] != b["bounds_px"]:
-                continue
-            offsets = (a["dx_px"], a["dy_px"]), (b["dx_px"], b["dy_px"])
-            if not consistent_replica_offsets(*offsets):
-                continue
-            blocks_a, blocks_b = ({(item["row"], item["col"]) for item in window["block_evidence"]}
-                                  for window in (a, b))
-            common = blocks_a & blocks_b
-            if len(common) >= 3 and len({r for r, _ in common}) >= 2 and len({c for _, c in common}) >= 2:
-                return offsets
-    return None
-
-
-def matching_tip_offset_pair(first: dict | None, second: dict | None) -> tuple[tuple[float, float], tuple[float, float]] | None:
-    a, b = _strong_tip_offsets(first), _strong_tip_offsets(second)
-    if not a or not b:
-        return None
-    if CORRAL_LOCAL_REPLICA_METHOD in (first.get("method"), second.get("method")):
-        return _local_replica_pair(first, second)
-    for before in a:
-        for after in b:
-            if consistent_replica_offsets(before, after):
-                return before, after
-    return None
-
-
-def matching_tip_ghosts(first: dict | None, second: dict | None) -> bool:
-    return matching_tip_offset_pair(first, second) is not None
-
-
-def confirmed_tip_pair(first, second) -> bool:
-    """Matching single-frame peaks can also persist on a periodic surface."""
-    if (not first or not second or not first.get("reference_scan_id")
-            or first["reference_scan_id"] != second.get("reference_scan_id")
-            or first.get("method") not in (CORRAL_REPLICA_METHOD, CORRAL_LOCAL_REPLICA_METHOD)
-            or first.get("method") != second.get("method")):
-        return False
-    if matching_tip_ghosts(first, second):
-        return True
-    if first["method"] != CORRAL_REPLICA_METHOD:
-        return False
-    # A marginal full-field fit must recur in the same independent validation
-    # tiles. Two nearby correlation peaks, by themselves, are not enough.
-    if not all(item.get("original_confidence") == "strong" and item.get("repeat_check_tiles")
-               for item in (first, second)):
-        return False
-    limits = CORRAL_REFERENCE_TIP_THRESHOLDS
-    a, b = (set(map(tuple, item["repeat_check_tiles"])) for item in (first, second))
-    common = a & b
-    return (min(len(a), len(b)) >= limits["min_support_tiles"]
-            and 2 * len(common) >= max(len(a), len(b))
-            and min(len({tile[i] for tile in common}) for i in (0, 1)) >= limits["min_rows_and_columns"]
-            and consistent_replica_offsets((first["dx_px"], first["dy_px"]),
-                                           (second["dx_px"], second["dy_px"])))
-
-
-def _streak_region(evidence):
-    if (not isinstance(evidence, dict) or evidence.get("method") != CORRAL_STREAK_METHOD
-            or evidence.get("confidence") != "strong"
-            or not isinstance(evidence.get("reference_scan_id"), str) or not evidence["reference_scan_id"]):
-        return None
-    bounds = evidence.get("region_norm_xyxy")
-    if (not isinstance(bounds, (list, tuple)) or len(bounds) != 4
-            or not all(isinstance(v, (float, int, np.floating, np.integer))
-                       and not isinstance(v, bool) and 0 <= v <= 1 for v in bounds)):
-        return None
-    x0, y0, x1, y1 = bounds
-    return bounds if x0 < x1 and y0 < y1 else None
-
-
 def persistent_tip_problem(first: Scan, second: Scan) -> str | None:
-    """Only independent, adjacent measurements can authorize a cleaning request."""
+    """Two model positives must come from different raw frames in the same scan sequence."""
+    if not all(is_double_tip_field(s.config.size_x, s.config.size_y) for s in (first, second)):
+        return None
     p, q = first.preparation or {}, second.preparation or {}
     if (first.id == second.id or not p.get("sequence_id") or p["sequence_id"] != q.get("sequence_id")
             or type(p.get("frame_number")) is not int or q.get("frame_number") != p["frame_number"] + 1):
         return None
-    a, b = p.get("frame_quality") or {}, q.get("frame_quality") or {}
-    if not a or not b or np.array_equal(first.channels[ANALYSIS_CHANNEL], second.channels[ANALYSIS_CHANNEL],
-                                          equal_nan=True):
+    model = bundled_double_tip()
+    for scan, data in ((first, p), (second, q)):
+        quality = data.get("frame_quality") or {}
+        prediction = data.get("double_tip") or {}
+        score = prediction.get("score")
+        if (data.get("tip_check_method") != DOUBLE_TIP_METHOD or quality.get("reason_code") != "multi_tip"
+                or quality.get("multi_tip") != prediction or (scan.stability or {}).get("cancelled")
+                or prediction.get("model_sha256") != model.sha256 or prediction.get("cutoff") != model.cutoff
+                or prediction.get("suspected") is not True or type(score) not in (int, float)
+                or not math.isfinite(score) or score <= model.cutoff
+                or not np.isfinite(scan.channels[ANALYSIS_CHANNEL]).all()):
+            return None
+    if np.array_equal(first.channels[ANALYSIS_CHANNEL], second.channels[ANALYSIS_CHANNEL]):
         return None
-    if confirmed_tip_pair(a.get("multi_tip"), b.get("multi_tip")):
-        if a["multi_tip"]["reference_scan_id"] not in (first.id, second.id):
-            return "multi_tip"
-    if a.get("scanline_rescan") and b.get("scanline_rescan"):
-        return "scanlines"
-    x, y = a.get("corral_streaks"), b.get("corral_streaks")
-    if (_streak_region(x) and _streak_region(y) and x["reference_scan_id"] == y["reference_scan_id"]
-            and x["reference_scan_id"] not in (first.id, second.id)):
-        return "scanlines"
-    return None
+    return "multi_tip"
 
 
 class StableScanFailure(RuntimeError):
@@ -397,8 +293,7 @@ class ScanService:
         corral_review_frame: Callable[[int, Scan], bool] | None = None,
         max_frames: int = MAX_SCAN_FRAMES,
         check_tip_problems: bool = False,
-        replica_check: Callable[[Scan], dict | None] | None = None,
-        streak_check: Callable[[Scan], dict | None] | None = None,
+        streak_reference: Scan | None = None,
         on_preview: Callable[[int, ScanConfig, np.ndarray], None] | None = None,
     ) -> Scan:
         """All acquisitions share frame validation, drift and tip anomaly checks.
@@ -420,9 +315,7 @@ class ScanService:
             raise ValueError("单帧围栏复核仅用于已授权围栏任务的操纵后原区复扫")
         if post_review and (role is not ScanRole.POST or accept_stable_frame is not None):
             raise ValueError("逐帧复核仅用于 I–V 后图")
-        if replica_check is not None and role is not ScanRole.POST:
-            raise ValueError("参考图重影核对仅用于操纵后复扫")
-        if streak_check is not None and role is not ScanRole.POST:
+        if streak_reference is not None and role is not ScanRole.POST:
             raise ValueError("参考图扫线核对仅用于操纵后复扫")
         context = dict(grid_context or {})
         coordinate_id = getattr(self.nanonis_service, "corral_coordinate_id", None)
@@ -527,33 +420,20 @@ class ScanService:
                 image = scan.channels[ANALYSIS_CHANNEL]
                 valid = np.isfinite(image)
                 if valid.all():
-                    scan.preparation.update(inspect_frame_quality(image, coarse=coarse))
+                    scan.preparation.update(inspect_frame_quality(image, scan.config, coarse=coarse))
                 elif overview and valid.any():
                     # Preserve the measured array, assess partial overviews only on observed pixels.
                     masked = np.where(valid, image, np.median(image[valid]))
-                    scan.preparation.update(inspect_frame_quality(masked, valid, coarse=coarse))
+                    scan.preparation.update(inspect_frame_quality(masked, scan.config, valid, coarse=coarse))
                 else:
                     scan.preparation["frame_quality"] = {"state": "quality_error",
                         "reason_code": "invalid_pixels", "reason": "Z 图含无效像素"}
                 quality = scan.preparation["frame_quality"]
-                # A real second image can overlap a lattice peak. Always
-                # compare with the baseline, even for a single-frame hit.
-                suspect = quality is not None and quality.get("reason_code") == "multi_tip"
-                if replica_check is not None and (suspect or quality is None):
-                    ghosts = corral_tip_evidence(replica_check(scan))
-                    if ghosts and (ghosts["confidence"] == "strong" or ghosts.get("repeat_check_tiles")):
-                        quality = _multi_tip_quality(ghosts)
-                    elif suspect:
-                        # Keep the rescan request without authorizing a tip contact.
-                        quality = {**quality, "reason": "疑似重影，前后图未确认新增副像",
-                                   "multi_tip": {**quality["multi_tip"], "confidence": "review"}}
-                    elif ghosts is not None:
-                        scan.preparation["tip_replica_hint"] = ghosts
-                    scan.preparation["frame_quality"] = quality
-                if streak_check is not None and (quality is None or quality.get("reason_code") in
-                                                 {"multi_tip", "scanline_rescan"}):
-                    streaks = streak_check(scan)
-                    if _streak_region(streaks) is not None:
+                if streak_reference is not None and (
+                        quality is None or quality.get("reason_code") in {"multi_tip", "scanline_rescan"}):
+                    streaks = corral_streak_evidence(streak_reference.channels[ANALYSIS_CHANNEL], image)
+                    if streaks is not None:
+                        streaks["reference_scan_id"] = streak_reference.id
                         streak_label = ("大范围横向断带" if streaks.get("evidence_kind") == "widespread_scanline_disturbance"
                                         else "局部成片横向拖痕")
                         reason = f"操纵前后对照检出{streak_label}"
@@ -571,7 +451,7 @@ class ScanService:
                 elif corral_review:
                     evidence = {"state": "reviewable", "reason": "单帧达到围栏复核等级",
                                 "method": "corral-single-frame-review-v1",
-                                "review_confidence": "review" if scan.preparation.get("tip_replica_hint") else "clear"}
+                                "review_confidence": "clear"}
                 if previous is not None:
                     a, b = previous.config, scan.config
                     if (a.pixels_x != b.pixels_x or a.pixels_y != b.pixels_y
@@ -579,7 +459,7 @@ class ScanService:
                             or any(not math.isclose(getattr(a, key), getattr(b, key), rel_tol=1e-6, abs_tol=1e-12)
                                    for key in ("center_x", "center_y", "size_x", "size_y"))):
                         raise ValueError("稳定扫描视野或采样配置改变，不能比较相邻帧")
-                    replica = replica_check is not None and evidence.get("reason_code") == "multi_tip"
+                    replica = evidence.get("reason_code") == "multi_tip"
                     streaks = evidence.get("corral_streaks")
                     if (replica or streaks) and np.array_equal(
                             previous.channels[ANALYSIS_CHANNEL], scan.channels[ANALYSIS_CHANNEL]):
@@ -663,7 +543,7 @@ class ScanService:
                 detail = f" · 整体 {motion:.3f} px · 局部残差 {evidence['deformation_px']:.3f} px" if motion is not None else ""
                 on_progress(f"{label} {number}/{max_frames} · {last_reason}{detail}")
             problem = evidence.get("tip_problem")
-            if problem and not post_review and (check_tip_problems or replica_check is not None):
+            if problem and not post_review and check_tip_problems:
                 raise StableScanFailure(f"{TIP_PROBLEM_LABELS[problem]}，完整帧已留档", tuple(frames))
             if corral_review or baseline_region_review:
                 if adopted:

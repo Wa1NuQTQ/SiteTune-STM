@@ -7,7 +7,6 @@ import numpy as np
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QStackedWidget,
     QComboBox,
     QDoubleSpinBox,
@@ -396,13 +395,10 @@ class ManipulationPage(QWidget):
         self.iv_parameters = IVParameters()
         self.settings_dialog.add_page("iv", "I–V", self.iv_parameters)
         self.settings_dialog.add_page("workpoint", "工作点", self._build_workpoint_group())
-        self.tip_recovery_enabled = self.settings_dialog.auto_clean
-        self.tip_recovery_confirmed = QCheckBox("已核对清针配方")
-        self.tip_recovery_confirmed.setToolTip("仅授权本轮实验在连续图像异常时到未用裸金点清针一次。")
-        self.settings_dialog.changed.connect(self._settings_changed)
+        self.settings_dialog.changed.connect(self._update_enabled)
         self._configuration_inputs = (
             self.region_center_x, self.region_center_y, self.region_width, self.region_height,
-            self.center_offset, self.iv_tip_lift, self.target_category, self.tip_recovery_confirmed,
+            self.center_offset, self.iv_tip_lift, self.target_category,
             *(widget for pair in self._workpoint_inputs.values() for widget in pair),
         )
         self.start_button = QPushButton("开始操纵")
@@ -421,7 +417,6 @@ class ManipulationPage(QWidget):
         layout.addWidget(self.follow_live_button)
         layout.addWidget(self.plan_summary, 1)
         layout.addWidget(self.settings_button)
-        layout.addWidget(self.tip_recovery_confirmed)
         self.result_summary = QLabel()
         self.result_summary.hide()
         self.result_summary.setObjectName("automation_status")
@@ -440,26 +435,15 @@ class ManipulationPage(QWidget):
                 widget.textChanged.connect(self._update_enabled)
             elif isinstance(widget, QComboBox):
                 widget.currentIndexChanged.connect(self._update_enabled)
-            elif isinstance(widget, QCheckBox):
-                widget.toggled.connect(self._update_enabled)
         self.iv_parameters.changed.connect(self._update_enabled)
         self._update_enabled()
         return panel
-
-    def _settings_changed(self):
-        self.tip_recovery_confirmed.setChecked(False)
-        self._update_enabled()
 
     def _read_plan_parameters(self):
         config = self.read_iv_config()
         workpoints = self.read_workpoints()
         ExperimentService.validate_tip_lift_plan(workpoints, config)
-        recovery = None
-        if self.tip_recovery_enabled.isChecked():
-            recovery = self.settings_dialog.recipe()
-            if not self.tip_recovery_confirmed.isChecked():
-                raise ValueError("请核对裸金清针配方")
-        return config, workpoints, recovery
+        return config, workpoints
 
     def _build_region_group(self) -> QGroupBox:
         group = QGroupBox("扫描区域")
@@ -543,8 +527,6 @@ class ManipulationPage(QWidget):
         return result if result.configured else None
 
     def set_experiment_service(self, service: ExperimentService | None) -> None:
-        if self.experiment_service is not service:
-            self.tip_recovery_confirmed.setChecked(False)
         self.experiment_service = service
         if service is not None:
             self.set_bias_point_service(service.bias_points)
@@ -582,8 +564,6 @@ class ManipulationPage(QWidget):
 
     def set_connection_state(self, connected: bool) -> None:
         self._connected = bool(connected)
-        if not self._connected:
-            self.tip_recovery_confirmed.setChecked(False)
         if not self._connected and self._running:
             self._request_stop()
         self._update_enabled()
@@ -744,7 +724,6 @@ class ManipulationPage(QWidget):
         self.settings_button.setEnabled(editable)
         self.region_group.setVisible(not self._running)
         self.step_label.setVisible(self._running)
-        self.tip_recovery_confirmed.setVisible(not self._running and self.tip_recovery_enabled.isChecked())
         role = "danger" if self._running else "primary"
         if self.start_button.property("role") != role:
             self.start_button.setProperty("role", role)
@@ -979,10 +958,9 @@ class ManipulationPage(QWidget):
             region = self.read_region_config()
             category = self.target_category.currentText() or "分子"
             offset_nm = self.current_offset_nm
-            iv_config, workpoints, tip_recovery = self._read_plan_parameters()
+            iv_config, workpoints = self._read_plan_parameters()
             settings = self.settings_dialog.scan_settings()
             settings.validate_timeout(self.experiment_service.nanonis_service.connection.scan_timeout_ms)
-            gold = self.experiment_service.scan_service.covering_overview(region) if tip_recovery else None
             self._store_point_settings()
         except Exception as error:
             self._set_error(f"未启动 · 参数无效：{error}")
@@ -997,7 +975,6 @@ class ManipulationPage(QWidget):
         self._review_batch_id = None
         self.review_button.hide()
         self._running = True
-        self.tip_recovery_confirmed.setChecked(False)
         self._stop_requested = False
         self.device_busy_changed.emit(True)
         self._last_progress = ""
@@ -1012,8 +989,7 @@ class ManipulationPage(QWidget):
         _logger.info("启动区域自动操纵：类别=%s；区域=%s；I–V=%s；工作点=%s",
                      category, region, iv_config, workpoints)
 
-        authorization = MapRunAuthorization((), iv_config, workpoints, tip_recovery, settings,
-            overview=region, gold_overview=(gold.id, gold.config) if gold else None)
+        authorization = MapRunAuthorization((), iv_config, workpoints, None, settings, overview=region)
 
         def confirm_operation(action: str, payload: dict) -> bool:
             # Permission belongs only to this explicit Start. A cancelled,
@@ -1035,7 +1011,7 @@ class ManipulationPage(QWidget):
                 raise ExperimentCancelled("本轮区域实验已停止")
             return experiment_service.run_region_experiment(
                 region, category, iv_config, offset_nm=offset_nm, operator_confirmed=True,
-                workpoints=workpoints, scan_settings=settings, tip_recovery=tip_recovery,
+                workpoints=workpoints, scan_settings=settings,
                 confirm_operation=confirm_operation, cells_ready=authorization.install_frames,
                 cell_started=authorization.select_cell, stage_ready=stage_ready,
                 progress=lambda progress: stage_ready("progress", progress),

@@ -31,9 +31,9 @@ from sitetune_stm.science.corral_scan_center import (
 from sitetune_stm.science.corral_region import (
     CORRAL_COMPLETION_POLICY, REGION_MATCH_POLICY, MIN_BOUNDARY_FRACTION, CorralRegionUnresolved,
 )
-from sitetune_stm.science.corral_tip import CORRAL_TIP_REVIEW_PROFILE, corral_streak_evidence
+from sitetune_stm.ai.double_tip import DOUBLE_TIP_METHOD, bundled_double_tip
 from sitetune_stm.services.scan_service import (
-    StableScanFailure, against_reference, apply_imaging_workpoint, TIP_PROBLEM_LABELS,
+    StableScanFailure, apply_imaging_workpoint, TIP_PROBLEM_LABELS,
 )
 
 
@@ -207,7 +207,7 @@ class CorralService:
         self._detected_molecules = ()
 
     def _capture(self, config, context, *, confirmed, stop, progress, role=ScanRole.PREPARATION,
-                 reference=None, on_frame=None, accept=None, on_preview=None, replica_check=None, streak_check=None):
+                 reference=None, on_frame=None, accept=None, on_preview=None, streak_reference=None):
         def before_frame(_):
             _cancelled(stop)
             if not self.device.corral_coordinate_id or context["coordinate_id"] != self.device.corral_coordinate_id:
@@ -228,7 +228,7 @@ class CorralService:
             accept_stable_frame=None if post_review else accept,
             corral_review_frame=accept if post_review else None,
             on_preview=on_preview,
-            replica_check=replica_check, streak_check=streak_check)
+            streak_reference=streak_reference)
 
     def acquire_overview(self, center_nm, *, operator_confirmed, cancel_event=None,
                          on_progress=None, on_preview=None, imaging=None):
@@ -298,13 +298,15 @@ class CorralService:
             pixel_to_stm(PixelPoint(*xy), source.config)
         _, _, occupants = self.geometry.inspect_region(source, source, outline,
             tolerance_px=self.scan_settings.tolerance_px, boundary_molecules=boundary)
+        tip_model = bundled_double_tip()
         return self.store.create({"mode": "clear_region", "overview_id": overview.id, "source_id": source.id,
             "coordinate_id": overview.grid_context["coordinate_id"], "recipe": asdict(recipe),
             "outline": [list(p) for p in outline], "boundary_molecules": [asdict(m) for m in boundary],
             "auto_clean": auto_clean is True, "offset_nm": float(offset_nm),
             "scan_settings": asdict(self.scan_settings),
-            "replica_confirmation": "two-independent-rescans-v1",
-            "post_scan_policy": "single-reviewable-region-v1", "tip_review_profile": CORRAL_TIP_REVIEW_PROFILE,
+            "replica_confirmation": "two-consecutive-model-positives-v1",
+            "post_scan_policy": "single-reviewable-region-v1", "tip_review_profile": DOUBLE_TIP_METHOD,
+            "tip_model_sha256": tip_model.sha256, "tip_cutoff": tip_model.cutoff,
             "contact_sequence": "feedback-off-hold-delayed-reset-v2",
             "clean_tip_lift_wait_s": self.contact.CLEAN_TIP_LIFT_WAIT_S,
             "clean_site_policy": CLEAN_SITE_POLICY, "clean_site_spacing_m": SITE_SPACING_M,
@@ -333,6 +335,10 @@ class CorralService:
         plan = self.store.get(run_id)["plan"]
         if plan.get("mode") != "clear_region":
             raise ValueError("旧计划只供查看，请选择闭合的边界分子并重新规划。")
+        auto_clean = plan.get("auto_clean") is True
+        if auto_clean and (plan.get("tip_review_profile") != DOUBLE_TIP_METHOD
+                           or plan.get("tip_model_sha256") != bundled_double_tip().sha256):
+            raise ValueError("自动补清判据已更新，请核对清针设置并重新生成围栏计划。")
         lookup = self.scans.repository.get
         overview, source = lookup(plan["overview_id"]), lookup(plan["source_id"])
         if overview is None or source is None:
@@ -353,7 +359,6 @@ class CorralService:
             raise ValueError("请按当前扫描和清针设置重新生成计划。旧计划可在记录中查看。")
         self.scan_settings = ScanSettings(**plan["scan_settings"])
         self.scan_settings.validate_timeout(self.device.connection.scan_timeout_ms)
-        auto_clean = plan.get("auto_clean") is True
         recenter_policy = plan.get("scan_center_policy")
         if recenter_policy not in (None, CORRAL_RECENTER_POLICY):
             raise ValueError("围栏回中策略版本无法识别，请重新规划")
@@ -385,7 +390,7 @@ class CorralService:
             if on_progress:
                 on_progress(message)
 
-        def scan(stage, accept=None, *, replica_check=None, streak_check=None, reference_scan_id):
+        def scan(stage, accept=None, *, streak_reference=None, reference_scan_id):
             ctx = {**source.grid_context, "corral_stage": stage, "corral_run_id": run_id,
                    "corral_reference_scan_id": reference_scan_id,
                    "corral_reference_policy": "pre-action-frame-v1"}
@@ -400,12 +405,12 @@ class CorralService:
                 message = f"{'原区复扫' if stage == 'verification' else '操作前扫描'} · {number} 帧"
                 if stability.get("quality_gate_overridden_by_region"):
                     message += " · 周期位移有歧义，已按围栏边界核对"
+                elif stability.get("reason_code") == "multi_tip":
+                    message += f" · {stability['reason']}，此帧不用于判断"
                 elif stability.get("corral_streaks"):
                     label = ("大范围横向断带" if stability["corral_streaks"].get("evidence_kind") == "widespread_scanline_disturbance"
                              else "局部成片横向拖痕")
                     message += f" · 检出{label}，此帧不用于判断"
-                elif stability.get("reason_code") == "multi_tip":
-                    message += f" · {stability['reason']}，此帧不用于判断"
                 record(stage, message, scan_id=frame.id, stable=stability.get("state") == "stable",
                        adopted=stability.get("adopted", False), review_accepted=stability.get("review_accepted"),
                        before_scan_id=reference_scan_id)
@@ -413,7 +418,7 @@ class CorralService:
             return self._capture(active_scan_config, ctx,
                 confirmed=True, stop=stop, progress=on_progress,
                 reference=source.workpoint, role=ScanRole.POST if stage == "verification" else ScanRole.PREPARATION,
-                on_frame=report_frame, accept=accept, replica_check=replica_check, streak_check=streak_check)
+                on_frame=report_frame, accept=accept, streak_reference=streak_reference)
 
         def clean(xy, image, *, purpose="after_pickup"):
             nonlocal in_contact, clean_depth_confirmed
@@ -652,8 +657,7 @@ class CorralService:
                 after_contact = stage == "verification"
                 try:
                     frame = scan(stage, check,
-                        replica_check=against_reference(previous) if after_contact else None,
-                        streak_check=against_reference(previous, corral_streak_evidence) if after_contact else None,
+                        streak_reference=previous if after_contact else None,
                         reference_scan_id=previous.id)
                     if adopted is None:
                         raise StableScanFailure(last_reason, (frame,))

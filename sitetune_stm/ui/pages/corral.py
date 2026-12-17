@@ -213,6 +213,8 @@ class CorralEvidence(QWidget):
         if "scan_settings" in plan:
             settings = plan["scan_settings"]
             details.append(f"局部 {settings['local_s']:g} s · 每批最多 {settings['max_frames']} 帧")
+            if "tip_model_sha256" in plan:
+                details.append("20 nm 重影检测 · 连续两帧确认")
             details.append("异常补清一次" if plan.get("auto_clean") else "异常补清关闭")
         elif plan.get("region_match_policy") == REGION_MATCH_POLICY:
             details.append("边界确认达到 80% 可定位，新增重影须连续两帧确认"

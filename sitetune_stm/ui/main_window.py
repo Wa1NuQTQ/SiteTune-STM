@@ -309,7 +309,6 @@ class MainWindow(QMainWindow):
                 self.mode_combo.setCurrentIndex(self._mode_index)
             return
         # A reviewed recipe is authorized only from the mode that displayed it.
-        self.manipulation_page.tip_recovery_confirmed.setChecked(False)
         self.corral_page.confirm.setChecked(False)
         self._mode_location[self._mode_index] = (self.pages.currentWidget(), self._expanded)
         self._mode_index = mode

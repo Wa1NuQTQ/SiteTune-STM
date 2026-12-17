@@ -1,13 +1,16 @@
-"""围栏重影离线识别。只处理 20 nm、512 × 512 的 DBPE Z 通道，输出分数和判断。"""
+"""使用内置纹理与频谱模型识别 20 × 20 nm STM 高度图中的双针尖重影。"""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
+import math
 import zipfile
 from collections.abc import Iterator
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 import cv2
@@ -16,13 +19,31 @@ import numpy as np
 from sitetune_stm.science.leveling import subtract_plane
 
 DEFAULT_WEIGHTS = Path(__file__).resolve().parents[2] / "assets" / "double_tip.npz"
+DOUBLE_TIP_METHOD = "dbpe-texture-fft-ridge-v1"
 MAX_FRAME_BYTES = 48 * 1024 * 1024
+MIN_ANALYSIS_SIDE = 96
+
+
+def is_double_tip_field(size_x_m: float, size_y_m: float) -> bool:
+    """Only the physical field of view used for training, allowing for device readback rounding."""
+    return all(math.isclose(side, 20e-9, rel_tol=0, abs_tol=0.01e-9) for side in (size_x_m, size_y_m))
+
+
+def model_input(z: np.ndarray) -> np.ndarray:
+    """Only resample the model input. Line checks and positioning use the native image."""
+    z = np.asarray(z)
+    if (z.ndim != 2 or min(z.shape) < MIN_ANALYSIS_SIDE
+            or z.dtype.kind != "f" or not np.isfinite(z).all()):
+        raise ValueError(f"需要短边至少 {MIN_ANALYSIS_SIDE} 像素的有效浮点 Z 图")
+    if z.shape == (512, 512):
+        return z
+    method = cv2.INTER_AREA if max(z.shape) > 512 else cv2.INTER_LINEAR
+    return cv2.resize(z.astype(np.float32, copy=False), (512, 512), interpolation=method)
 
 
 def texture_features(z: np.ndarray) -> np.ndarray:
     """从原始 Z 高度图提取 131 个空间统计量和 104 个径向频谱统计量。"""
-    if z.shape != (512, 512) or z.dtype.kind != "f" or not np.isfinite(z).all():
-        raise ValueError("需要 512 × 512 的有效浮点 Z 图")
+    z = model_input(z)
     corrected = subtract_plane(z).astype("f")
     low, high = np.percentile(corrected, (1, 99))
     if not np.isfinite(corrected).all() or high <= low:
@@ -66,10 +87,12 @@ def texture_features(z: np.ndarray) -> np.ndarray:
 
 
 class DoubleTipModel:
-    """离线判读 20 nm DBPE 原图。岭回归得分超过模型阈值时提示重影。"""
+    """DBPE classifier for 20 × 20 nm Z scans."""
 
     def __init__(self, path: Path = DEFAULT_WEIGHTS):
-        with np.load(path, allow_pickle=False) as data:
+        weights = Path(path).read_bytes()
+        self.sha256 = hashlib.sha256(weights).hexdigest()
+        with np.load(io.BytesIO(weights), allow_pickle=False) as data:
             self.center = data["center"]
             self.spread = data["spread"]
             self.weight = data["weight"]
@@ -78,20 +101,31 @@ class DoubleTipModel:
         if any(a.shape != (235,) for a in (self.center, self.spread, self.weight)):
             raise ValueError("纹理模型特征维数不符")
         params = np.r_[self.center, self.spread, self.weight, self.bias, self.cutoff]
-        if not np.isfinite(params).all() or np.any(self.spread <= 0):
+        if not np.isfinite(params).all() or np.any(self.spread <= 0) or not 0 < self.cutoff < 1:
             raise ValueError("纹理权重或标准化参数无效")
 
     def score(self, z: np.ndarray) -> float:
         values = np.clip((texture_features(z) - self.center) / self.spread, -6, 6)
-        return float(values @ self.weight + self.bias)
+        score = float(values @ self.weight + self.bias)
+        if not np.isfinite(score):
+            raise ValueError("双针尖模型得分无效")
+        return score
+
+
+@cache
+def bundled_double_tip() -> DoubleTipModel:
+    """Keep weights fixed for the process. A load failure is not a device fault."""
+    try:
+        return DoubleTipModel(DEFAULT_WEIGHTS)
+    except (OSError, EOFError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"无法加载双针尖模型 {DEFAULT_WEIGHTS.name}，请检查权重文件。{exc}") from exc
 
 
 def load_z(raw: bytes, metadata: bytes | None, assume_20nm: bool = False) -> np.ndarray:
     if metadata is not None:
         cfg = json.loads(metadata.decode("utf-8-sig"))["config"]
-        for key in ("size_x", "size_y"):
-            if not np.isclose(float(cfg[key]) * 1.e9, 20, atol=.01, rtol=0):
-                raise ValueError("该模型仅验证过 20 nm × 20 nm 的扫描")
+        if not is_double_tip_field(float(cfg["size_x"]), float(cfg["size_y"])):
+            raise ValueError("仅对 20 × 20 nm 的扫描判读双针尖重影")
     elif not assume_20nm:
         raise ValueError("缺少同名 JSON，确认视野为 20 nm 后可用 --assume-20nm")
     stream = io.BytesIO(raw)

@@ -43,7 +43,6 @@ from sitetune_stm.domain.iv_sweep import (
 )
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan, ScanConfig, ScanRole, ScanSettings
 from sitetune_stm.domain.tip_recovery import CleanRecipe
-from sitetune_stm.science.corral_tip import corral_streak_evidence
 from sitetune_stm.domain.values import finite_float, integer_at_least
 from sitetune_stm.domain.workpoint import ManipulationWorkpoints, Workpoint
 from sitetune_stm.services.comparison_service import ComparisonService
@@ -52,7 +51,7 @@ from sitetune_stm.device.controller import NanonisService
 from sitetune_stm.device.spectroscopy import validate_native_settings
 from sitetune_stm.services.iv_sweep_service import IVSweepService
 from sitetune_stm.services.scan_service import (
-    ScanService, StableScanFailure, against_reference, apply_imaging_workpoint,
+    ScanService, StableScanFailure, apply_imaging_workpoint,
     TIP_PROBLEM_LABELS, validate_tip_scan_resolution,
 )
 from sitetune_stm.services.tip_recovery_service import TipRecoveryService
@@ -1309,11 +1308,10 @@ class ExperimentService:
                 config, settings.tolerance_px, role=role, before_frame=before_frame,
                 frame_duration_s=frame_duration_s, max_frames=settings.max_frames,
                 check_tip_problems=role is ScanRole.APPLICATION,
-                streak_check=against_reference(reference, corral_streak_evidence) if reference else None,
+                streak_reference=reference,
                 on_frame=on_frame, on_preview=on_preview if stage_ready else None,
                 on_progress=lambda detail: self._notify(progress, stage, detail),
-                review_post_frame=review_post_frame,
-                replica_check=against_reference(reference) if reference else None, **kwargs)
+                review_post_frame=review_post_frame, **kwargs)
         except CancelledError as error:
             raise ExperimentCancelled(str(error)) from error
 

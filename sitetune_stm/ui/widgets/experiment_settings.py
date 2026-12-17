@@ -102,8 +102,8 @@ class ExperimentSettings(QDialog):
 
         cleaning = QWidget()
         form = QFormLayout(cleaning)
-        self.auto_clean = QCheckBox("持续成像异常时自动清针")
-        self.auto_clean.setToolTip("实验中连续两帧确认新增重影或异常扫线时，最多补清一次。")
+        self.auto_clean = QCheckBox("20 nm 格连续两帧检出重影时自动清针")
+        self.auto_clean.setToolTip("仅检查 20 × 20 nm 扫描。每轮最多自动补清一次。")
         form.addRow(self.auto_clean)
         self.clean_bias = number(-.5, " V", -100, 100, decimals=6, step=.05)
         self.clean_current = number(100, " pA", -1e6, 1e6, step=10)
@@ -115,8 +115,7 @@ class ExperimentSettings(QDialog):
         form.addRow("反馈电流", self.clean_current)
         form.addRow("清针深度", self.clean_depth)
         form.addRow("关闭反馈后停留", self.hold)
-        self.clean_note = _note("")
-        form.addRow(self.clean_note)
+        form.addRow(_note("每次提取后都会清针，开关只控制重影补清。"))
         self.pickup_note = _note("")
         form.addRow(self.pickup_note)
         self.add_page("clean", "裸金清针", cleaning)
@@ -144,15 +143,11 @@ class ExperimentSettings(QDialog):
         self._pages[key] = self.tabs.addTab(scroll, title)
 
     def show_for(self, mode):
-        views = {"scan": ("scan",), "iv": ("scan", "clean", "iv", "workpoint"),
+        views = {"scan": ("scan",), "iv": ("scan", "iv", "workpoint"),
                  "corral": ("scan", "clean")}
         self.resize(500, {"scan": 350, "corral": 440, "iv": 560}[mode])
         self.pickup_note.setVisible(mode == "corral")
         self.setWindowTitle({"scan": "扫描设置", "iv": "I–V 实验设置", "corral": "量子围栏设置"}[mode])
-        self.clean_note.setText(
-            "与 I–V 共用清针参数。每次提取后都会清针，开关只控制异常补清。"
-            if mode == "corral" else
-            "与围栏共用清针参数。每轮最多补清一次，清针后重新扫图，不重复施压。")
         with QSignalBlocker(self.tabs):
             for key, index in self._pages.items():
                 self.tabs.setTabVisible(index, key in views[mode])
