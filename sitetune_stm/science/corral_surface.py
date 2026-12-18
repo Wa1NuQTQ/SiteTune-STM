@@ -51,6 +51,9 @@ class CorralCleanSites:
         self._region_areas_m2 = np.bincount(regions.ravel()) * dx * dy
         clearance = ndimage.distance_transform_edt(bare, sampling=(dy, dx))
         rows, cols = np.nonzero(clearance >= SITE_CLEARANCE_M)
+        self._overview_clearance = clearance
+        self._candidate_pixels = rows, cols
+        self._pixel_size_m = dy, dx
         self.x, self.y = x[cols], y[rows]
         self.clearance = clearance[rows, cols]
         self._regions = regions[rows, cols]
@@ -65,11 +68,21 @@ class CorralCleanSites:
     def _exclude_near(self, xy):
         np.minimum(self.separation, np.hypot(self.x - xy[0], self.y - xy[1]), out=self.separation)
 
-    def exclude_scan_field(self, config):
-        """Keep newly centred scan fields away from subsequent clean-tip sites."""
+    def exclude_scan_field(self, config, *, sample_shift_m=None):
+        """Protect the new field and recheck bare gold against apparent sample motion."""
         dx = np.maximum(np.abs(self.x-config.center_x)-config.size_x/2, 0.)
         dy = np.maximum(np.abs(self.y-config.center_y)-config.size_y/2, 0.)
         np.minimum(self._field_clearance, np.hypot(dx, dy), out=self._field_clearance)
+        if sample_shift_m is not None:
+            # A local shift may not apply to the entire overview. Keep only sites
+            # that qualify both with and without that translation. Never move a site.
+            shift_x, shift_y = sample_shift_m
+            rows, cols = self._candidate_pixels
+            pitch_y, pitch_x = self._pixel_size_m
+            projected = ndimage.map_coordinates(
+                self._overview_clearance, (rows-shift_y/pitch_y, cols-shift_x/pitch_x),
+                order=1, mode="constant", cval=0.)
+            np.minimum(self._field_clearance, projected, out=self._field_clearance)
 
     @property
     def current_spacing_m(self):
@@ -79,7 +92,7 @@ class CorralCleanSites:
         """Exhaust all regions at each spacing before using the next smaller one."""
         while True:
             available = np.flatnonzero((self.separation >= self.current_spacing_m)
-                                      & (getattr(self, "_field_clearance", np.inf) >= SITE_CLEARANCE_M))
+                                      & (self._field_clearance >= SITE_CLEARANCE_M))
             if available.size:
                 break
             if self._spacing_index == len(SITE_SPACING_STEPS_M)-1:

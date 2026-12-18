@@ -391,6 +391,7 @@ class ScanService:
                 "max_frames": max_frames, "scan_direction": direction, "frame_duration_s": frame_duration_s,
                 "frame_ids": list(frame_ids)}
             adopted = False
+            localized = False
             quality_error = False
             evidence = {"state": "reference", "reason": "首帧，等待下一帧比较"}
             try:
@@ -504,6 +505,10 @@ class ScanService:
                                       "adopted": False, **evidence}
                     callback = corral_review_frame if corral_review else accept_stable_frame
                     adopted = bool(callback(number, scan))
+                    # A locator ends this batch, but is never a usable control frame.
+                    localized = adopted and (scan.preparation.get("corral_recenter") or {}).get("stage") == "localization_only"
+                    if localized:
+                        adopted = False
                     if adopted and baseline_region_review and evidence.get("state") != "stable":
                         evidence = {**evidence, "stability_warning": dict(evidence),
                                     "quality_gate_overridden_by_region": True}
@@ -511,6 +516,8 @@ class ScanService:
                                 "state": "reviewed" if adopted else evidence["state"],
                                 "reason": ("目标围栏边界与区域核对通过，按识别结果继续" if adopted else
                                            "目标围栏尚未确认，继续补扫")}
+                    if localized:
+                        evidence.update(state="localized", reason="仅定位原围栏，需调整扫描中心后复扫")
                 last_reason = evidence["reason"]
             except Exception as error:
                 adopted = False
@@ -546,7 +553,7 @@ class ScanService:
             if problem and not post_review and check_tip_problems:
                 raise StableScanFailure(f"{TIP_PROBLEM_LABELS[problem]}，完整帧已留档", tuple(frames))
             if corral_review or baseline_region_review:
-                if adopted:
+                if adopted or localized:
                     return scan
             elif review_post_frame is not None:
                 if review_post_frame(number, scan):

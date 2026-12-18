@@ -230,7 +230,7 @@ class CorralEvidence(QWidget):
         if plan.get("completion_policy") == CORRAL_COMPLETION_POLICY:
             details.append("任一复扫图确认全部边界且圈内为空即成功停止")
         if plan.get("scan_center_policy") == CORRAL_RECENTER_POLICY:
-            details.append("清针后自动回到规划位置")
+            details.append("偏移时在概览内回中复扫")
         self.recipe.setText("　".join(details))
         self.recipe.setVisible(bool(details))
         prior = events[:index + 1] if index is not None else ()
@@ -301,7 +301,9 @@ class CorralEvidence(QWidget):
         caption = {"baseline": "操作前观测", "verification": "提取后复扫"}.get(stage, "原组装区复扫")
         self.after_title.setText(caption if region_mode else "原组装区复扫")
         if event.get("stage") == "recenter":
-            self.after_title.setText("回中后复扫" if event.get("decision") == "center_verified" else "回中前定位图")
+            titles = {"center_verified": "回中复扫 · 已核对", "center_unconfirmed": "回中复扫 · 未确认",
+                      "center_requested": "回中前 · 黄线为预计位置"}
+            self.after_title.setText(titles.get(event.get("decision"), "原组装区复扫"))
         source = plan.get("source_id")
         active = event.get("target") if event.get("stage") not in {"pattern", "operator_checked"} else None
         pickup = next((e for e in reversed(prior) if e.get("stage") == "pickup" and
@@ -353,6 +355,22 @@ class CorralEvidence(QWidget):
                     centers.setData(x=points[:, 0], y=points[:, 1])
         if region_mode:
             tip = "绿线为保留的分子边界，橙点为本帧识别到的圈内分子。"
+            if (shown_after and event.get("decision") == "center_requested"
+                    and event.get("target_outline_px") and event.get("offset_px")):
+                # The locator may show only part of the predicted ring. Never
+                # imply the whole wall or any pickups were verified on it.
+                for layer in self.region_layers[1]:
+                    layer.clear()
+                ring = np.rint(np.asarray(event["target_outline_px"]) + event["offset_px"]).astype(int)
+                height, width = self.images[1].image.shape
+                visible = []
+                for a, b in zip(ring, np.roll(ring, -1, axis=0)):
+                    ok, start, end = cv2.clipLine((0, 0, width, height), tuple(a), tuple(b))
+                    if ok:
+                        visible.extend((start, end))
+                if visible:
+                    self._rescan_target.setData(np.asarray(visible), connect="pairs")
+                tip = "黄线为原围栏的预计位置，调整中心后需重新扫描。"
             self.before_view.setToolTip(tip)
             for canvas in self.images:
                 canvas.setToolTip(tip)
@@ -362,7 +380,7 @@ class CorralEvidence(QWidget):
             corners = np.asarray(evidence.get("target_corners_after_px"), dtype=float)
             if corners.shape == (4, 2) and np.isfinite(corners).all():
                 ring = np.vstack((corners, corners[0]))
-                self._rescan_target.setData(ring[:, 0], ring[:, 1])
+                self._rescan_target.setData(ring[:, 0], ring[:, 1], connect="all")
 
     def _show_plan_targets(self, plan, scan_id, active, pickup):
         """Draw saved plan positions; use only evidence belonging to the displayed frame."""

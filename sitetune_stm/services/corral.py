@@ -6,6 +6,8 @@ import math
 from threading import Event
 from uuid import uuid4
 
+import numpy as np
+
 from sitetune_stm.domain.experiment import PixelPoint
 from sitetune_stm.domain.scan import MAP_PIXELS, ScanConfig, ScanRole, ScanSettings
 from sitetune_stm.domain.workpoint import Workpoint, imaging_readback
@@ -26,7 +28,7 @@ from sitetune_stm.science.corral_surface import (
     CLEAN_SITE_POLICY, SITE_SPACING_M, SITE_SPACING_STEPS_M, CorralCleanSites,
 )
 from sitetune_stm.science.corral_scan_center import (
-    CORRAL_RECENTER_POLICY, RECENTER_TOLERANCE_PX, recentered_corral_config,
+    CORRAL_RECENTER_POLICY, RECENTER_TOLERANCE_PX, expected_corral_offset, recentered_corral_config,
 )
 from sitetune_stm.science.corral_region import (
     CORRAL_COMPLETION_POLICY, REGION_MATCH_POLICY, MIN_BOUNDARY_FRACTION, CorralRegionUnresolved,
@@ -384,6 +386,13 @@ class CorralService:
         # and unresolved sites rather than re-registering old source images.
         seen_sites = [_RegionSite(obj) for obj in approved]
 
+        def protect_recentered_field(config, offset_px):
+            # Include residual motion when the overview limits the centre correction.
+            center = region_center(outline)
+            planned = pixel_to_stm(PixelPoint(*center), source.config)
+            observed = pixel_to_stm(PixelPoint(*(center + offset_px)), config)
+            sites.exclude_scan_field(config, sample_shift_m=(observed.x-planned.x, observed.y-planned.y))
+
         def record(stage, message, *, state="running", **details):
             self.store.update(run_id, state, {"stage": stage, "target": target, "attempt": attempt,
                               "message": message, **details}, expected_state="running")
@@ -483,17 +492,13 @@ class CorralService:
             return self.geometry.inspect_region(previous, frame, prior_view[0],
                 tolerance_px=self.scan_settings.tolerance_px, boundary_molecules=prior_boundary)
 
-        def record_view(frame, stage, view, previous):
+        def record_view(frame, stage, view, previous, evidence):
             mapped, _, occupants = view
-            evidence = getattr(self.geometry, "region_evidence", lambda key: {})(frame.id)
-            if evidence:
-                frame.preparation = {**(frame.preparation or {}), "corral_region": evidence}
             detail = (f" · 边界 {evidence['boundary_confirmed']}/{evidence['boundary_total']}"
                       if evidence.get("verified") else "")
             record("region", f"边界内识别到 {len(occupants)} 颗分子{detail}", scan_id=frame.id, scan_stage=stage,
                    outline_px=[list(p) for p in mapped], remaining_count=len(occupants),
                    occupied_centers_px=[m.center for m in occupants], before_scan_id=previous.id, evidence=evidence)
-            return evidence
 
         def choose(frame, view, assignments):
             mapped, neighbors, occupied = view
@@ -528,30 +533,87 @@ class CorralService:
             # become a comparison reference.
             sites_before = tuple(seen_sites) if reference_sites is None else reference_sites
             recovered = False
-            recenter_attempted = False
-            recenter_source_id = None
+            expected_offset = None
+            locator = None
+            # A fresh scan ID is assigned even when the device repeats a buffer.
+            # Neither a pre-contact image nor a locator may authorise another pickup.
+            reference_frames = [previous]
             while True:
                 adopted = None
                 adopted_sites = None
+                recenter_request = None
                 last_reason = "未取得可靠的围栏复扫"
+
+                def request_recenter(frame, area, *, clipped=False):
+                    nonlocal recenter_request
+                    corrected, delta = recentered_corral_config(frame.config, area, outline, overview.config)
+                    residual = expected_corral_offset(frame.config, corrected, delta)
+                    # Near an overview edge the planned pixel position may be
+                    # unreachable. Do not repeatedly rescan for a tiny adjustment.
+                    if not clipped and math.dist(residual, delta) <= recenter_tolerance:
+                        return False
+                    recenter_request = corrected, delta, residual
+                    frame.preparation["corral_recenter"] = {
+                        "stage": "localization_only", "control_adopted": False, "offset_px": delta,
+                        "expected_offset_px": residual, "next_center_m": [corrected.center_x, corrected.center_y]}
+                    return True
 
                 def check(number, frame):
                     nonlocal adopted, adopted_sites, last_reason
+                    if any(frame.id == old.id or np.array_equal(frame.channels["Z"], old.channels["Z"])
+                           for old in reference_frames):
+                        last_reason = "扫描返回旧帧，等待新的独立扫描"
+                        record("region", last_reason, scan_id=frame.id, scan_stage=stage,
+                               decision="duplicate_frame", before_scan_id=previous.id)
+                        return False
                     try:
                         view = observe(previous, prior_view, frame)
                     except CorralRegionUnresolved as error:
                         last_reason = str(error)
-                        region_evidence = getattr(self.geometry, "region_evidence", lambda key: {})(frame.id)
+                        region_evidence = self.geometry.region_evidence(frame.id)
                         if region_evidence:
                             frame.preparation = {**(frame.preparation or {}), "corral_region": region_evidence}
                         record("region", last_reason, scan_id=frame.id, scan_stage=stage, decision="uncertain",
                                before_scan_id=previous.id, evidence=region_evidence)
+                        field = region_evidence.get("field_match", {})
+                        if recenter_enabled and expected_offset is None and field.get("verified"):
+                            # A clipped wall is a search hint only. Project from the last
+                            # accepted pre-contact frame, never from a rejected rescan.
+                            dx, dy = field["shift_px"]
+                            projected = [(x+dx, y+dy) for x, y in prior_view[0]]
+                            outside = any(not (0 <= x <= frame.config.pixels_x-1 and 0 <= y <= frame.config.pixels_y-1)
+                                          for x, y in projected)
+                            if outside or math.dist(projected[0], outline[0]) > recenter_tolerance:
+                                try:
+                                    return request_recenter(frame, projected, clipped=outside)
+                                except ValueError as error:
+                                    last_reason = str(error)
                         return False
                     # Storage/notification errors must propagate, rather than
                     # being mistaken for image evidence that cleaning can fix.
-                    region_evidence = record_view(frame, stage, view, previous)
+                    region_evidence = self.geometry.region_evidence(frame.id)
+                    frame.preparation = {**(frame.preparation or {}), "corral_region": region_evidence}
                     height_registration = {"registration": region_evidence} if region_evidence.get("verified") else {}
                     area, neighbors, occupants = view
+                    offset = tuple(float(b-a) for a, b in zip(outline[0], area[0], strict=True))
+                    if expected_offset is not None:
+                        if (math.dist(offset, expected_offset) > recenter_tolerance
+                                or not region_evidence.get("verified")
+                                or not region_evidence.get("field_match", {}).get("verified")):
+                            last_reason = "回中复扫与预计围栏位置不一致，不能继续提取"
+                            record("recenter", last_reason, decision="center_unconfirmed",
+                                   before_scan_id=previous.id, after_scan_id=frame.id,
+                                   offset_px=offset, expected_offset_px=expected_offset)
+                            return False
+                    record_view(frame, stage, view, previous, region_evidence)
+                    if recenter_enabled and expected_offset is None and math.hypot(*offset) > recenter_tolerance and (
+                            occupants or not region_evidence.get("completion", {}).get("confirmed")):
+                        try:
+                            if request_recenter(frame, area):
+                                return True
+                        except ValueError as error:
+                            last_reason = str(error)
+                            return False
                     if complete_on_empty_frame and not occupants:
                         completion = region_evidence.get("completion", {})
                         if not completion.get("confirmed"):
@@ -659,49 +721,40 @@ class CorralService:
                     frame = scan(stage, check,
                         streak_reference=previous if after_contact else None,
                         reference_scan_id=previous.id)
+                    if recenter_request is not None:
+                        corrected, offset, expected_offset = recenter_request
+                        _cancelled(stop)
+                        self._ready(frame, imaging)
+                        _cancelled(stop)
+                        record("recenter", f"围栏偏移 ({offset[0]:+.1f}, {offset[1]:+.1f}) px，仅定位，调整中心后重新实扫",
+                               decision="center_requested", before_scan_id=previous.id, after_scan_id=frame.id,
+                               offset_px=offset, expected_offset_px=expected_offset,
+                               old_center_m=[frame.config.center_x, frame.config.center_y],
+                               new_center_m=[corrected.center_x, corrected.center_y],
+                               target_outline_px=[list(p) for p in outline])
+                        protect_recentered_field(corrected, expected_offset)
+                        active_scan_config = corrected
+                        locator = frame
+                        reference_frames.append(frame)
+                        pickup = None  # Do not deepen a contact across a field relocation.
+                        continue
                     if adopted is None:
                         raise StableScanFailure(last_reason, (frame,))
-                    finished_on_frame = complete_on_empty_frame and not adopted[0][2]
-                    if after_contact and recenter_enabled and not finished_on_frame:
+                    if recenter_enabled and (after_contact or expected_offset is not None):
                         area = adopted[0][0]
                         offset = tuple(float(b-a) for a, b in zip(outline[0], area[0], strict=True))
-                        residual = math.hypot(*offset)
-                        if not recenter_attempted and residual > recenter_tolerance:
-                            try:
-                                corrected, offset = recentered_corral_config(frame.config, area, outline, overview.config)
-                            except ValueError as error:
-                                record("recenter", str(error), decision="kept_current_field", before_scan_id=previous.id,
-                                       after_scan_id=frame.id, offset_px=offset)
-                            else:
-                                _cancelled(stop)
-                                self._ready(frame, imaging)
-                                _cancelled(stop)
-                                # The first image locates the fence. Only a new
-                                # measured frame can authorise pickup in the changed field.
-                                frame.preparation["corral_recenter"] = {
-                                    "stage": "localization_only", "control_adopted": False,
-                                    "offset_px": list(offset), "next_center_m": [corrected.center_x, corrected.center_y]}
-                                self.scans.repository.update_preparation(frame)
-                                record("recenter", f"围栏偏移 ({offset[0]:+.2f}, {offset[1]:+.2f}) px，调整扫描中心并回中复扫",
-                                       decision="center_requested", before_scan_id=previous.id, after_scan_id=frame.id,
-                                       offset_px=offset, old_center_m=[frame.config.center_x, frame.config.center_y],
-                                       new_center_m=[corrected.center_x, corrected.center_y],
-                                       target_outline_px=[list(p) for p in outline])
-                                sites.exclude_scan_field(corrected)
-                                active_scan_config = corrected
-                                recenter_attempted = True
-                                recenter_source_id = frame.id
-                                continue
                         frame.preparation["corral_recenter"] = {
-                            "stage": "center_verified" if recenter_attempted else "kept_current_field",
+                            "stage": "center_verified" if expected_offset is not None else "kept_current_field",
                             "control_adopted": True, "offset_px": list(offset),
-                            "localization_scan_id": recenter_source_id,
+                            "expected_offset_px": expected_offset,
+                            "localization_scan_id": locator.id if locator is not None else None,
                             "center_m": [frame.config.center_x, frame.config.center_y]}
                         self.scans.repository.update_preparation(frame)
-                        if recenter_attempted:
+                        if expected_offset is not None:
+                            protect_recentered_field(frame.config, offset)
                             record("recenter", f"回中复扫核对通过，剩余偏移 ({offset[0]:+.2f}, {offset[1]:+.2f}) px，继续原计划",
                                    decision="center_verified", before_scan_id=previous.id, after_scan_id=frame.id,
-                                   localization_scan_id=recenter_source_id, offset_px=offset,
+                                   localization_scan_id=locator.id, offset_px=offset, expected_offset_px=expected_offset,
                                    center_m=[frame.config.center_x, frame.config.center_y])
                     seen_sites[:] = adopted_sites
                     return frame, *adopted
@@ -713,8 +766,8 @@ class CorralService:
                             return None
                         recovered = True
                         pickup = None  # A treatment breaks the evidence for deepening a pickup.
-                        recenter_attempted = False
-                        recenter_source_id = None
+                        expected_offset = None
+                        locator = None
                         continue
                     reason = f"补清后复扫未获可靠结论。{last_reason}" if recovered else last_reason
                     record("finish", f"{reason.rstrip('。')}。{error}", state="paused", stop_reason="region_unconfirmed",
@@ -794,7 +847,7 @@ class CorralService:
                     remember((obj, end, point))
                     clean_xy = sites.next_site()
                     if clean_xy is None:
-                        record("finish", "没有满足最低 3 nm 间距的未用裸金点，请换区重扫概览",
+                        record("finish", "没有同时满足裸金范围和最小间距的清针点，请重扫概览",
                                state="paused", stop_reason="no_clean_site")
                         return "paused"
                     site = pixel_to_stm(point, before.config)

@@ -1,16 +1,105 @@
-"""Measure a before-to-after translation from background outside all pickup sites."""
+"""Locate the original field, then measure motion outside the pickup sites."""
 
 import math
 
 import cv2
 import numpy as np
 
+from sitetune_stm.science.corral_scan_center import RECENTER_TOLERANCE_PX
 from sitetune_stm.science.scan_stability import (
     MIN_OVERLAP_FRACTION,
     _compare_aliases,
     _correlation_candidates,
     _peak_offset,
 )
+
+
+# A large jump must be more distinctive than an ordinary adjacent-frame shift.
+# These are image-correlation cutoffs, not calibrated probabilities.
+MIN_FIELD_NCC = .85
+MIN_RELOCATION_NCC = .90
+MIN_LANDMARK_NCC = .80
+MIN_LANDMARK_MARGIN = .05
+MIN_VISIBLE_LANDMARK = .25
+
+
+def _landmark_match(a, b, ma, mb, inside, shift):
+    """Check that the visible part of the old cavity is distinctive in BOTH images."""
+    dx, dy = np.rint(shift).astype(int)
+    h, w = a.shape
+    valid = cv2.warpAffine(mb.astype(np.uint8), np.float32([[1, 0, -dx], [0, 1, -dy]]),
+                           (w, h), flags=cv2.INTER_NEAREST)
+    mask = (inside & ma & (valid > 0)).astype(np.uint8)
+    fraction = float(mask.sum()/max(1, inside.sum()))
+    result = {"visible_fraction": fraction, "distinctive": False}
+    x, y, width, height = cv2.boundingRect(mask)
+    if fraction < MIN_VISIBLE_LANDMARK or min(width, height) < 12:
+        return result
+    mask = mask[y:y+height, x:x+width]
+
+    def match(template, image, tx, ty, px, py):
+        patch = template[ty:ty+height, tx:tx+width]
+        if patch[mask > 0].std() < .05:
+            return -1., 1.
+        scores = cv2.matchTemplate(image, patch, cv2.TM_CCOEFF_NORMED, mask=mask)
+        scores[~np.isfinite(scores)] = -1.
+        np.clip(scores, -1., 1., out=scores)
+        score = float(scores[py, px])
+        # Exclude the peak's own immediate neighbourhood, not other lattice cells.
+        cv2.circle(scores, (int(px), int(py)), max(3, round(.05*min(h, w))), -1., -1)
+        return score, float(scores.max())
+
+    score, alternate = match(a, b, x, y, x+dx, y+dy)
+    reverse, other = match(b, a, x+dx, y+dy, x, y)
+    margin = min(score-alternate, reverse-other)
+    return {**result, "score": min(score, reverse), "margin": margin,
+            "distinctive": min(score, reverse) >= MIN_LANDMARK_NCC and margin >= MIN_LANDMARK_MARGIN}
+
+
+def locate_corral_field(pair, interior):
+    """Coarse search for a scan centre only. Never authorise a pickup from this shift.
+
+    Preserve the void left by previous removals. Excluding it up front and rejecting
+    clipped polygons can make a neighbouring period win even on a clean rescan.
+    """
+    a, b = pair.before, pair.after
+    ma, mb = pair.before_valid, pair.after_valid
+    h, w = a.shape
+    scale = min(1., 256/max(h, w))
+    size = (round(w*scale), round(h*scale))
+    small_a, small_b, am, bm, roi = [
+        cv2.resize(v.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+        for v in (a, b, ma, mb, interior)]
+    am, bm = am >= .99, bm >= .99
+    peaks = _correlation_candidates(small_a, small_b, reference_valid=am, moving_valid=bm,
+                                    ncc_only=True)
+    result = {"method": "whole-field-ncc-landmark-v1", "verified": False}
+    if not peaks:
+        return result
+    x, y, score = peaks[0]
+    shift = np.array([x*w/size[0], y*h/size[1]])
+    alternate = max((s for u, v, s in peaks[1:] if math.hypot(u-x, v-y) > .025*min(size)), default=0.)
+    result.update(shift_px=shift.tolist(), score=score, margin=score-alternate)
+    large = np.linalg.norm(shift) > RECENTER_TOLERANCE_PX
+    if score < (MIN_RELOCATION_NCC if large else MIN_FIELD_NCC) or score-alternate < max(.025, .25*(1-score)):
+        return result
+    # The search permits a few pixels of scan distortion. A control position still
+    # needs a fresh molecular fit; this agreement only supports moving the field.
+    radius = max(3, math.ceil(.01*max(h, w))+1)
+    kernel = np.ones((2*radius+1, 2*radius+1), np.uint8)
+    search = cv2.erode(mb.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    blocks, _ = _block_shifts(a, b, ma & ~interior, search > 0, shift, radius)
+    centers = [v["center_px"] for v in blocks if v["score"] >= .8 and
+               np.linalg.norm(v["shift_px"]-shift) <= radius-1]
+    result["agreeing_blocks"] = len(centers)
+    if len(centers) < 5 or min(np.ptp(centers, axis=0)/([w, h]-np.abs(shift))) < .35:
+        return result
+    if large:
+        result["landmark"] = _landmark_match(small_a, small_b, am, bm, roi > .5, (x, y))
+        if not result["landmark"]["distinctive"]:
+            return result
+    result["verified"] = True
+    return result
 
 
 def _normalized(image, mask):

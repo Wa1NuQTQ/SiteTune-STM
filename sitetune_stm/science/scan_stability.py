@@ -192,7 +192,7 @@ def _rectangle_sums(image, y0, y1, x0, x1):
             -integral[y1[:,None],x0[None,:]]+integral[y0[:,None],x0[None,:]])
 
 
-def _correlation_candidates(a, b, *, reference_valid=None, moving_valid=None):
+def _correlation_candidates(a, b, *, reference_valid=None, moving_valid=None, ncc_only=False):
     """Linear NCC normalized separately on each actual overlap, without wrap.
 
     Padding is not image evidence. Unlike a circular phase peak, a translation
@@ -250,6 +250,8 @@ def _correlation_candidates(a, b, *, reference_valid=None, moving_valid=None):
                            float(dy[y])+_peak_offset(score[:,x],y),float(score[y,x])))
         if len(candidates) == 8:
             break
+    if ncc_only:
+        return candidates
     # Fractional interpolation can lower an integer NCC peak in dense lattices.
     # Keep independent phase/zero seeds, then rank only after subpixel matching.
     window = cv2.createHanningWindow((width,height),cv2.CV_32F)

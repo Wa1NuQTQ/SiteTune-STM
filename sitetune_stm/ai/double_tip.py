@@ -26,7 +26,9 @@ MIN_ANALYSIS_SIDE = 96
 
 def is_double_tip_field(size_x_m: float, size_y_m: float) -> bool:
     """Only the physical field of view used for training, allowing for device readback rounding."""
-    return all(math.isclose(side, 20e-9, rel_tol=0, abs_tol=0.01e-9) for side in (size_x_m, size_y_m))
+    # Keep both endpoints inclusive after converting nm to metres.
+    tolerance_m = 0.01e-9 + math.ulp(20e-9)
+    return all(math.isclose(side, 20e-9, rel_tol=0, abs_tol=tolerance_m) for side in (size_x_m, size_y_m))
 
 
 def model_input(z: np.ndarray) -> np.ndarray:

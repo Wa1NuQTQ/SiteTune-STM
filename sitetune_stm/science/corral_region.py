@@ -3,11 +3,10 @@ import math
 
 import cv2
 import numpy as np
-from scipy.spatial import cKDTree
 
-from sitetune_stm.science.corral_registration import register_corral_translation
+from sitetune_stm.science.corral_registration import locate_corral_field, register_corral_translation
 from sitetune_stm.science.corral_vacancy import CorralVacancy
-from sitetune_stm.science.corral_scan_center import corral_frames_compatible
+from sitetune_stm.science.corral_scan_center import RECENTER_TOLERANCE_PX, corral_frames_compatible
 from sitetune_stm.domain.workpoint import compare_imaging_workpoints
 
 
@@ -146,7 +145,7 @@ def find_boundary(ring, detected, shift, *, minimum_fraction=1.):
 
 
 def locate_detected_region(reference, latest, outline, ring, detected, *, evidence):
-    """Use the observed fence to choose translation; background ambiguity is advisory."""
+    """Keep the original site through large jumps and fit its wall on the latest frame."""
     if not corral_frames_compatible(reference, latest):
         raise ValueError("清除区域的视野或采样已改变。")
     workpoint = compare_imaging_workpoints(reference.workpoint, latest.workpoint)
@@ -154,116 +153,69 @@ def locate_detected_region(reference, latest, outline, ring, detected, *, eviden
         raise ValueError("前后图的成像工作点或反馈状态不一致")
     required = max(3, math.ceil(len(ring)*MIN_BOUNDARY_FRACTION))
     evidence.update(method=REGION_MATCH_POLICY, boundary_total=len(ring), boundary_required=required,
-                    boundary_min_fraction=MIN_BOUNDARY_FRACTION, background_is_advisory=True,
+                    boundary_min_fraction=MIN_BOUNDARY_FRACTION,
                     reference_scan_id=reference.id, current_scan_id=latest.id)
     points = np.asarray(outline, float)
     old_centers = np.asarray([m.center for m in ring])
-    lengths = np.asarray([math.dist(*m.ends) for m in ring])
-    seeds = [np.zeros(2)] if reference.id == latest.id else []
-    background = {}
+    tolerance = .25*float(np.median([math.dist(*m.ends) for m in ring]))
+    limit = np.array(latest.channels["Z"].shape[::-1])-1
+    field = {}
+    seed = np.zeros(2)
     if reference.id != latest.id:
-        # Keep the image proposals, including all alternatives rejected by the
-        # former background-ambiguity gate. A weak image cannot veto the fence.
-        try:
-            pair = CorralVacancy(reference, latest)
-            if not pair.reason:
-                excluded = np.zeros(pair.before.shape, np.uint8)
-                cv2.fillPoly(excluded, [np.rint(points).astype(np.int32)], 1)
-                background = register_corral_translation(pair.before, pair.after,
-                    before_valid=pair.before_valid, after_valid=pair.after_valid,
-                    excluded_before=excluded, region_outline=points)
-                seeds.extend(np.asarray(c["shift_px"]) for c in background.get("candidates", ()))
-                if background.get("verified"):
-                    seeds.append(np.asarray(background["shift_px"]))
-            else:
-                background = {"reason": pair.reason}
-        except (ValueError, cv2.error, FloatingPointError) as error:
-            background = {"reason_code": "background_diagnostic_failed", "reason": str(error)}
-        # Translation votes from the boundary detections also work when the
-        # outside texture is blurred, periodic, masked or otherwise unhelpful.
-        vectors, owners = [], []
-        for i, old in enumerate(ring):
-            axis = np.subtract(*old.ends)
-            for obj in detected:
-                other = np.subtract(*obj.ends)
-                length = np.linalg.norm(other)
-                if (.7*lengths[i] <= length <= 1.3*lengths[i] and
-                        abs(axis @ other) >= lengths[i]*length*math.cos(math.radians(25))):
-                    vectors.append(np.subtract(obj.center, old.center))
-                    owners.append(i)
-        if vectors:
-            vectors, owners = np.asarray(vectors), np.asarray(owners)
-            neighborhoods = cKDTree(vectors).query_ball_point(vectors, max(2., .5*float(lengths.max())))
-            order = sorted(range(len(vectors)), key=lambda i: -len(np.unique(owners[neighborhoods[i]])))
-            seen = set()
-            for i in order:
-                shift = np.median(vectors[neighborhoods[i]], axis=0)
-                key = tuple(np.rint(shift).astype(int))
-                if key not in seen:
-                    seeds.append(shift)
-                    seen.add(key)
-                if len(seen) >= 128:
-                    break
-    evidence["background"] = {key: background[key] for key in
-        ("verified", "reason_code", "reason", "candidates") if key in background}
-    candidates, identities = [], set()
-    for seed in seeds:
-        shift = np.asarray(seed, float)
-        for _ in range(3):
-            matches = boundary_matches(ring, detected, shift)
-            if not matches:
-                break
-            refined = np.median([np.asarray(detected[j].center)-old_centers[i] for i, j in matches.items()], axis=0)
-            if np.linalg.norm(refined-shift) < .001:
-                break
-            shift = refined
+        pair = CorralVacancy(reference, latest)
+        if pair.reason:
+            raise CorralRegionUnresolved(pair.reason)
+        interior = np.zeros(pair.before.shape, np.uint8)
+        cv2.fillPoly(interior, [np.rint(points).astype(np.int32)], 1)
+        interior = interior.astype(bool)
+        field = locate_corral_field(pair, interior)
+        evidence["field_match"] = field
+        if "shift_px" not in field:
+            raise CorralRegionUnresolved("复扫与前图缺少可核对的共同视野")
+        seed = np.asarray(field["shift_px"])
+        if not field["verified"]:
+            if np.linalg.norm(seed) > RECENTER_TOLERANCE_PX:
+                raise CorralRegionUnresolved("大幅位移未通过原围栏特征核对，不能用相似分子圈代替")
+            # For a small ambiguous shift, independently check the undisturbed
+            # background. Repeated wall geometry alone cannot identify the site.
+            background = register_corral_translation(
+                pair.before, pair.after, before_valid=pair.before_valid, after_valid=pair.after_valid,
+                excluded_before=interior, region_outline=points)
+            evidence["background"] = {key: background[key] for key in
+                ("verified", "reason_code", "reason", "candidates", "shift_px") if key in background}
+            if not background["verified"] or math.dist(seed, background["shift_px"]) > tolerance:
+                raise CorralRegionUnresolved("整图和圈外背景无法共同确认原围栏位置，继续复扫")
+        if (points+seed < 0).any() or (points+seed > limit).any():
+            raise CorralRegionUnresolved("原围栏部分移出视野，此图仅用于定位，不能提取")
+
+    # Refine only the image-supported location. A second search over all rods
+    # could jump one lattice period to a more complete but unrelated wall.
+    shift = seed
+    for _ in range(3):
         matches = boundary_matches(ring, detected, shift)
-        evidence["boundary_best_count"] = max(evidence.get("boundary_best_count", 0), len(matches))
-        if len(matches) < required:
-            continue
-        identity = tuple(sorted(matches.items()))
-        if identity in identities:
-            continue
-        identities.add(identity)
-        error = float(np.median([np.linalg.norm(np.asarray(detected[j].center)-old_centers[i]-shift)/lengths[i]
-                                for i, j in matches.items()]))
-        scores = [c["score"] for c in background.get("candidates", ())
-                  if np.linalg.norm(np.asarray(c["shift_px"])-shift) < .25*float(np.median(lengths))]
-        candidates.append({"shift_px": shift.tolist(), "matches": matches, "count": len(matches),
-                           "relative_error": error, "background_score": max(scores, default=-1.)})
-    candidates.sort(key=lambda c: (-c["count"], c["relative_error"], -c["background_score"]))
-    evidence["candidates"] = [{key: c[key] for key in ("shift_px", "count", "relative_error", "background_score")}
-                              for c in candidates[:8]]
-    if not candidates:
-        raise CorralRegionUnresolved(f"围栏边界确认 {evidence.get('boundary_best_count', 0)}/{len(ring)}，未达到 80%，继续寻找目标围栏。")
-    # Alternatives supported by the same observed rods are one fence. Only
-    # genuinely distinct physical fences need target-identity disambiguation.
-    groups = []
-    for candidate in candidates:
-        ids = set(candidate["matches"].values())
-        for group in groups:
-            if any(len(ids & set(other["matches"].values())) / min(candidate["count"], other["count"]) >= .8
-                   for other in group):
-                group.append(candidate)
-                break
-        else:
-            groups.append([candidate])
-    evidence["fence_locations"] = len(groups)
-    if len(groups) > 1:
-        scores = sorted(((max(c["background_score"] for c in group), i) for i, group in enumerate(groups)), reverse=True)
-        if scores[0][0] < .7 or scores[0][0]-scores[1][0] < .025:
-            raise CorralRegionUnresolved("检测到两处不同位置的相似围栏，尚不能确认哪一处是目标围栏")
-        best = groups[scores[0][1]][0]
-    else:
-        best = groups[0][0]
-    shift = np.asarray(best["shift_px"])
-    wall = [detected[j] for j in best["matches"].values()]
+        if not matches:
+            break
+        refined = np.median([np.asarray(detected[j].center)-old_centers[i] for i, j in matches.items()], axis=0)
+        if math.dist(refined, shift) < .001:
+            break
+        shift = refined
+    matches = boundary_matches(ring, detected, shift)
+    evidence["boundary_best_count"] = len(matches)
+    if len(matches) < required:
+        raise CorralRegionUnresolved(f"围栏边界确认 {len(matches)}/{len(ring)}，未达到 80%，继续寻找目标围栏。")
+    if math.dist(shift, seed) > tolerance:
+        raise CorralRegionUnresolved("边界位置与整图位移不一致，需重新确认原围栏")
+    if np.linalg.norm(shift) > RECENTER_TOLERANCE_PX and not field.get("landmark", {}).get("distinctive"):
+        raise CorralRegionUnresolved("仅有相似分子圈，缺少大幅位移的原围栏证据")
+    if (points+shift < 0).any() or (points+shift > limit).any():
+        raise CorralRegionUnresolved("未完整覆盖原围栏，不能继续提取")
+    wall = [detected[j] for j in matches.values()]
     residuals = [np.linalg.norm(np.asarray(detected[j].center)-old_centers[i]-shift)
-                 for i, j in best["matches"].items()]
-    evidence.update(verified=True, shift_px=best["shift_px"], boundary_confirmed=len(wall),
+                 for i, j in matches.items()]
+    evidence.update(verified=True, shift_px=shift.tolist(), boundary_confirmed=len(wall),
                     boundary_fraction=len(wall)/len(ring),
                     uncertainty_px=max(.5, .3+float(np.percentile(residuals, 90))),
-                    reason="目标围栏边界确认达到 80%，按分子识别继续",
-                    matched_boundary_indices=[i+1 for i in best["matches"]],
-                    missing_boundary_indices=[i+1 for i in range(len(ring)) if i not in best["matches"]])
+                    reason="原围栏位置核对通过，边界确认达到 80%",
+                    matched_boundary_indices=[i+1 for i in matches],
+                    missing_boundary_indices=[i+1 for i in range(len(ring)) if i not in matches])
     return points+shift, wall
