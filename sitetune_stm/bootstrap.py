@@ -16,8 +16,10 @@ from sitetune_stm.services.comparison_service import ComparisonService
 from sitetune_stm.services.experiment_service import ExperimentService
 from sitetune_stm.services.history_service import HistoryService
 from sitetune_stm.services.inference_service import InferenceService
+from sitetune_stm.data.molecule_rectangles import OBB_CHECKPOINT
 from sitetune_stm.services.model_package import (
-    CLASSIFIER_CHECKPOINT, DETECTOR_CHECKPOINT, load_molecule_geometry, supports_dbpe_comparison,
+    CLASSIFIER_CHECKPOINT, DETECTOR_CHECKPOINT, has_dino_backbone,
+    load_molecule_geometry, supports_dbpe_comparison,
 )
 from sitetune_stm.device.controller import NanonisConnection, NanonisService
 from sitetune_stm.services.scan_service import ScanService
@@ -53,7 +55,7 @@ class ApplicationServices:
         if checkpoint is not None:
             approved = RectangleStore(self.sessions.current_models_root() / "corral").checkpoint
             if approved is None or approved.resolve() != Path(checkpoint).resolve():
-                raise ValueError("请选择本会话当前启用的有效围栏旋转框模型。")
+                raise ValueError("Select the active corral model for this session.")
             model = load_molecule_geometry(approved)
         return CorralService(self.scans, self.nanonis, CorralGeometry(model), self.corral_store())
 
@@ -64,7 +66,7 @@ class ApplicationServices:
         pose = None
         classifier = None
         inference = None
-        uses_obb = package.name == "molecule_obb.pt"
+        uses_obb = package.name == OBB_CHECKPOINT
         mask_checkpoint = package if uses_obb else MaskStore(self.sessions.current_models_root()).checkpoint
         molecule_masks = load_molecule_geometry(mask_checkpoint) if mask_checkpoint is not None else None
         if uses_obb:
@@ -73,12 +75,12 @@ class ApplicationServices:
             from sitetune_stm.ai.pose import MoleculeModel
 
             dino = self.root / config.dino_model_dir
-            pose = MoleculeModel(dino if _has_dino_backbone(dino) else None)
+            pose = MoleculeModel(dino if has_dino_backbone(dino) else None)
             pose.load(package)
         else:
             dino = self.root / config.dino_model_dir
-            if not _has_dino_backbone(dino):
-                raise ValueError("旧检测分类模型需要原有 DINOv3 权重，请使用当前会话的旋转框模型。")
+            if not has_dino_backbone(dino):
+                raise ValueError("Legacy detectors require the original DINOv3 weights. Use the current oriented-box model.")
             classifier = MoleculeClassifier(
                 dino,
                 package / CLASSIFIER_CHECKPOINT,
@@ -86,17 +88,17 @@ class ApplicationServices:
             )
             inference = InferenceService.from_checkpoint(package / DETECTOR_CHECKPOINT, classifier)
         comparison_model = molecule_masks
-        bundled_review = self.root / "assets/molecule_obb.pt"
-        comparison_source = ("内置 DBPE 模型" if mask_checkpoint is not None
-                             and mask_checkpoint.resolve() == bundled_review.resolve() else "会话模型")
+        bundled_review = self.root / "assets" / OBB_CHECKPOINT
+        comparison_source = ("Built-in DBPE model" if mask_checkpoint is not None
+                             and mask_checkpoint.resolve() == bundled_review.resolve() else "Session model")
         if not supports_dbpe_comparison(comparison_model):
             try:
                 comparison_model = load_molecule_geometry(bundled_review)
             except (OSError, ValueError, RuntimeError, KeyError) as error:
-                raise ValueError(f"I–V 复核需要同时支持 1、2 类的模型，无法加载内置双类别模型：{error}") from error
-            comparison_source = "内置 DBPE 模型"
+                raise ValueError(f"Cannot load the two-class model required for I–V review · {error}") from error
+            comparison_source = "Built-in DBPE model"
         if not supports_dbpe_comparison(comparison_model):
-            raise ValueError("I–V 复核模型必须同时支持 1 类完整分子和 2 类脱 Br 形貌分子，未准备实验")
+            raise ValueError("I–V review requires both class 1 (intact) and class 2 (debrominated appearance). Run not prepared.")
         return ExperimentService(
             scan_service=self.scans,
             inference_service=inference,
@@ -116,12 +118,6 @@ class ApplicationServices:
             local_detection_fallback_threshold=config.local_detection_fallback_threshold,
             bias_points=self.annotations.bias_points,
         )
-
-
-def _has_dino_backbone(directory: Path) -> bool:
-    return all((directory / name).is_file() for name in (
-        "config.json", "preprocessor_config.json", "model.safetensors",
-    ))
 
 
 def build_services(root: Path, config: AppConfig) -> ApplicationServices:
@@ -144,7 +140,7 @@ def build_services(root: Path, config: AppConfig) -> ApplicationServices:
     dino = root / config.dino_model_dir
     yolo = root / config.yolo_checkpoint
     legacy_training = None
-    if yolo.is_file() and _has_dino_backbone(dino):
+    if yolo.is_file() and has_dino_backbone(dino):
         legacy_training = TrainingService(
             annotations, models, scans, project_root=root,
             yolo_checkpoint=yolo, dino_model_dir=dino, region_training=True,

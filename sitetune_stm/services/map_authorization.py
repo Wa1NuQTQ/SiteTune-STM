@@ -43,7 +43,7 @@ class MapRunAuthorization:
     def install_frames(self, frames: tuple[ScanConfig, ...]) -> None:
         """Authorize the derived 7 nm cells inside this Start's frozen region."""
         if self.overview is None or self.frames or self._region_planned:
-            raise ValueError("本次区域的局部格计划已确定，不能替换")
+            raise ValueError("Cell plan already locked for this area")
         frames = tuple(frames)
         centers = set()
         for frame in frames:
@@ -56,92 +56,92 @@ class MapRunAuthorization:
                                    frame.center_y - frame.size_y / 2)
                     or not _inside(self.overview, frame.center_x + frame.size_x / 2,
                                    frame.center_y + frame.size_y / 2)):
-                raise ValueError("局部格的范围或采样超出本次设定区域")
+                raise ValueError("Cell extent or sampling outside the authorized region")
             center = (round(frame.center_x * 1e12), round(frame.center_y * 1e12))
             if center in centers:
-                raise ValueError("本次区域包含重复局部格")
+                raise ValueError("Duplicate cells in region")
             centers.add(center)
         self.frames = frames
         self._region_planned = True
 
     def select_cell(self, index: int) -> None:
         if not 0 <= index < len(self.frames):
-            raise ValueError("格号超出本次启动计划")
+            raise ValueError("Cell ID outside the authorized plan")
         self._active_cell = index
 
     def check(self, action: str, payload: dict) -> None:
         if action == "overview_scan":
             if self.overview is None or self._region_planned:
-                raise ValueError("概览扫描超出本次启动计划")
+                raise ValueError("Overview outside the authorized plan")
             self._check_scan(action, payload, self.overview)
             return
         frame = self.frames[self._active_cell] if self.frames else self.overview
         if frame is None or (not self.frames and action not in {
                 "set_workpoint", "open_native_iv_module", "configure_native_iv"}):
-            raise ValueError("尚未确定本次区域的局部格计划")
+            raise ValueError("No cell plan for this region")
         if action in {"wide_scan", "rescan", "tip_baseline_scan"}:
             self._check_scan(action, payload, frame)
         elif action == "clean_on_gold":
             self._check_recovery(action, payload, frame)
         elif action in {"open_native_iv_module", "configure_native_iv", "native_start"}:
             if payload["config"] != self.iv_config:
-                raise ValueError("I–V 参数超出本次启动计划，已停止队列")
+                raise ValueError("I–V settings outside the authorized plan. Queue stopped.")
         elif action == "move_tip":
             if not _inside(frame, payload["x_m"], payload["y_m"]):
-                raise ValueError("针尖落点超出本次扫描范围，已停止队列")
+                raise ValueError("Bias site outside the authorized scan. Queue stopped.")
         elif action == "set_workpoint":
             planned = getattr(self.workpoints, payload["phase"], None)
             if planned is None:
-                raise ValueError("工作点超出本次启动计划，已停止队列")
+                raise ValueError("Setpoint outside the authorized plan. Queue stopped.")
             for key in ("bias_v", "setpoint_a"):
                 value = getattr(planned, key)
                 if value is not None and not math.isclose(value, getattr(payload["target"], key), rel_tol=1e-6):
-                    raise ValueError("工作点超出本次启动计划，已停止队列")
+                    raise ValueError("Setpoint outside the authorized plan. Queue stopped.")
         elif action in {"prepare_iv_tip_lift", "restore_iv_tip_lift"}:
             requested = payload["tip_lift_m"] if action == "prepare_iv_tip_lift" else payload["evidence"]["requested_m"]
             if (self.workpoints is None or self.workpoints.tip_lift_m is None
                     or not math.isclose(requested, self.workpoints.tip_lift_m, rel_tol=0, abs_tol=1e-15)):
-                raise ValueError("Tip Lift 超出本次启动计划，已停止队列")
+                raise ValueError("Tip lift outside the authorized plan. Queue stopped.")
             if not _inside(frame, *payload["expected_xy"]):
-                raise ValueError("Tip Lift 落点超出本次扫描范围，已停止队列")
+                raise ValueError("Tip lift site outside the authorized scan. Queue stopped.")
         elif action == "grid_origin":
-            raise ValueError("地图实验队列没有授权换位操作")
+            raise ValueError("Relocation is not authorized in this map queue")
         else:
-            raise ValueError(f"未知设备操作：{action}")
+            raise ValueError(f"Unknown instrument action · {action}")
 
     def _check_scan(self, action: str, payload: dict, frame: ScanConfig) -> None:
         duration = self.scan_settings.overview_s if action == "overview_scan" else self.scan_settings.local_s
         if payload.get("frame_duration_s") != duration:
-            raise ValueError("单帧扫描用时超出本次 I–V 计划")
+            raise ValueError("Frame duration outside the I–V plan")
         limit = self.scan_settings.max_frames
         number = payload.get("frame_number")
         if action == "tip_baseline_scan" and not self._cleaned:
-            raise ValueError("修针后基准扫描未纳入本次计划")
+            raise ValueError("Baseline after cleaning was not authorized")
         key = (self._active_cell, action)
         if (type(number) is not int or not 1 <= number <= limit or payload.get("frame_count") != limit
                 or number != self._frame_numbers.get(key, 0) + 1
                 or payload.get("stability_tolerance_px") != self.scan_settings.tolerance_px):
-            raise ValueError("稳定扫描帧序号、预算或允许位移超出本次计划")
+            raise ValueError("Frame number, limit or drift tolerance outside the authorized plan")
         if action == "rescan" and payload.get("post_attempt") != number:
-            raise ValueError("复扫帧序号不一致")
+            raise ValueError("Rescan frame number mismatch")
         if not _same_frame(payload["config"], frame):
-            raise ValueError("扫描范围超出本次启动计划，已停止队列")
+            raise ValueError("Scan extent outside the authorized plan. Queue stopped.")
         self._frame_numbers[key] = number
 
     def _check_recovery(self, action: str, payload: dict, frame: ScanConfig) -> None:
         if self._cleaned or self.recovery is None or payload.get("recipe") != self.recovery:
-            raise ValueError("裸金清针未授权、配方已改变或本次已执行")
+            raise ValueError("Cleaning not authorized, recipe changed or already used")
         cfg = payload["overview"]
         if not ((self.overview and _same_frame(cfg, self.overview))
                 or (self.gold_overview and self.gold_overview[0] == payload["overview_id"]
                     and _same_frame(cfg, self.gold_overview[1]))):
-            raise ValueError("清针概览超出本次授权范围")
+            raise ValueError("Cleaning overview outside the authorized area")
         x, y = payload["x_m"], payload["y_m"]
         if not _inside(cfg, x, y):
-            raise ValueError("裸金点不在已核对的概览内")
+            raise ValueError("Bare gold site outside the verified overview")
         for area in self.frames or (frame,):
             dx = max(0., abs(x-area.center_x) - area.size_x/2)
             dy = max(0., abs(y-area.center_y) - area.size_y/2)
             if math.hypot(dx, dy) < SITE_CLEARANCE_M:
-                raise ValueError("裸金点距作业格过近，已停止")
+                raise ValueError("Bare gold site too close to a work cell. Stopped.")
         self._cleaned = True

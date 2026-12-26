@@ -2,9 +2,9 @@
 
 from hashlib import sha256
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QToolButton, QWidget
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 
@@ -33,7 +33,7 @@ class CategoryPicker(QWidget):
 
     def __init__(self, editor):
         super().__init__(editor)
-        self.label = QLabel("分子类别")
+        self.label = QLabel("Molecule class")
         self.group = QButtonGroup(self)
         self.group.idClicked.connect(lambda index: self.picked.emit(str(index)))
         layout = QHBoxLayout(self)
@@ -41,13 +41,14 @@ class CategoryPicker(QWidget):
         layout.setSpacing(4)
         layout.addWidget(self.label)
         for name, digit in zip(DEFAULT_CLASS_NAMES, "1234567890", strict=True):
-            button = QToolButton()
-            button.setText(name)
+            button = QPushButton(name)
+            button.setProperty("class_picker", True)
+            button.setFixedWidth(44)
             button.setIcon(color_icon(class_color(name)))
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setIconSize(QSize(12, 12))
             button.setCheckable(True)
-            button.setAccessibleName(f"类别 {name}")
-            button.setToolTip(f"类别 {name} · 快捷键 {digit}")
+            button.setAccessibleName(f"Class {name}")
+            button.setToolTip(f"Class {name} · Shortcut {digit}")
             self.group.addButton(button, int(name))
             layout.addWidget(button)
             shortcut = QShortcut(QKeySequence(digit), editor)
@@ -56,7 +57,7 @@ class CategoryPicker(QWidget):
         layout.addStretch()
 
     def select(self, name, *, existing):
-        self.label.setText("所选分子类别" if existing else "新框类别")
+        self.label.setText("Selected class" if existing else "New box class")
         if name is not None:
             self.group.button(int(name)).setChecked(True)
         elif self.group.checkedButton():

@@ -1,90 +1,81 @@
 # SiteTune-STM
 
-SiteTune-STM 是面向 Nanonis 扫描隧道显微镜的分子操纵软件，支持 I–V 定点施压和量子围栏构筑。通过样本地图完成扫图、分子标注与识别、落点规划和前后图复核。
+SiteTune-STM is a Windows desktop application for molecular manipulation with a Nanonis scanning tunneling microscope. Use **I–V spectroscopy** to apply a bias at a selected molecular site, or **Quantum corral** to remove molecules inside a protected boundary. Both modes use a sample map, oriented molecular boxes and a record of each acquisition.
 
-## 创建环境
+## Run
 
-在 Windows 的 Anaconda Prompt 中进入项目目录。
+In an Anaconda Prompt, open the project directory and run the following commands. The environment uses Python 3.12. The DBPE detector and both double-tip models are included.
 
 ```bat
 conda env create -f environment.yml
-```
-
-## 运行
-
-可双击根目录的 `Start-SiteTune-STM.cmd`，或在 Anaconda Prompt 中运行以下命令。
-
-```bat
 conda activate sitetune-stm
 python -m sitetune_stm
 ```
 
-### 连接真机
+After setup you can also double-click `Start-SiteTune-STM.cmd`. You can open sessions, label frames and review records offline. For a separate image workspace, use `python -m sitetune_stm.image_tests --workspace "D:\STM-workspace"`.
 
-使用真机前，开启 Nanonis TCP 接口。首次点击 SiteTune-STM 的「连接」时，在弹窗输入 Nanonis Help → About 中显示的实际 RT Engine 版本号。如果实际版本与提示中的协议配置不同，核对弹窗中的两个版本号并选择「是」。软件会更新本次使用的 TOML 文件中 `[connection]` 的 `version`，并用新版本继续连接。
+In that workspace, **Detect** uses the bundled oriented-box model on square images unless you select another checkpoint. Use 7 × 7 nm DBPE frames for the bundled model. Imported images have pixel coordinates only. For oriented-box training, use **Label and train** in the main window. The separate workspace offers legacy training only when its detector and DINO weights are present.
 
-也可以在启动时提供已核对的版本与来源。下例的版本号需按设备实际读数修改。
+### Connect an instrument
 
-```bat
-python -m sitetune_stm --actual-build 13520 --version-evidence "已核对 Nanonis Help/About 的 RT Engine R13520"
-```
+Enable the Nanonis TCP interface. Click **Connect** and enter the actual RT Engine build from **Nanonis → Help → About**. If the configured version differs, check both numbers before accepting the change. The application stores the confirmed version in the active TOML file. The controller accepts hardware ports only.
 
-连接地址和端口选项见 `python -m sitetune_stm --help`。
-
-默认无需配置文件。程序优先读取根目录的 `sitetune-stm.toml`，旧安装可沿用 `restolo.toml`。更改设备版本时可生成本机配置。使用 `--config` 指定其他配置文件时，相对路径以该文件所在目录为准。连接参数以命令行为先。设备控制器只接受真机端口。
-
-独立离线标注可用 `python -m sitetune_stm.image_tests --workspace <工作区目录>` 启动。
-
-## 扫描与标注
-
-在顶部选择会话，右上角切换「I–V 实验」和「量子围栏」。双击样本地图中的实扫格打开原图。依次点击分子中心、长轴一端和侧边，确定旋转框。保存完成的帧才参与训练。
-
-- **扫描设置**。两种模式共用成像偏压、反馈电流、单帧用时、允许位移和帧数上限。成像工作点留空时沿用设备读数。新扫描为 512 × 512 像素，概览默认 210 秒，局部默认 105 秒。单帧内可在 Nanonis 调速，下一帧重新应用计划用时。只需要大图时选「仅扫概览」。
-- **图像检查**。所有视野检查刮帧。初扫和操作前用相邻两张合格图确认稳定，默认允许位移 5 px。操作后先看一帧，按需补扫。每批上限可设为 2–5 帧，默认 5 帧。
-- **重影检查**。仅在 **20 × 20 nm** 的扫描上启用。单帧提示重影时先补扫，同一批内连续两张独立扫描都提示重影才建议清针。重复帧和单独刮帧不触发补清。其他视野跳过重影检查，单独扫图不执行清针。
-
-## I–V 实验
-
-1. **选区。** 在「实验操纵」设置中心和范围，默认 21 × 21 nm。软件筛选完整的 7 × 7 nm 格，组装区占整格至少 95%，各象限至少 90%。无合格格子时保留概览并结束。
-2. **定位。** 在最新稳定前图上选择落点最接近格中心的分子，距离相同时选置信度更高的。沿旋转框长轴按设定距离偏移。黄圈表示中心，蓝箭头表示正偏移方向，绿十字表示施压点。箭头不区分化学端基。
-3. **施压。** 每格执行一次 I–V。软件根据近期电流趋势、噪声和起始电流基线判断突变，触发后立即请求停止扫压。运行期间可以切到围栏模式手工标注已保存的图。设备、会话、预标注和训练保持锁定，顶部保留停止按钮。
-4. **复核。** 等待 3 秒后复扫。每张复扫与同一张施压前图对齐，按位置配对分子并分别报告目标和其他分子的变化。类别相同记为未见变化，单纯旋转不算变化。配对不明或可见范围不足时保留“无法判断”。
-
-内置 YOLO26n-OBB 模型识别 **1 类完整分子**（青色）和 **2 类脱溴形貌分子**（橙色）。训练时游离 Br 作为背景。定位可使用会话模型，复核优先使用具备两类识别能力的会话模型，否则使用内置模型。记录保留模型来源、类别和权重指纹。旧的 256 × 256 局部图可离线定位和复核。
-
-目标框加粗，排除框用虚线。参与比较的分子须有至少 90% 的框面积在共同视野内，两端各向内 5% 的点均可见，且两端和中部各有过半有效像素。类别变化描述 STM 图中的形貌，无法单独证明化学键断裂。
-
-## 量子围栏
-
-1. **取得作业格。** 扫描 100 × 100 nm 概览后自动实扫首个推荐的 20 × 20 nm 格。已有有效概览时可直接扫 20 × 20 nm，整个作业格须在概览内。重连或粗移后需重新取得有效概览。
-2. **标注与训练。** 打开格子或「围栏记录」中的原图，已有会话模型会生成预标注。没有围栏模型时，可点击「用内置模型预标注」取得 1 类建议框。核对并补齐后再完成本帧。建议框不会覆盖人工标注，也不会直接启用提取。
-3. **圈选边界。** 在「移除计划」按顺序点击要保留的边界分子，闭合一圈。软件从圈内开始，优先选择靠近圈心的分子和朝内的一端。黄点须在目标分子和围栏内，且避开其他分子。
-4. **提取与清针。** 提取与裸金清针共用工作点和停留时间。每次提取后都执行常规清针，独立于异常补清开关和次数上限。
-5. **找回原围栏。** 以本次操作前图为参照，在共同视野内保留圈内缺口、排除坏扫线，计算归一化互相关。小位移有歧义时，用圈外背景核对。大幅偏移时，还要用分散的外围图块核对位移，再双向匹配仍可见的围栏局部。只在核实的位置匹配边界分子，避免认错相邻的周期结构。
-6. **回中复扫。** 围栏部分出界或偏离规划位置超过 25 px 时，证据充分才调整扫描中心。整个 20 × 20 nm 视野须在原概览内，靠近边缘时优先让围栏完整入镜。每次清针后最多回中一次。黄线仅表示预计位置。定位帧、与操作前图或定位帧完全重复的 Z 图都不能用于下一次提取。
-7. **继续或完成。** 回中后须用新的实扫图核对预计位置，完整覆盖原围栏并确认至少 80% 的边界分子。回中或补清后从首档重新选择落点，保留累计次数。只有原位高度和复扫都支持同一分子、同一端仍在时才加深。每颗最多 5 次。**同一帧确认全部边界、完整覆盖圈内且未检出其他分子**，才记为完成。
-
-在「量子围栏 → 实验设置 → 裸金清针」核对工作点、深度和关反馈后的停留时间。重影自动补清默认关闭，每轮最多一次。未授权、已补清或没有合适的裸金点时暂停。
-
-清针位置从实测概览中选择，避开分子、异常扫线、作业区和历史用点。回中后，按原坐标和估计位移回推的坐标分别核对裸金范围，两个位置都合格才保留该点。点间距从 10 nm 依次放宽至 7、5、3 nm。没有合适的裸金点时暂停，提示重扫概览。
-
-无法唯一定位、概览内放不下完整围栏或回中后仍不吻合时，补扫仍未确认就暂停，不会因此补清或加深。可在「构筑进度」和「围栏记录」查看复扫、回中与未完成原因。旧计划可查看，执行前请按当前设置重新规划。
-
-## 双针尖重影识别
-
-内置模型 `assets/double_tip.npz` 从 Z 图提取纹理和频谱特征，用岭回归打分。得分超过 **0.31** 时提示重影。得分不代表概率。软件保留原始 Z 图、模型指纹、得分和阈值。
-
-模型用 517 张 20 × 20 nm、512 × 512 像素的 DBPE 围栏图训练。按扫描记录的实际宽度和高度判断视野，两边都须在 20 ± 0.01 nm 内。非 512 × 512 图只在模型输入时缩放，原始数据和定位坐标保持不变。
-
-离线判读使用同一模型。输入为含浮点 Z 通道的原始 NPZ 或包含这些文件的 ZIP，图像短边至少 96 像素。程序读取同名 JSON 核对视野。仅在缺少 JSON 且已核实视野时使用 `--assume-20nm`。
+For a verified build you can supply the number and its source at startup. Replace both example values with the instrument readout.
 
 ```bat
-python -m sitetune_stm.ai.double_tip "扫描.zip" -o "重影结果.csv"
+python -m sitetune_stm --actual-build 13520 --version-evidence "RT Engine R13520 verified in Nanonis Help/About"
 ```
 
-使用同格式的人工标注包再训练时，包内需有 `labels.csv`、原始 NPZ 和对应的 JSON。`good` 表示正常，`bad` 仅指双针尖重影。训练按采集位置分组选择阈值，最后用全部标注拟合。用另一批新扫描检验效果。
+No configuration file is required. The application checks `sitetune-stm.toml` first and accepts `restolo.toml` from older installations. With `--config`, relative paths resolve from that file's directory. Command-line connection settings take precedence. Run `python -m sitetune_stm --help` for the available options.
+
+## Scan and label
+
+Choose a session and a mode in the top bar. Open **Sample scan** to set the center and start a survey. **Overview only** skips local acquisition. Double-click a scanned cell to open its full-resolution image.
+
+- **Scan settings** apply to both modes. Frames are 512 × 512 pixels. The defaults are 210 s per overview and 105 s per local frame. Blank imaging fields use the instrument readback. A speed change in Nanonis applies to the current frame. The next frame uses the planned duration.
+- **Stability** requires two consecutive clear frames before manipulation. The default drift limit is 5 px. Each sequence allows 2–5 frames, with a default of 5. A clear post-scan can be assessed immediately.
+- **Label and train** uses three clicks per molecule. Mark its center, one end of the long axis and a side of the box. In I–V mode, **Before** and **After** keep separate labels. Only completed frames enter training. Use **Finish frame** for manual labels or **Verify frame** after checking suggestions.
+
+## I–V spectroscopy
+
+1. In **Manipulation → Experiment map**, set the center, size and signed site offset. The default area is 21 × 21 nm. The survey selects 7 × 7 nm cells with at least 95% assembly coverage and at least 90% in each quadrant. If no cell qualifies, the survey is saved and the run ends.
+2. Cyan circles show predicted sites. Yellow crosses mark recorded sites. Each experiment acquires a fresh stable pre-scan. The eligible site closest to the cell center wins, with confidence breaking ties. The default offset is 0.6 nm along the long axis. Change the sign to switch ends or use zero for the center. The axis alone cannot identify a chemical end group.
+3. Check **Settings** for scan parameters, sweep limits and setpoints. **Start I–V** runs one native sweep per eligible cell. The software checks the tip position, setpoint, tip lift and feedback state. It monitors the current trend, noise and starting baseline, and requests a stop on a qualifying rise or drop.
+4. After a normal or jump-triggered stop, the software verifies the end state and restores the planned imaging conditions before rescanning. The post-scan follows a 3 s wait. **History** shows the measured traces and before/after images. Review never reapplies bias.
+
+**Manual stop** cancels the queue. If stopped after tip lift, feedback can still be off. When a restoration warning appears, verify Z, tip lift, feedback, bias and current in Nanonis before continuing.
+
+### Reading molecular changes
+
+The bundled YOLO26n-OBB detector distinguishes intact DBPE (class 1, cyan) and a debrominated appearance (class 2, orange). Free Br is background. A session model can locate targets. Assessment uses a compatible two-class session model or the bundled detector. Each record identifies the model and weights. Archived 256 × 256 scans are supported for offline review.
+
+The software aligns the post-scan to the same pre-scan and pairs molecules by location. A class transition counts as a change. Rotation alone does not. Target and neighboring molecules receive separate assessments. Ambiguous pairing or insufficient visibility yields an uncertain result. STM appearance alone cannot establish bond cleavage.
+
+The target has a heavier outline. Dashed boxes are excluded. At least 90% of a comparable box must lie in the common field. Both points 5% inward from the ends must be visible, and both ends and the middle must each contain a majority of valid pixels.
+
+## Quantum corral
+
+1. **Sample scan** acquires a 100 × 100 nm overview and scans the first recommended 20 × 20 nm cell. Use **Scan selected cells** for additional cells. A direct cell scan must fit inside the current overview. Reacquire the overview after reconnecting or coarse motion.
+2. **Label and train** accepts scanned cells and archived originals. A session model can suggest boxes. Without one, use the built-in detector for class 1 suggestions. These suggestions preserve manual labels and cannot authorize pickup.
+3. In **Removal plan**, click neighboring molecules to keep, then click the first again to close the boundary. The plan prioritizes interior molecules near the center and chooses the inward end. Yellow pickup sites must be inside the target and the corral, clear of other molecules.
+4. Check **Settings → Tip cleaning** before selecting **Recipe verified**. Each pickup is followed by routine cleaning on bare gold. Pickup and cleaning share a setpoint and feedback-off hold time. Extra cleaning after two double-tip detections is off by default and limited to once per cycle.
+5. The rescan uses normalized cross-correlation with the pre-action frame, excluding bad lines. Exterior patches and bidirectional local matching help distinguish large shifts from the repeating lattice. A partly clipped corral or a shift over 25 px can trigger one recentering per cleaning cycle. The full field must fit in the overview.
+6. A fresh frame must cover the corral and confirm at least 80% of its boundary after recentering. A localization frame or an exact duplicate cannot authorize pickup. The depth sequence restarts after recentering or extra cleaning. Depth increases only when the local height profile and rescan both support the same molecule and end remaining in place. The cumulative limit is five attempts per molecule.
+7. Completion requires all boundary molecules and the entire interior to be visible in one frame, with no remaining interior detection. Unresolved location, missing clearance or exhausted retries pauses the run. Check **Progress** or **Run history**. Rebuild previous plans after model or setting changes.
+
+Bare-gold sites exclude assemblies, bad lines, work areas and previous sites. After recentering, both original and drift-adjusted positions must pass. Spacing starts at 10 nm and can fall to 7, 5 and 3 nm. The run pauses if no site qualifies.
+
+## Image quality
+
+All fields are checked for scan-line artifacts. **Double tip (20 nm)** runs only when both dimensions are 20 ± 0.01 nm. It uses a fine-tuned DINOv3 ConvNeXt backbone with grayscale and local-contrast views, each in four orientations. The model input is leveled and resized separately. Raw Z data and physical coordinates are preserved.
+
+**Relaxed** is the default. **Strict** uses a second model trained with stricter labels. Both flag scores above 0.5. Scores are not calibrated probabilities. A single flag requests a rescan. A persistent double-tip finding needs two independent, consecutive positive frames from the same field, sequence and model. A repeated frame or a scan-line artifact alone cannot trigger extra cleaning. Standalone scans never clean the tip.
+
+Offline scoring accepts a floating-point Z array in NPZ format or a ZIP of such files. Each image needs a matching JSON file describing the field, and at least 96 pixels per axis. Use `--assume-20nm` only if metadata is absent and the field is independently known. Choose a new CSV path for each run.
 
 ```bat
-python -m sitetune_stm.ai.train_double_tip "标注.zip" -o "新模型.npz"
-python -m sitetune_stm.ai.double_tip "新扫描.zip" --weights "新模型.npz" -o "新结果.csv"
+python -m sitetune_stm.ai.double_tip "scans.zip" --profile relaxed -o "relaxed.csv"
+python -m sitetune_stm.ai.double_tip "scans.zip" --profile strict -o "strict.csv"
 ```
+
+The legacy texture classifier remains available for offline comparisons with `--weights assets/double_tip.npz`. The legacy `sitetune_stm.ai.train_double_tip` command fits texture weights from a labeled ZIP. It does not update the neural models.

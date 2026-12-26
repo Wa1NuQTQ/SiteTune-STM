@@ -67,17 +67,17 @@ class NativeScanAcquisition:
                 frame = tuple(self._call(scan.FrameGet))
                 buffer = scan_buffer_tuple(self._call(scan.BufferGet))
                 actual = _config_from_scan_readback(config, frame, buffer, channels)
-                validate_grid_frame(config, actual, label="定时")
+                validate_grid_frame(config, actual, label="Timed")
                 if (actual.pixels_x, actual.pixels_y) != (config.pixels_x, config.pixels_y):
-                    raise ValueError("定时扫描的采样数与计划不一致，未启动扫描")
+                    raise ValueError("Sampling differs from the timed scan plan. Scan not started.")
             if cancel is not None and cancel.is_set():
-                raise CancelledError("扫描已取消，未设置扫速")
+                raise CancelledError("Scan canceled. Speed unchanged.")
             self.stage = "configuring and verifying scan speed" if frame_duration_s is not None else "reading scan speed"
             timing = NativeFrameTiming(self.client.scan, self._call, actual.size_x, actual.pixels_y, frame_duration_s)
             evidence = timing.apply()
             self.stage = "starting scan"
             if cancel is not None and cancel.is_set():
-                raise CancelledError("扫描已取消，未启动扫描")
+                raise CancelledError("Scan canceled before Start")
             # The instrument may be scanning even if the Start reply is lost.
             self.start_attempted = True
             self._call(lambda: self.client.scan.Start(direction=direction))
@@ -101,7 +101,7 @@ class NativeScanAcquisition:
             if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
                 self.service.disconnect()
                 if timing is not None:
-                    exc.add_note("连接状态无法确认，请在原生界面核对扫描速度。")
+                    exc.add_note("Connection status unknown. Check the scan speed in Nanonis.")
             elif timing is not None and self.service.is_connected():
                 try:
                     timing.restore()
@@ -134,7 +134,7 @@ class NativeScanAcquisition:
     def _configure(self, config, cancel):
         scan = self.client.scan
         if self._call(scan.StatusGet):
-            raise ValueError("Nanonis 正在扫描；未更改扫描设置或启动新扫描，请先完成或停止当前扫描")
+            raise ValueError("Nanonis is scanning. Finish or stop the active scan first. No settings changed.")
         self.stage = "resolving scan channels"
         try:
             indexes = self.client.scan_channel_indexes_for_signal_names(config.channels)
@@ -145,7 +145,7 @@ class NativeScanAcquisition:
         self.stage = "reading scan save properties"
         properties = self._call(scan.PropsGet)
         if cancel is not None and cancel.is_set():
-            raise CancelledError("扫描已取消，未更改扫描设置或启动扫描")
+            raise CancelledError("Scan canceled. No settings changed or scan started.")
         self.stage = "configuring scan frame"
         self._call(lambda: scan.FrameSet(config.center_x, config.center_y, config.size_x, config.size_y, 0.0))
         self._call(lambda: scan.BufferSet(channel_indexes=list(indexes), pixels=config.pixels_x, lines=config.pixels_y))
@@ -157,7 +157,7 @@ class NativeScanAcquisition:
         self.stage = "verifying scan save properties"
         actual = self._call(scan.PropsGet)
         if tuple(actual[:3]) != (0, 0, 0) or actual[3:6] != properties[3:6]:
-            raise ValueError("扫描设置读回不一致：需要原生自动保存 All、单帧扫描且 basename/注释不变；尚未启动扫描")
+            raise ValueError("Check autosave All, single-frame mode, basename and comments. Readback mismatch. Scan not started.")
         return indexes
 
     def _stop(self, stage):
@@ -178,7 +178,7 @@ class NativeScanAcquisition:
             if cancel is not None and cancel.is_set():
                 self._stop("stopping cancelled scan")
                 _logger.info("Scan cancelled; Stop acknowledged; frame discarded")
-                raise CancelledError("扫描已取消；未保存未完成的扫描帧")
+                raise CancelledError("Scan canceled. Incomplete frame discarded.")
             running = self._call(self.client.scan.StatusGet)
             if running:
                 if (not observed_running and on_preview is not None and ANALYSIS_CHANNEL in config.channels
@@ -225,7 +225,7 @@ class NativeScanAcquisition:
                 self._stop("stopping scan after its timeout")
                 self.stage = waiting_stage
                 if not observed_running:
-                    raise TimeoutError("扫描启动后未确认进入运行状态；已停止，未读取或接受扫描缓存")
+                    raise TimeoutError("Scan never entered the running state. Stop requested. Buffer ignored.")
                 raise TimeoutError(f"scan timed out after {round((deadline-started)*1000)} ms")
             time.sleep(min(0.2 if observed_running else 0.05, remaining))
 

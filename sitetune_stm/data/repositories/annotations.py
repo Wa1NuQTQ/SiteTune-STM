@@ -198,7 +198,7 @@ class AnnotationRepository(ScopedRepository):
                 raise KeyError(region.scan_id)
             existing = connection.execute("SELECT x,y,width,height FROM annotation_regions WHERE scan_id=?", (region.scan_id,)).fetchall()
             if any(boxes_intersect(region.bbox, BoundingBox(*row)) for row in existing):
-                raise ValueError("新区域不能与已有标注区域重叠")
+                raise ValueError("Regions must not overlap")
             b = region.bbox
             connection.execute("INSERT INTO annotation_regions VALUES (?,?,?,?,?,?,?)",
                                (region.id, region.scan_id, b.x, b.y, b.width, b.height, int(region.completed)))
@@ -224,7 +224,7 @@ class AnnotationRepository(ScopedRepository):
         if completed:
             for annotation in self.list_for_scan(region.scan_id):
                 if boxes_intersect(region.bbox, annotation.bbox) and not contains_box(region.bbox, annotation.bbox):
-                    raise ValueError("有目标框跨越区域边界，请调整目标框或重新划定区域")
+                    raise ValueError("A box crosses the region boundary. Adjust the box or redraw the region.")
         with self.database.connect() as connection:
             connection.execute("UPDATE annotation_regions SET completed=? WHERE id=?", (int(completed), region_id))
 

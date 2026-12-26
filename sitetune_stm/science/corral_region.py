@@ -37,15 +37,15 @@ def boundary_outline(molecules):
     """Join facing rod ends; each rod must connect to its two neighbors at opposite ends."""
     ring = tuple(molecules)
     if len(ring) < 3 or len({tuple(m.center) for m in ring}) != len(ring):
-        raise ValueError("请依次选择至少三个不同的边界分子。")
+        raise ValueError("Select at least three distinct boundary molecules in order.")
     ends = np.asarray([m.ends for m in ring], dtype=float)
     corners = np.asarray([m.corners for m in ring], dtype=float)
     if not np.isfinite(ends).all() or not np.isfinite(corners).all():
-        raise ValueError("边界分子坐标无效。")
+        raise ValueError("Invalid boundary coordinates.")
     lengths = np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1)
     widths = np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2).min(axis=1)
     if np.any(widths <= 0) or np.any(lengths < 1.2*widths):
-        raise ValueError("边界分子的主轴不明确。")
+        raise ValueError("Boundary axis uncertain.")
     incoming, outgoing, polygon = {}, {}, []
     for i, obj in enumerate(ring):
         j = (i + 1) % len(ring)
@@ -54,17 +54,17 @@ def boundary_outline(molecules):
         # A fitted box need not end exactly on the junction. Allow at most a
         # molecular width, capped below half a rod to avoid bridging an open site.
         if distances[a, b] > min((widths[i]+widths[j])/2, .45*min(lengths[i], lengths[j])):
-            raise ValueError("相邻边界分子的末端不相接，请补选缺口处的分子。")
+            raise ValueError("Adjacent ends do not meet. Add a molecule at the gap.")
         outgoing[i], incoming[j] = a, b
         polygon.extend((obj.center, (ends[i, a] + ends[j, b]) / 2))
     if any(incoming[i] == outgoing[i] for i in incoming):
-        raise ValueError("边界在同一端折返，请沿分子逐个闭合。")
+        raise ValueError("Boundary turns back at the same end. Follow neighboring molecules in order.")
     pts = np.asarray(polygon, dtype=float)
     n = len(pts)
     if (cv2.contourArea(pts.astype(np.float32)) < 1 or
             any(_intersect(pts[i], pts[(i+1) % n], pts[j], pts[(j+1) % n])
                 for i in range(n) for j in range(i+2, n) if (j+1) % n != i)):
-        raise ValueError("分子边界自交或没有围成区域。")
+        raise ValueError("Boundary crosses itself or encloses no area.")
     return tuple(map(tuple, pts))
 
 
@@ -83,14 +83,14 @@ def region_center(outline):
 def mapped_region(reference, latest, outline, tolerance_px):
     """Translate the reference frame's ring without capping its measured shift."""
     if not math.isfinite(tolerance_px) or tolerance_px < 0:
-        raise ValueError("扫描稳定性容差须为非负有限值。")
+        raise ValueError("Drift limit must be finite and nonnegative.")
     if not corral_frames_compatible(reference, latest):
-        raise ValueError("清除区域的视野或采样已改变。")
+        raise ValueError("Field or sampling changed in the clearing area.")
     points = np.asarray(outline, dtype=np.float64)
     height, width = reference.channels["Z"].shape
     limit = (width-1, height-1)
     if not np.isfinite(points).all() or (points < 0).any() or (points > limit).any():
-        raise ValueError("围栏边界超出原始扫描视野。")
+        raise ValueError("Boundary outside the original scan.")
     if reference.id != latest.id:
         pair = CorralVacancy(reference, latest, tolerance_px)
         if pair.reason:
@@ -108,11 +108,11 @@ def mapped_region(reference, latest, outline, tolerance_px):
         # the ring; displacement magnitude alone must not reject it.
         points = points + shift
         if (points < 0).any() or (points > limit).any():
-            raise ValueError("复扫未覆盖完整围栏。")
+            raise ValueError("Rescan does not cover the full corral.")
         roi = np.zeros((height, width), np.uint8)
         cv2.fillPoly(roi, [np.rint(points).astype(np.int32)], 1)
         if not pair.after_valid[roi.astype(bool)].all():
-            raise ValueError("围栏内有坏扫线或无效高度，需重新扫描。")
+            raise ValueError("Invalid Z values or bad scan lines in the corral. Rescan.")
     return points
 
 
@@ -140,17 +140,17 @@ def find_boundary(ring, detected, shift, *, minimum_fraction=1.):
     matches = boundary_matches(ring, detected, shift)
     required = max(3, math.ceil(len(ring)*minimum_fraction))
     if len(matches) < required:
-        raise ValueError(f"围栏边界确认 {len(matches)}/{len(ring)}，未达到 {minimum_fraction:.0%}，继续寻找目标围栏。")
+        raise ValueError(f"Boundary {len(matches)}/{len(ring)} below {minimum_fraction:.0%}. Searching for the original corral.")
     return [detected[j] for j in matches.values()]
 
 
 def locate_detected_region(reference, latest, outline, ring, detected, *, evidence):
     """Keep the original site through large jumps and fit its wall on the latest frame."""
     if not corral_frames_compatible(reference, latest):
-        raise ValueError("清除区域的视野或采样已改变。")
+        raise ValueError("Field or sampling changed in the clearing area.")
     workpoint = compare_imaging_workpoints(reference.workpoint, latest.workpoint)
     if workpoint["status"] in {"mismatch", "feedback_inactive"}:
-        raise ValueError("前后图的成像工作点或反馈状态不一致")
+        raise ValueError("Imaging setpoints or feedback differ between scans")
     required = max(3, math.ceil(len(ring)*MIN_BOUNDARY_FRACTION))
     evidence.update(method=REGION_MATCH_POLICY, boundary_total=len(ring), boundary_required=required,
                     boundary_min_fraction=MIN_BOUNDARY_FRACTION,
@@ -171,11 +171,11 @@ def locate_detected_region(reference, latest, outline, ring, detected, *, eviden
         field = locate_corral_field(pair, interior)
         evidence["field_match"] = field
         if "shift_px" not in field:
-            raise CorralRegionUnresolved("复扫与前图缺少可核对的共同视野")
+            raise CorralRegionUnresolved("No verifiable shared field")
         seed = np.asarray(field["shift_px"])
         if not field["verified"]:
             if np.linalg.norm(seed) > RECENTER_TOLERANCE_PX:
-                raise CorralRegionUnresolved("大幅位移未通过原围栏特征核对，不能用相似分子圈代替")
+                raise CorralRegionUnresolved("Large shift unverified. A similar molecular ring cannot replace the original corral.")
             # For a small ambiguous shift, independently check the undisturbed
             # background. Repeated wall geometry alone cannot identify the site.
             background = register_corral_translation(
@@ -184,9 +184,9 @@ def locate_detected_region(reference, latest, outline, ring, detected, *, eviden
             evidence["background"] = {key: background[key] for key in
                 ("verified", "reason_code", "reason", "candidates", "shift_px") if key in background}
             if not background["verified"] or math.dist(seed, background["shift_px"]) > tolerance:
-                raise CorralRegionUnresolved("整图和圈外背景无法共同确认原围栏位置，继续复扫")
+                raise CorralRegionUnresolved("Full-frame and background estimates disagree. Rescanning.")
         if (points+seed < 0).any() or (points+seed > limit).any():
-            raise CorralRegionUnresolved("原围栏部分移出视野，此图仅用于定位，不能提取")
+            raise CorralRegionUnresolved("Part of the corral is outside the scan. Use for localization only.")
 
     # Refine only the image-supported location. A second search over all rods
     # could jump one lattice period to a more complete but unrelated wall.
@@ -202,20 +202,20 @@ def locate_detected_region(reference, latest, outline, ring, detected, *, eviden
     matches = boundary_matches(ring, detected, shift)
     evidence["boundary_best_count"] = len(matches)
     if len(matches) < required:
-        raise CorralRegionUnresolved(f"围栏边界确认 {len(matches)}/{len(ring)}，未达到 80%，继续寻找目标围栏。")
+        raise CorralRegionUnresolved(f"Boundary {len(matches)}/{len(ring)} below 80%. Searching for the original corral.")
     if math.dist(shift, seed) > tolerance:
-        raise CorralRegionUnresolved("边界位置与整图位移不一致，需重新确认原围栏")
+        raise CorralRegionUnresolved("Boundary disagrees with global shift. Recheck the corral.")
     if np.linalg.norm(shift) > RECENTER_TOLERANCE_PX and not field.get("landmark", {}).get("distinctive"):
-        raise CorralRegionUnresolved("仅有相似分子圈，缺少大幅位移的原围栏证据")
+        raise CorralRegionUnresolved("Similar ring only. Insufficient evidence to accept the large shift.")
     if (points+shift < 0).any() or (points+shift > limit).any():
-        raise CorralRegionUnresolved("未完整覆盖原围栏，不能继续提取")
+        raise CorralRegionUnresolved("Incomplete coverage of the original corral. Pickup blocked.")
     wall = [detected[j] for j in matches.values()]
     residuals = [np.linalg.norm(np.asarray(detected[j].center)-old_centers[i]-shift)
                  for i, j in matches.items()]
     evidence.update(verified=True, shift_px=shift.tolist(), boundary_confirmed=len(wall),
                     boundary_fraction=len(wall)/len(ring),
                     uncertainty_px=max(.5, .3+float(np.percentile(residuals, 90))),
-                    reason="原围栏位置核对通过，边界确认达到 80%",
+                    reason="Corral located with at least 80% of the boundary confirmed",
                     matched_boundary_indices=[i+1 for i in matches],
                     missing_boundary_indices=[i+1 for i in range(len(ring)) if i not in matches])
     return points+shift, wall

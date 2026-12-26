@@ -75,7 +75,7 @@ def extract_point_features(images: list[np.ndarray], backbone_dir: Path, *, devi
     if model is None:
         config = json.loads((path/"config.json").read_text(encoding="utf-8"))
         if config.get("model_type") != "dinov3_convnext" or config.get("hidden_sizes") != [96,192,384,768]:
-            raise ValueError("点位模型需要项目现有的 DINOv3 ConvNeXt-Tiny")
+            raise ValueError("The site model requires a local DINOv3 ConvNeXt-Tiny backbone")
         model = AutoModel.from_pretrained(path,local_files_only=True).eval()
         model.requires_grad_(False)
         _backbones[path] = model
@@ -122,16 +122,16 @@ class BiasPointPredictor:
         with _device_lock:
             metadata = json.loads((self.package / "point_manifest.json").read_text(encoding="utf-8"))
             if metadata.get("method") not in SUPPORTED_POINT_METHODS:
-                raise ValueError("点位模型版本不兼容，请重新训练")
+                raise ValueError("Incompatible site model. Retrain it.")
             backbone_id = backbone_fingerprint(self.backbone_dir)
             if metadata.get("backbone_fingerprint") != backbone_id:
-                raise ValueError("DINO 骨干已改变，请重新训练点位模型")
+                raise ValueError("The DINO backbone changed. Retrain the site model.")
             checkpoint = self.package / "point_head.pt"
             stat = checkpoint.stat()
             stamp = stat.st_size, stat.st_mtime_ns, metadata.get("checkpoint_sha256")
             if self._stamp != stamp:
                 if sha256_file(checkpoint) != metadata.get("checkpoint_sha256"):
-                    raise ValueError("点位模型文件校验失败，请重新训练")
+                    raise ValueError("Site model integrity check failed. Retrain it.")
                 state = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 head = build_point_head()
                 head.load_state_dict(state, strict=True)

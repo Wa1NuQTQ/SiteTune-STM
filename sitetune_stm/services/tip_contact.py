@@ -24,7 +24,7 @@ class ContactDepthUnconfirmed(ValueError):
 
 def _cancelled(stop):
     if stop.is_set():
-        raise CancelledError("针尖操作已停止")
+        raise CancelledError("Tip operation stopped")
 
 
 class TipContact:
@@ -44,13 +44,13 @@ class TipContact:
         x, y, sx, sy, angle = readback["frame"]
         px, py = readback["buffer"][-2:]
         if readback["scanning"] or not math.isclose(angle, 0., abs_tol=1e-4):
-            raise ValueError("扫描仍在运行或视野已旋转")
+            raise ValueError("Scan active or field rotated")
         planned = image.config
-        validate_grid_frame(planned, ScanConfig(x, y, sx, sy, px, py, planned.channels), label="操作前")
+        validate_grid_frame(planned, ScanConfig(x, y, sx, sy, px, py, planned.channels), label="Before pickup")
         state = self.device.read_relocation_state()
         if ((px, py) != (planned.pixels_x, planned.pixels_y) or not imaging.matches(state)
                 or not state["z_feedback"] or state["z_status"] != 2):
-            raise ValueError("当前视野采样、反馈或工作点与采用帧不符")
+            raise ValueError("Sampling, feedback or setpoint differs from the accepted frame")
         return state
 
     def _settled_junction(self, xy, workpoint, stop, *, cleaning=False):
@@ -64,7 +64,7 @@ class TipContact:
             if (not workpoint.matches(state) or not state["z_feedback"] or state["z_status"] != 2
                     or any(not math.isclose(a, b, rel_tol=0, abs_tol=self.device.TIP_XY_READBACK_TOLERANCE_M)
                            for a, b in zip(xy, measured_xy, strict=True))):
-                raise ValueError("等待期间反馈、工作点或针尖位置已改变，未执行接近")
+                raise ValueError("Feedback, setpoint or position changed during settling. No approach.")
             recent = (recent + [{"z_m":state["z_m"], "current_a":state["current_a"],
                                   "elapsed_s":time.monotonic()-start}])[-3:]
             currents = [s["current_a"] for s in recent]
@@ -83,7 +83,7 @@ class TipContact:
                         "preparation_mode": "bare_gold_cleaning" if cleaning else "molecule_pickup",
                         "on_current_a": currents[-1], "on_z_span_m": max(heights)-min(heights)}
             if recent[-1]["elapsed_s"] >= self.SETTLE_TIMEOUT_S:
-                error = JunctionNotSettled("反馈开启时电流或高度未稳定，未执行接近")
+                error = JunctionNotSettled("Current or height unstable with feedback On. No approach.")
                 error.samples = recent
                 raise error
             stop.wait(self.READBACK_INTERVAL_S)
@@ -128,7 +128,7 @@ class TipContact:
                     break
                 _cancelled(stop)
                 stop.wait(min(self.READBACK_INTERVAL_S, max(0., deadline - time.monotonic())))
-        error = ContactDepthUnconfirmed("Tip Lift 后实测 Z 位移未能确认方向和幅度；结束本次接近")
+        error = ContactDepthUnconfirmed("Measured Z response to tip lift unconfirmed. Ending approach.")
         error.height_check = trace
         raise error
 
@@ -167,7 +167,7 @@ class TipContact:
         try:
             confirmed_at = float(evidence.get("feedback_off_confirmed_monotonic", time.monotonic()))
             if not math.isfinite(confirmed_at) or confirmed_at > time.monotonic():
-                raise ValueError("关闭反馈的计时证据无效，未继续停留")
+                raise ValueError("Invalid feedback-off timing. Hold stopped.")
             hold_deadline = confirmed_at + recipe.hold_s
             hold["started_monotonic"] = confirmed_at
             settled = self._verify_depth(evidence, closed_loop, xy, stop, cleaning=cleaning,
@@ -222,7 +222,7 @@ class TipContact:
                     or not all(math.isfinite(image_state[key]) for key in ("bias_v", "setpoint_a", "current_a", "z_m"))
                     or any(not math.isclose(a, b, rel_tol=0, abs_tol=self.device.TIP_XY_READBACK_TOLERANCE_M)
                            for a, b in zip(xy, measured_xy, strict=True))):
-                raise ValueError("接近高度未确认，且反馈、成像工作点或位置恢复未通过核对，不能返回复扫")
+                raise ValueError("Approach height and restoration of feedback, imaging or position unverified. No rescan.")
             _cancelled(stop)
         result = {"actual_xy_m": list(actual_xy), "closed_loop":closed_loop, "contact": evidence, "settled": settled,
                   "hold": hold, "restored": restored, "imaging_readback": image_state,

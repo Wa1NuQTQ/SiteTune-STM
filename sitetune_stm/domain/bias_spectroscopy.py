@@ -28,24 +28,24 @@ class NativeIVConfig:
             raise ValueError("stop_on_jump must be a boolean")
         relative = finite_float(self.jump_min_relative, "jump_min_relative")
         if not 0 <= relative <= 1:
-            raise ValueError("最小突变幅度必须在 0～100% 内")
+            raise ValueError("Minimum jump must be between 0 and 100%")
         object.__setattr__(self, "jump_min_relative", relative)
         start_relative = finite_float(self.jump_min_start_relative, "jump_min_start_relative")
         if not 0 <= start_relative <= 1:
-            raise ValueError("电流突变停止阈值必须在 0～100% 内")
+            raise ValueError("Stop threshold must be between 0 and 100%")
         object.__setattr__(self, "jump_min_start_relative", start_relative)
         for name in ("v_min", "v_max", "z_offset_m", *self.timing_fields):
             object.__setattr__(self, name, finite_float(getattr(self, name), name))
         if not -100 <= self.v_min < self.v_max <= 100:
-            raise ValueError("起始电压必须小于结束电压，且范围须在 −100～100 V 内")
-        object.__setattr__(self, "num_points", integer_at_least(self.num_points, "点数", 2))
+            raise ValueError("Start voltage must be below end voltage, both within −100 to 100 V")
+        object.__setattr__(self, "num_points", integer_at_least(self.num_points, "Samples", 2))
         if self.num_points > 10001:
-            raise ValueError("I–V 最多支持 10001 点")
+            raise ValueError("At most 10,001 I–V samples")
         for name in self.timing_fields:
             if not 0 <= getattr(self, name) <= 60:
-                raise ValueError(f"{name} 必须在 0～60 s 内")
+                raise ValueError(f"{name} must be between 0 and 60 s")
         if self.integration_time <= 0:
-            raise ValueError("Integration 必须大于 0")
+            raise ValueError("Integration time must be positive")
 
     @property
     def timing_fields(self):
@@ -76,16 +76,16 @@ class NativeIVConfig:
         props = native["props"]
         if (props["num_points"] != self.num_points or props["num_sweeps"] != 1
                 or props["back_sweep"] != 0 or props.get("save_dialog") != 0):
-            raise ValueError("原生点数、单次正向谱测或保存设置读回不一致，未启动")
+            raise ValueError("Native sample count, single forward sweep or save settings differ. Sweep not started.")
         for key, expected in (("start_value", self.v_min), ("end_value", self.v_max)):
             if not math.isclose(finite_float(native["limits"][key], key), expected,
                                 rel_tol=1e-6, abs_tol=1e-6):
-                raise ValueError("原生电压范围读回不一致，未启动")
+                raise ValueError("Native voltage range differs. Sweep not started.")
         for key, expected in self.timing.items():
             tolerance = 1e-15 if key == "z_offset" else 1e-9
             if not math.isclose(finite_float(native["timing"][key], key), expected,
                                 rel_tol=1e-6, abs_tol=tolerance):
-                raise ValueError(f"{key} 读回与面板参数不一致，未启动")
+                raise ValueError(f"{key} readback differs from the requested settings. Sweep not started.")
         advanced = native["advanced"]
         if advanced["reset_bias"] != 1 or advanced["z_controller_hold"] != 1:
-            raise ValueError("原生 Hold 或 Reset Bias 读回不一致，未启动")
+            raise ValueError("Native Hold or Reset Bias readback differs. Sweep not started.")

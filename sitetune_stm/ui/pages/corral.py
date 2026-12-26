@@ -1,9 +1,8 @@
-"""Plan molecule removal on an acquired field and inspect the recorded attempts."""
+"""Acquire, label and clear a protected molecular boundary."""
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from dataclasses import asdict
-from datetime import datetime
 from threading import Event
 from time import monotonic
 
@@ -13,445 +12,23 @@ import pyqtgraph as pg
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
+    QCheckBox, QComboBox,
+    QHBoxLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
 from sitetune_stm.data.molecule_rectangles import RectangleStore
-from sitetune_stm.domain.experiment import PhysicalPoint
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan, ScanConfig, ScanRole
-from sitetune_stm.science.coordinates import pixel_to_stm, stm_to_pixel
+from sitetune_stm.science.coordinates import pixel_to_stm
 from sitetune_stm.science.corral import (CELL_EDGE_TOLERANCE_NM, SOURCE_NM, boundary_outline,
                                          region_occupants, region_pickup)
-from sitetune_stm.science.corral_scan_center import CORRAL_RECENTER_POLICY
-from sitetune_stm.science.corral_region import CORRAL_COMPLETION_POLICY, REGION_MATCH_POLICY
 from sitetune_stm.services.corral import PICKUP_DEPTHS_PM, CorralRecipe
 from sitetune_stm.services.sample_map import MapFrame
 from sitetune_stm.ui.background import run_in_thread
-from sitetune_stm.ui.widgets.experiment_settings import ExperimentSettings, number, xy_inputs
+from sitetune_stm.ui.pages.corral_history import CorralEvidence
+from sitetune_stm.ui.widgets.experiment_settings import ExperimentSettings, ScanPanel, number, xy_inputs
 from sitetune_stm.ui.widgets.sample_map import SampleMap, prepare_preview
 from sitetune_stm.ui.widgets.stm_canvas import STMCanvas
-
-
-def _button(label, action):
-    button = QPushButton(label)
-    button.clicked.connect(action)
-    return button
-
-
-class CorralEvidence(QWidget):
-    """Saved tasks remain available when neither a detector nor an STM is connected."""
-
-    annotation_requested = Signal(str)
-
-    def __init__(self):
-        super().__init__()
-        self.store = self.load_scan = None
-        self.locked = False
-        self.record = None
-        self._loaded = [None, None]
-        self._can_annotate = None
-        self._annotation_enabled = True
-        self._annotatable = [False, False]
-        self.annotate_buttons = []
-        self._target_items = []
-        self._target_view = None
-        self._outline = pg.PlotDataItem(pen=pg.mkPen("#32bf88", width=2))
-        self._rescan_target = pg.PlotDataItem(pen=pg.mkPen("#ffd166", width=1.5))
-        layout = QVBoxLayout(self)
-        row = QHBoxLayout()
-        self.runs = QComboBox()
-        self.runs.setAccessibleName("围栏任务")
-        self.events = QComboBox()
-        self.events.setAccessibleName("围栏步骤")
-        self.ack = _button("已现场核对并结束任务…", self._acknowledge)
-        for picker in (self.runs, self.events):
-            picker.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        row.addWidget(self.runs, 1)
-        row.addWidget(self.events, 2)
-        layout.addLayout(row)
-        layout.addWidget(self.ack, alignment=Qt.AlignmentFlag.AlignLeft)
-        self.message = QLabel()
-        self.message.setWordWrap(True)
-        layout.addWidget(self.message)
-        self.recipe = QLabel()
-        self.recipe.setWordWrap(True)
-        self.recipe.setObjectName("page_meta")
-        layout.addWidget(self.recipe)
-        images = QGridLayout()
-        self.images = []
-        self.before_view = QComboBox()
-        self.before_view.setAccessibleName("操作前图来源")
-        self.before_view.addItems(["移除计划原图", "本步操作前图"])
-        for i, label in enumerate(("操作前", "原组装区复扫")):
-            header = QHBoxLayout()
-            caption = QLabel(label)
-            header.addWidget(caption)
-            if i == 1:
-                self.after_title = caption
-            if i == 0:
-                header.addWidget(self.before_view)
-            header.addStretch()
-            annotate = _button("标注此图", lambda _=False, side=i: self._annotate(side))
-            annotate.setToolTip("打开本张原始扫描图，使用模型预标注并手工补齐漏检分子。")
-            annotate.setEnabled(False)
-            self.annotate_buttons.append(annotate)
-            header.addWidget(annotate)
-            images.addLayout(header, 0, i)
-            canvas = STMCanvas()
-            self.images.append(canvas)
-            images.addWidget(canvas, 1, i)
-            images.setColumnStretch(i, 1)
-        images.setRowStretch(1, 1)
-        layout.addLayout(images, 1)
-        self.images[0].plot.addItem(self._outline, ignoreBounds=True)
-        self.images[1].plot.addItem(self._rescan_target, ignoreBounds=True)
-        self._rescan_target.setZValue(10)
-        self.region_layers = []
-        for canvas in self.images:
-            outline = pg.PlotDataItem(pen=pg.mkPen("#3ed58c", width=2))
-            centers = pg.ScatterPlotItem(size=8, pen=pg.mkPen("#fff4c4"), brush=pg.mkBrush("#f4a567"))
-            for item in (outline, centers):
-                item.setZValue(11)
-                canvas.plot.addItem(item, ignoreBounds=True)
-            self.region_layers.append((outline, centers))
-        self.images[1].setToolTip("黄框标出操作前目标经平移校正后在本次复扫中的对应位置。")
-        self.runs.currentIndexChanged.connect(self._select_record)
-        self.events.currentIndexChanged.connect(self._show_event)
-        self.before_view.currentIndexChanged.connect(self._show_event)
-        self.ack.hide()
-
-    def set_context(self, store, load_scan, *, can_annotate=None):
-        self.store, self.load_scan = store, load_scan
-        self._can_annotate = can_annotate
-        self._loaded = [None, None]
-        self._annotatable = [False, False]
-        self._sync_annotation_buttons()
-        # Release the previous session immediately; load Z frames only on a visible history view.
-        self.runs.clear()
-        self._select_record()
-        self.refresh_if_visible()
-
-    def set_annotation_enabled(self, enabled):
-        self._annotation_enabled = bool(enabled)
-        self._sync_annotation_buttons()
-
-    def _sync_annotation_buttons(self):
-        for i, button in enumerate(self.annotate_buttons):
-            button.setEnabled(self._annotation_enabled and self._annotatable[i])
-
-    def _annotate(self, side):
-        if self.annotate_buttons[side].isEnabled() and self._loaded[side]:
-            self.annotation_requested.emit(self._loaded[side][0])
-
-    def refresh_if_visible(self):
-        if self.isVisible():
-            self.refresh()
-
-    def refresh(self, preferred=None):
-        identity = preferred or self.runs.currentData()
-        event_index = self.events.currentData() if preferred is None else None
-        rows = self.store.list() if self.store else ()
-        self.runs.blockSignals(True)
-        self.runs.clear()
-        names = {"running": "运行中", "planned": "已规划", "completed": "已完成",
-                 "paused": "已暂停", "hardware_uncertain": "需现场核对", "closed": "已现场核对",
-                 "cancelled": "已停止", "failed": "失败"}
-        for row in rows:
-            stamp = datetime.fromisoformat(row["created_at"]).astimezone()
-            state = names.get(row["state"], row["state"])
-            if row["cell_id"]:
-                label = f"{row['cell_id']} · {state}"
-            else:
-                label = f"{stamp:%H:%M} · {state}"
-            self.runs.addItem(label, row["id"])
-            self.runs.setItemData(self.runs.count()-1, f"{stamp:%Y-%m-%d %H:%M:%S} · {label}",
-                                  Qt.ItemDataRole.ToolTipRole)
-        self.runs.setCurrentIndex(max(0, self.runs.findData(identity)))
-        self.runs.blockSignals(False)
-        self._select_record(event_index=event_index if self.runs.currentData() == identity else None)
-
-    def _select_record(self, *_, event_index=None):
-        key = self.runs.currentData()
-        self.record = self.store.get(key) if key and self.store else None
-        self.events.blockSignals(True)
-        self.events.clear()
-        region_mode = ((self.record or {}).get("plan") or {}).get("mode") == "clear_region"
-        for i, event in enumerate((self.record or {}).get("events", ())):
-            number = event.get("target")
-            unit = "目标" if region_mode else "分子"
-            prefix = f"{unit} {number} · " if number else ""
-            stage = {"start": "任务开始", "operator_checked": "已现场核对"}.get(event.get("stage"), "记录")
-            self.events.addItem(prefix + str(event.get("message") or stage), i)
-        index = self.events.findData(event_index) if event_index is not None else -1
-        self.events.setCurrentIndex(index if index >= 0 else self.events.count() - 1)
-        self.events.blockSignals(False)
-        self.runs.setToolTip(self.runs.currentData(Qt.ItemDataRole.ToolTipRole) or "")
-        self.ack.setVisible(bool(self.record and self.record["state"] in ("hardware_uncertain", "running")))
-        self.ack.setEnabled(not self.locked)
-        self._show_event()
-
-    def _show_event(self, *_):
-        index = self.events.currentData()
-        self.events.setToolTip(self.events.currentText())
-        record = self.record or {}
-        events = record.get("events", ())
-        event = events[index] if index is not None else {}
-        plan = record.get("plan", {})
-        recipe = plan.get("recipe") or {}
-        details = []
-        hold_label = ("关闭反馈后停留" if plan.get("contact_sequence") == "feedback-off-hold-delayed-reset-v2"
-                      else "Z 稳定后停留")
-        for key, label, unit in (("bias_v", "偏压", "V"), ("setpoint_pa", "电流", "pA"),
-                                 ("hold_s", hold_label, "s"), ("clean_pm", "清针", "pm")):
-            if recipe.get(key) is not None:
-                details.append(f"{label} {recipe[key]:g} {unit}")
-        if recipe.get("pickup_pm"):
-            depths = "、".join(f"{v:g}" for v in recipe["pickup_pm"])
-            details.append(f"提取 {depths} pm")
-        if "scan_settings" in plan:
-            settings = plan["scan_settings"]
-            details.append(f"局部 {settings['local_s']:g} s · 每批最多 {settings['max_frames']} 帧")
-            if "tip_model_sha256" in plan:
-                details.append("20 nm 重影检测 · 连续两帧确认")
-            details.append("异常补清一次" if plan.get("auto_clean") else "异常补清关闭")
-        elif plan.get("region_match_policy") == REGION_MATCH_POLICY:
-            details.append("边界确认达到 80% 可定位，新增重影须连续两帧确认"
-                           if plan.get("image_recovery_policy") else "边界确认达到 80% 继续，成像提示留档")
-        elif plan.get("post_block_recovery") == "clean-and-rescan-v1":
-            details.append("未确认目标围栏时自动补清重扫")
-        elif plan.get("recover_local_streaks") is True and plan.get("recover_double_tip") is True:
-            details.append("重影或成片横向拖痕可补清，共 1 次")
-        elif plan.get("recover_double_tip") is True:
-            details.append("双针尖重影可补清 1 次")
-        if plan.get("offset_nm") is not None:
-            details.append(f"中心偏移 {plan['offset_nm']:g} nm")
-        if plan.get("completion_policy") == CORRAL_COMPLETION_POLICY:
-            details.append("任一复扫图确认全部边界且圈内为空即成功停止")
-        if plan.get("scan_center_policy") == CORRAL_RECENTER_POLICY:
-            details.append("偏移时在概览内回中复扫")
-        self.recipe.setText("　".join(details))
-        self.recipe.setVisible(bool(details))
-        prior = events[:index + 1] if index is not None else ()
-        total = len(plan.get("targets", ()))
-        # Count molecules at the selected step, not acquisition frames or retry events.
-        picked, removed = set(), set()
-        for step in prior:
-            number, stage = step.get("target"), step.get("stage")
-            if type(number) is not int or not 1 <= number <= total:
-                continue
-            if (stage == "pickup" and step.get("readback") is not None) or stage in ("clean", "verification", "result"):
-                picked.add(number)
-            if stage == "result":
-                if step.get("decision") == "removed":
-                    removed.add(number)
-                else:
-                    removed.discard(number)
-            elif stage == "tip_recovery":
-                removed.discard(number)
-        progress = f"计划 {total} 颗 · 已完成提取动作 {len(picked)} 颗 · 复扫确认移除 {len(removed)} 颗" if record else ""
-        region_mode = plan.get("mode") == "clear_region"
-        if region_mode:
-            last_region = next((e for e in reversed(prior) if e.get("stage") == "region"), None)
-            remaining = last_region.get("remaining_count") if last_region else None
-            progress = f"初始圈内 {total} 颗"
-            if last_region:
-                progress += f" · 最近一次观测剩余 {remaining} 颗" if remaining is not None else " · 占据情况未确认"
-                region_evidence = last_region.get("evidence") or {}
-                if region_evidence.get("boundary_confirmed") is not None:
-                    progress += f" · 边界 {region_evidence['boundary_confirmed']}/{region_evidence['boundary_total']}"
-        hint = event.get("message") or ("已保存规划" if record else "暂无围栏任务")
-        result = event
-        if (not region_mode and event.get("stage") == "finish" and event.get("target")
-                and not event.get("stop_reason")):
-            result = next((step for step in reversed(prior) if step.get("stage") == "result"
-                           and step.get("target") == event["target"]
-                           and step.get("attempt") == event.get("attempt")), {})
-            if result.get("message"):
-                hint = f"第 {event['target']} 颗已暂停 · {result['message']}"
-        if result.get("decision") == "uncertain" and result.get("target_before") is not None:
-            pair = next((p for p in result.get("molecule_pairs") or ()
-                         if p.get("before") == result["target_before"]), {})
-            detail = pair.get("reason") if pair.get("status") == "uncertain" else None
-            if detail and detail not in hint:
-                hint += f" 目标比对：{detail}。"
-        evidence = result.get("evidence") or {}
-        registration = evidence.get("registration") or {}
-        if registration.get("verified"):
-            dx, dy = registration["shift_px"]
-            hint += f"　前图 → 复扫平移 Δx {dx:+.1f}、Δy {dy:+.1f} px（右、下为正）"
-        self.message.setText("\n".join(item for item in (progress, hint) if item))
-        # End-of-run events can follow the final scan without carrying their own images.
-        related = next((e for e in reversed(prior) if e.get("before_scan_id") or e.get("after_scan_id")), {})
-        before = related.get("before_scan_id") or record.get("plan", {}).get("source_id")
-        after = related.get("after_scan_id")
-        if event.get("stage") == "baseline" and region_mode:
-            after = event.get("scan_id")
-        elif event.get("stage") == "baseline":
-            before, after = event.get("scan_id") or before, None
-        elif event.get("stage") == "verification":
-            after = event.get("scan_id") or after
-        elif region_mode and event.get("stage") == "region":
-            # Use only the frame to which this observation belongs.
-            after = event.get("scan_id")
-        stage = next((e.get("scan_stage") or e["stage"] for e in reversed(prior)
-                      if after and e.get("scan_id") == after and
-                      (e.get("scan_stage") or e.get("stage") in {"baseline", "verification"})), None)
-        caption = {"baseline": "操作前观测", "verification": "提取后复扫"}.get(stage, "原组装区复扫")
-        self.after_title.setText(caption if region_mode else "原组装区复扫")
-        if event.get("stage") == "recenter":
-            titles = {"center_verified": "回中复扫 · 已核对", "center_unconfirmed": "回中复扫 · 未确认",
-                      "center_requested": "回中前 · 黄线为预计位置"}
-            self.after_title.setText(titles.get(event.get("decision"), "原组装区复扫"))
-        source = plan.get("source_id")
-        active = event.get("target") if event.get("stage") not in {"pattern", "operator_checked"} else None
-        pickup = next((e for e in reversed(prior) if e.get("stage") == "pickup" and
-                       e.get("before_scan_id") == before and e.get("target") == active
-                       and e.get("attempt") == event.get("attempt")), {})
-        left = source if self.before_view.currentIndex() == 0 and source else before
-        for i, (canvas, scan_id) in enumerate(zip(self.images, (left, after))):
-            xy = pickup.get("xy_m") if i == 0 and scan_id == before else None
-            key = (scan_id, xy)
-            if self._loaded[i] == key:
-                continue
-            self._loaded[i] = None if scan_id else key
-            self._annotatable[i] = False
-            canvas.clear()
-            if scan_id and self.load_scan:
-                try:
-                    scan = self.load_scan(scan_id)
-                    if scan is not None:
-                        level = (scan.grid_context or {}).get("height_calibration") != "display_grayscale"
-                        canvas.set_image(scan.channels["Z"], level=level)
-                        self._loaded[i] = key
-                        self._annotatable[i] = bool(self._can_annotate and self._can_annotate(scan))
-                        if xy is not None:
-                            px = stm_to_pixel(PhysicalPoint(*xy), scan.config)
-                            canvas.set_selected_point(px.u, px.v)
-                except (OSError, ValueError, KeyError) as exc:
-                    self.message.setText(f"扫描图读取失败 · {exc}")
-        self._sync_annotation_buttons()
-        shown = self._loaded[0][0] if self._loaded[0] else None
-        self._show_plan_targets({} if region_mode else plan, shown, active, pickup)
-        self._rescan_target.clear()
-        shown_after = self._loaded[1][0] if self._loaded[1] else None
-        for scan_id, (outline, centers) in zip((shown, shown_after), self.region_layers):
-            outline.clear()
-            centers.clear()
-            if region_mode and scan_id:
-                observation = next((e for e in reversed(prior)
-                                    if e.get("stage") == "region" and e.get("scan_id") == scan_id), {})
-                polygon = observation.get("outline_px") or ()
-                occupants = observation.get("occupied_centers_px") or ()
-                if scan_id == source and not observation:
-                    polygon = plan.get("outline") or ()
-                    occupants = [t["molecule"]["center"] for t in plan.get("targets", ())]
-                if polygon:
-                    ring = np.asarray([*polygon, polygon[0]], dtype=float)
-                    outline.setData(ring[:, 0], ring[:, 1])
-                if occupants:
-                    points = np.asarray(occupants, dtype=float)
-                    centers.setData(x=points[:, 0], y=points[:, 1])
-        if region_mode:
-            tip = "绿线为保留的分子边界，橙点为本帧识别到的圈内分子。"
-            if (shown_after and event.get("decision") == "center_requested"
-                    and event.get("target_outline_px") and event.get("offset_px")):
-                # The locator may show only part of the predicted ring. Never
-                # imply the whole wall or any pickups were verified on it.
-                for layer in self.region_layers[1]:
-                    layer.clear()
-                ring = np.rint(np.asarray(event["target_outline_px"]) + event["offset_px"]).astype(int)
-                height, width = self.images[1].image.shape
-                visible = []
-                for a, b in zip(ring, np.roll(ring, -1, axis=0)):
-                    ok, start, end = cv2.clipLine((0, 0, width, height), tuple(a), tuple(b))
-                    if ok:
-                        visible.extend((start, end))
-                if visible:
-                    self._rescan_target.setData(np.asarray(visible), connect="pairs")
-                tip = "黄线为原围栏的预计位置，调整中心后需重新扫描。"
-            self.before_view.setToolTip(tip)
-            for canvas in self.images:
-                canvas.setToolTip(tip)
-            return
-        self.images[1].setToolTip("黄框标出操作前目标经平移校正后在本次复扫中的对应位置。")
-        if shown_after and result.get("after_scan_id") == shown_after and registration.get("verified"):
-            corners = np.asarray(evidence.get("target_corners_after_px"), dtype=float)
-            if corners.shape == (4, 2) and np.isfinite(corners).all():
-                ring = np.vstack((corners, corners[0]))
-                self._rescan_target.setData(ring[:, 0], ring[:, 1], connect="all")
-
-    def _show_plan_targets(self, plan, scan_id, active, pickup):
-        """Draw saved plan positions; use only evidence belonging to the displayed frame."""
-        source = plan.get("source_id")
-        on_source = scan_id == source
-        registered = bool(scan_id and pickup.get("before_scan_id") == scan_id)
-        view = (self.record and self.record.get("id"), scan_id, active,
-                None if on_source else (pickup.get("target"), pickup.get("attempt"), pickup.get("at")))
-        if view == self._target_view:
-            return
-        self._target_view = view
-        plot = self.images[0].plot
-        for item in self._target_items:
-            plot.removeItem(item)
-        self._target_items.clear()
-        self._outline.clear()
-        if on_source or not scan_id:
-            tip = "橙框和编号对应移除计划，黄框标出本步目标。"
-        elif registered and pickup.get("plan_shift_px") is not None:
-            tip = "黄框标出本步定位到的分子，其余框标出漂移校正后的计划位置。"
-        else:
-            tip = "本帧缺少计划位置的定位记录。选择“移除计划原图”可查看全部目标。"
-        self.before_view.setToolTip(tip)
-        self.images[0].setToolTip(tip)
-        if not scan_id:
-            return
-        if on_source and plan.get("outline"):
-            polygon = np.asarray(plan["outline"] + plan["outline"][:1])
-            self._outline.setData(polygon[:, 0], polygon[:, 1])
-        if not on_source and not registered:
-            return
-        try:
-            shift = np.zeros(2) if on_source else np.asarray(pickup.get("plan_shift_px"), dtype=float)
-        except (TypeError, ValueError):
-            shift = np.array([])
-        for number, target in enumerate(plan.get("targets", ()), 1):
-            current = number == active
-            measured = pickup.get("target_corners_px") if current and not on_source else None
-            try:
-                corners = np.asarray(measured if measured is not None else target["molecule"]["corners"], dtype=float)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if corners.shape != (4, 2):
-                continue
-            if measured is None:
-                if shift.shape != (2,):
-                    continue
-                corners = corners + shift
-            if not np.isfinite(corners).all():
-                continue
-            ring = np.vstack((corners, corners[0]))
-            color = "#ffd166" if current else "#f4a567"
-            box = pg.PlotCurveItem(ring[:, 0], ring[:, 1], pen=pg.mkPen(color, width=2.5 if current else 1.4))
-            label = pg.TextItem(str(number), color=color, fill=pg.mkBrush(28, 31, 36, 185), anchor=(.5, 1))
-            label.setPos(*corners[np.argmin(corners[:, 1])])
-            for item in (box, label):
-                item.setZValue(12 if current else 10)
-                plot.addItem(item, ignoreBounds=True)
-                self._target_items.append(item)
-
-    def _acknowledge(self):
-        if self.locked or not self.record or QMessageBox.question(
-                self, "结束待核对任务", "已在仪器上核对反馈、Z 状态和针尖位置，并结束本任务？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            self.store.acknowledge(self.record["id"], operator_confirmed=True)
-            self.refresh()
-        except (OSError, ValueError, RuntimeError, PermissionError) as exc:
-            self.message.setText(str(exc))
 
 
 class CorralPage(QWidget):
@@ -467,10 +44,10 @@ class CorralPage(QWidget):
     run_started = Signal(str, str)
     run_saved = Signal()
     SECTIONS = (
-        ("corral_scan", "样本扫描"),
-        ("corral_label", "分子标注与训练"),
-        ("corral_plan", "移除计划"),
-        ("corral_run", "构筑进度"),
+        ("corral_scan", "Sample scan"),
+        ("corral_label", "Label and train"),
+        ("corral_plan", "Removal plan"),
+        ("corral_run", "Progress"),
     )
 
     def __init__(self, pose_page, settings=None):
@@ -503,32 +80,34 @@ class CorralPage(QWidget):
         self._section = "corral_scan"
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(12, 12, 12, 10)
         layout.setSpacing(8)
-        self.back = _button("返回地图", self.show_map)
-        layout.addWidget(self.back, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.back = QPushButton("Back to map", clicked=self.show_map)
+        header = QHBoxLayout()
+        header.addWidget(self.back, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        header.addWidget(pose_page.training_controls, 1)
+        layout.addLayout(header)
         self.back_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.back_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.back_shortcut.activated.connect(self.show_map)
-        layout.addWidget(pose_page.training_controls)
         self.views = QStackedWidget()
         layout.addWidget(self.views, 1)
         self.map_view = QWidget()
         map_layout = QHBoxLayout(self.map_view)
         map_layout.setContentsMargins(0, 0, 0, 0)
+        map_layout.setSpacing(12)
         map_layout.addWidget(self._build_sample_map(), 1)
         self.scan_settings = self._build_scan()
-        self.scan_settings.setFixedWidth(320)
         map_layout.addWidget(self.scan_settings)
         self.views.addWidget(self.map_view)
         self.label_view = QWidget()
         annotation_layout = QVBoxLayout(self.label_view)
         annotation_layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
-        row.addWidget(QLabel("标注图"))
+        row.addWidget(QLabel("Label frame"))
         self.label_source = QComboBox()
         self.label_source.setMinimumWidth(210)
-        self.label_source.setAccessibleName("标注图")
+        self.label_source.setAccessibleName("Label frame")
         self.label_source.currentIndexChanged.connect(self._choose_label)
         row.addWidget(self.label_source, 1)
         self.label_source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -540,7 +119,7 @@ class CorralPage(QWidget):
         self.run_view = QWidget()
         run_layout = QVBoxLayout(self.run_view)
         run_layout.setContentsMargins(0, 0, 0, 0)
-        self.follow_button = _button("返回当前进度", self._follow_run)
+        self.follow_button = QPushButton("Follow live", clicked=self._follow_run)
         run_layout.addWidget(self.follow_button, alignment=Qt.AlignmentFlag.AlignRight)
         self.evidence = CorralEvidence()
         self.evidence.annotation_requested.connect(self.open_record_annotation)
@@ -553,18 +132,15 @@ class CorralPage(QWidget):
         self.status.setObjectName("page_meta")
         self.status.setWordWrap(True)
         bar.addWidget(self.status, 1)
-        self.stop = _button("停止", self.request_stop)
+        self.stop = QPushButton("Stop", clicked=self.request_stop)
         self.stop.setProperty("role", "danger")
-        button_size = self.stop.sizePolicy()
-        button_size.setRetainSizeWhenHidden(True)
-        self.stop.setSizePolicy(button_size)
         bar.addWidget(self.stop)
         layout.addLayout(bar)
         self.views.currentChanged.connect(self._view_changed)
         self.progress.connect(self._update_progress)
         self.overview_ready.connect(self._overview_captured)
         self.source_ready.connect(self._source_captured)
-        self.scan_preview.connect(self.scan_canvas.show_live)
+        self.scan_preview.connect(self._display_live)
         self.run_started.connect(self._on_run_started)
         self.run_saved.connect(self._reload_run_records)
         pose_page.model_changed.connect(self._model_changed)
@@ -573,73 +149,66 @@ class CorralPage(QWidget):
         pose_page.grid_completed.connect(self.show_map)
         self._view_changed(0)
 
-    @staticmethod
-    def _inspector():
-        inspector = QWidget()
-        inspector.setProperty("surface", "inspector")
-        controls = QVBoxLayout(inspector)
-        controls.setContentsMargins(12, 12, 12, 12)
-        controls.setSpacing(8)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.viewport().setAutoFillBackground(False)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(inspector)
-        return scroll, controls
-
     def _build_sample_map(self):
         self.scan_canvas = SampleMap(map_clicks=True)
         self.scan_canvas.position_clicked.connect(self._map_clicked)
-        self.scan_canvas.plot.setToolTip("单击选格，双击打开。拖动平移，滚轮缩放。")
+        self.scan_canvas.plot.setToolTip("Click to select. Double-click to open. Drag to pan and scroll to zoom.")
         surface = QWidget()
         layout = QVBoxLayout(surface)
         layout.setContentsMargins(0, 0, 0, 0)
         toolbar = QHBoxLayout()
-        self.map_title = QLabel("样本地图")
+        self.map_title = QLabel("Sample map")
+        self.map_title.setObjectName("page_title")
         toolbar.addWidget(self.map_title)
         toolbar.addStretch()
-        toolbar.addWidget(_button("全图", self.scan_canvas.fit))
+        self.fit_map = QPushButton("Fit", clicked=self.scan_canvas.fit)
+        toolbar.addWidget(self.fit_map)
         layout.addLayout(toolbar)
+        self.empty_map = QLabel("Scan the overview to locate the first 20 nm cell.")
+        self.empty_map.setObjectName("canvas_empty_state")
+        self.empty_map.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_map.setWordWrap(True)
+        layout.addWidget(self.empty_map, 1)
         layout.addWidget(self.scan_canvas, 1)
         footer = QHBoxLayout()
         self.map_legend = QLabel()
         self.map_legend.setObjectName("page_meta")
+        self.map_legend.setWordWrap(True)
         footer.addWidget(self.map_legend, 1)
-        self.open_cell = _button("标注此格", self._open_selected_cell)
+        self.open_cell = QPushButton("Label cell", clicked=self._open_selected_cell)
         footer.addWidget(self.open_cell)
         layout.addLayout(footer)
         return surface
 
     def _build_scan(self):
-        page, controls = self._inspector()
-        form = QFormLayout()
-        self.x, self.y = xy_inputs(form, "中心", 0.)
-        form.addRow("范围 X/Y", QLabel("100 × 100 nm"))
-        controls.addLayout(form)
-        self.scan_more = _button("扫描设置…", lambda: self.settings_dialog.show_for("scan"))
+        page = ScanPanel()
+        controls = page.controls
+        self.x, self.y = xy_inputs(page.form, "Center", 0.)
+        page.form.addRow("Size X/Y", QLabel("100 × 100 nm"))
+        self.scan_more = QPushButton("Scan settings…", clicked=lambda: self.settings_dialog.show_for("scan"))
         controls.addWidget(self.scan_more)
-        self.scan_overview = _button("开始扫描", lambda: self._scan_overview())
+        self.scan_overview = QPushButton("Start scan", clicked=lambda: self._scan_overview())
         self.scan_overview.setProperty("role", "primary")
-        self.scan_overview.setToolTip("先扫 100 × 100 nm 概览，自动识别组装区域，再实扫优先推荐的 20 × 20 nm 区域。")
-        self.overview_only = _button("仅扫概览", lambda: self._scan_overview(only_overview=True))
-        self.scan_direct = _button("直接扫 20 nm 格", self._scan_direct_source)
-        self.scan_direct.setToolTip("按中心 X/Y 直接采集新的 20 nm 图，复用已有概览定位裸金；构筑中止后无需重扫概览。")
+        self.scan_overview.setToolTip("Scan a 100 × 100 nm overview, locate molecular assemblies and acquire the first recommended 20 × 20 nm cell.")
+        self.overview_only = QPushButton("Overview only", clicked=lambda: self._scan_overview(only_overview=True))
+        self.scan_direct = QPushButton("Scan 20 nm cell", clicked=self._scan_direct_source)
+        self.scan_direct.setToolTip("Acquire a 20 nm scan at X/Y and reuse the overview to locate bare gold.")
         actions = QHBoxLayout()
         actions.addWidget(self.overview_only)
         actions.addWidget(self.scan_direct)
         controls.addLayout(actions)
         self.grid_numbers = QLabel()
         self.grid_numbers.setWordWrap(True)
+        self.grid_numbers.setObjectName("page_meta")
         controls.addWidget(self.grid_numbers)
-        self.grid_legend = QLabel("青框建议 · 黄框已选 · 绿框已扫")
+        self.grid_legend = QLabel("Cyan · Suggested     Yellow · Selected     Green · Scanned")
         self.grid_legend.setObjectName("page_meta")
         self.grid_legend.setWordWrap(True)
         controls.addWidget(self.grid_legend)
-        self.scan_source = _button("实扫所选 20 nm 格", self._scan_sources)
+        self.scan_source = QPushButton("Scan selected cells", clicked=self._scan_sources)
         controls.addWidget(self.scan_source)
         controls.addStretch()
-        controls.addWidget(self.scan_overview)
+        page.panel.addWidget(self.scan_overview)
         self.scan_lines = {name: self._line(self.scan_canvas, color) for name, color in
                            (("candidate", "#75b4bc"), ("selected", "#ffd166"))}
         return page
@@ -648,28 +217,28 @@ class CorralPage(QWidget):
         self.plan_canvas = STMCanvas()
         self.plan_canvas.set_point_selection_enabled(True)
         self.plan_canvas.point_clicked.connect(self._plan_clicked)
-        self.plan_canvas.setToolTip("依次点击相连的边界分子，点回首颗闭合。绿框为边界，橙框为圈内分子，黄点为提取位置。")
+        self.plan_canvas.setToolTip("Select adjacent molecules and click the first again to close. Green marks the boundary, orange the interior and yellow the pickup sites.")
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
-        row.addWidget(QLabel("当前格"))
+        row.addWidget(QLabel("Current cell"))
         self.plan_source = QComboBox()
         self.plan_source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.plan_source.setAccessibleName("当前格")
+        self.plan_source.setAccessibleName("Current cell")
         self.plan_source.currentIndexChanged.connect(self._choose_plan)
         row.addWidget(self.plan_source, 1)
-        self.undo_boundary = _button("撤回一颗", self._undo_boundary)
-        self.clear_boundary = _button("清空边界", self._clear_boundary)
-        self.close_boundary = _button("闭合边界", self._close_boundary)
+        self.undo_boundary = QPushButton("Undo", clicked=self._undo_boundary)
+        self.clear_boundary = QPushButton("Clear", clicked=self._clear_boundary)
+        self.close_boundary = QPushButton("Close boundary", clicked=self._close_boundary)
         for button in (self.undo_boundary, self.clear_boundary, self.close_boundary):
             row.addWidget(button)
         layout.addLayout(row)
         layout.addWidget(self.plan_canvas, 1)
 
-        depths = "、".join(f"{v:g}" for v in PICKUP_DEPTHS_PM)
+        depths = ", ".join(f"{v:g}" for v in PICKUP_DEPTHS_PM)
         self.settings_dialog.pickup_note.setText(
-            f"提取沿用上方工作点和停留时间。深度依次为 {depths} pm，换目标后从首档开始。")
+            f"Pickup uses these settings and hold time. Depths {depths} pm. Each target starts at the first depth.")
 
         self.plan_actions = QWidget()
         self.plan_actions.setProperty("surface", "inspector")
@@ -684,19 +253,19 @@ class CorralPage(QWidget):
         panel.addLayout(actions)
         self.offset = number(.6, " nm", 0, 5, step=.1)
         self.offset.setFixedWidth(108)
-        self.offset.setAccessibleName("提取偏移")
-        self.offset.setToolTip("从分子中心沿主轴向围栏内侧偏移。")
-        actions.addWidget(QLabel("提取偏移"))
+        self.offset.setAccessibleName("Pickup offset")
+        self.offset.setToolTip("Move inward along the molecular axis from the center.")
+        actions.addWidget(QLabel("Pickup offset"))
         actions.addWidget(self.offset)
         actions.addStretch(1)
-        self.infer = _button("识别全部格", self._predict)
+        self.infer = QPushButton("Detect all cells", clicked=self._predict)
         actions.addWidget(self.infer)
-        self.settings_button = _button("实验设置…", lambda: self.settings_dialog.show_for("corral"))
+        self.settings_button = QPushButton("Settings…", clicked=lambda: self.settings_dialog.show_for("corral"))
         actions.addWidget(self.settings_button)
-        self.confirm = QCheckBox("已核对配方")
-        self.confirm.setToolTip("核对 Z 方向和本轮提取配方。裸金清针点由软件选取。")
+        self.confirm = QCheckBox("Recipe verified")
+        self.confirm.setToolTip("Verify the Z direction and pickup recipe. The software selects bare gold sites.")
         actions.addWidget(self.confirm)
-        self.start = _button("开始构筑", self._run)
+        self.start = QPushButton("Start run", clicked=self._run)
         self.start.setProperty("role", "primary")
         actions.addWidget(self.start)
         self.plan_lines = {name: self._line(self.plan_canvas, color) for name, color in
@@ -842,9 +411,9 @@ class CorralPage(QWidget):
             if scan is None and self.load_scan is not None:
                 scan = self.load_scan(scan_id)
             if scan is None or scan.id != scan_id or not self.pose_page.can_open(scan):
-                raise ValueError("此记录没有可标注的完整 20 nm 原始扫描图")
+                raise ValueError("No complete 20 nm scan to label in this record")
         except (OSError, ValueError, KeyError) as error:
-            self.status.setText(f"无法打开记录图 · {error}")
+            self.status.setText(f"Cannot open scan · {error}")
             return False
         if scan_id not in self.sources:
             self.sources[scan_id] = scan
@@ -930,7 +499,7 @@ class CorralPage(QWidget):
 
         def failed(exc):
             if isinstance(exc, CancelledError):
-                self.status.setText("操作已停止")
+                self.status.setText("Operation stopped")
             else:
                 self.status.setText(str(exc))
             try:
@@ -947,8 +516,8 @@ class CorralPage(QWidget):
             return
         center = self.x.value(), self.y.value()
         if not self._confirm_scan(
-            f"中心 ({center[0]:g}, {center[1]:g}) nm · 100 × 100 nm",
-            "只扫描概览。" if only_overview else "扫完概览后，自动实扫并打开优先推荐的 20 × 20 nm 格。",
+            f"Center ({center[0]:g}, {center[1]:g}) nm · 100 × 100 nm",
+            "Acquire the overview only." if only_overview else "Acquire the overview and open the first recommended 20 × 20 nm cell after scanning it.",
         ):
             return
         settings = self.settings_dialog.scan_settings()
@@ -963,17 +532,17 @@ class CorralPage(QWidget):
             overview = service.acquire_overview(
                 center, operator_confirmed=True, cancel_event=stop, imaging=imaging,
                 on_progress=self.progress.emit, on_preview=self._preview_scan)
-            self.progress.emit("100 × 100 nm 概览已完成 · 正在识别分子组装区域")
+            self.progress.emit("Overview acquired · Locating assemblies")
             suggested = service.suggest_cells(overview)
             self.overview_ready.emit(overview, suggested)
             if stop.is_set():
-                raise CancelledError("扫描已停止")
+                raise CancelledError("Scan stopped")
             selected = () if only_overview else suggested[:1]
             if selected:
                 key, config = selected[0]
                 self.progress.emit(
-                    f"已识别 {len(suggested)} 个组装候选区域 · 自动扫描 {key} · "
-                    f"中心 ({config.center_x_nm:.2f}, {config.center_y_nm:.2f}) nm · 20 × 20 nm")
+                    f"{len(suggested)} candidates · Scanning {key} · "
+                    f"Center ({config.center_x_nm:.2f}, {config.center_y_nm:.2f}) nm · 20 × 20 nm")
             self._acquire_cells(service, overview, selected, stop)
             return len(selected)
 
@@ -983,11 +552,11 @@ class CorralPage(QWidget):
         try:
             summary = self.settings_dialog.scan_summary()
         except ValueError as error:
-            QMessageBox.warning(self, "扫描设置", str(error))
+            QMessageBox.warning(self, "Scan settings", str(error))
             return False
         text = f"{detail}\n{action}\n512 × 512 px\n{summary}"
         answer = QMessageBox.question(
-            self, "开始扫描", text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            self, "Start scan", text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         return answer == QMessageBox.StandardButton.Yes
@@ -1012,7 +581,7 @@ class CorralPage(QWidget):
         overview = self.overview
         keys = self.selected_cells or {self._focused_cell()}
         cells = tuple((key, cfg) for key, cfg in self.cells.items() if key in keys)
-        if not self._confirm_scan(f"局部实扫 {len(cells)} 格 · 20 × 20 nm", "实扫当前选定的格子。"):
+        if not self._confirm_scan(f"Scan selected cells ({len(cells)}) · 20 × 20 nm", "Acquire the selected cells."):
             return
         settings, factory = self.settings_dialog.scan_settings(), self.factory
         imaging = self.settings_dialog.imaging()
@@ -1033,8 +602,8 @@ class CorralPage(QWidget):
             return
         center = self.x.value(), self.y.value()
         if not self._confirm_scan(
-                f"中心 ({center[0]:g}, {center[1]:g}) nm · 20 × 20 nm",
-                "直接采集局部图，复用已有 100 nm 概览及裸金区域。"):
+                f"Center ({center[0]:g}, {center[1]:g}) nm · 20 × 20 nm",
+                "Reuse the 100 nm overview and its bare gold sites."):
             return
         settings, factory = self.settings_dialog.scan_settings(), self.factory
         imaging = self.settings_dialog.imaging()
@@ -1069,11 +638,11 @@ class CorralPage(QWidget):
     def _acquire_cells(self, service, overview, cells, stop, *, imaging=None):
         for index, (key, cfg) in enumerate(cells, 1):
             if stop.is_set():
-                raise CancelledError("扫描已停止")
+                raise CancelledError("Scan stopped")
             scan = service.acquire_source(
                 overview, (cfg.center_x_nm, cfg.center_y_nm), operator_confirmed=True, cell_id=key, imaging=imaging,
                 cancel_event=stop, on_preview=self._preview_scan,
-                on_progress=lambda text: self.progress.emit(f"局部格 {index}/{len(cells)} · {text}"))
+                on_progress=lambda text: self.progress.emit(f"Cell {index}/{len(cells)} · {text}"))
             self.source_ready.emit(key, scan)
 
     def _scan_done(self, count, *, open_first=False, prefer=None):
@@ -1084,18 +653,18 @@ class CorralPage(QWidget):
                 self._focus_map_source(scan_id, True)
                 # The scan job releases the shared busy state when this callback returns.
                 QTimer.singleShot(0, self._predict)
-                self.status.setText("已采用建议格")
+                self.status.setText("Suggestion selected")
             else:
                 self._focus_map_source(scan_id, True)
                 # Opening the editor precedes release of the completed scan job.
                 store = self.pose_page.store
                 QTimer.singleShot(0, lambda: self._try_preannotate_label(scan_id, store))
-                self.status.setText("已采用建议格 · 开始标注")
+                self.status.setText("Suggested cell ready to label")
             return
         if open_first:
-            self.status.setText("100 × 100 nm 概览已保存 · 未识别到满足覆盖条件的 20 × 20 nm 组装区域")
+            self.status.setText("Overview saved · No 20 nm cell meets the coverage criteria")
             return
-        self.status.setText(f"已实扫 {count} 格 · 双击地图格开始标注" if count else "点建议格选取，或在空白处补一个 20 nm 格")
+        self.status.setText(f"Scanned cells {count} · Double-click to label" if count else "Select a suggestion or click empty space to add a 20 nm cell")
 
     def _source_captured(self, key, scan):
         self.sources[scan.id] = scan
@@ -1185,7 +754,7 @@ class CorralPage(QWidget):
         for other in self.selected_cells | self.live_sources.keys():
             cfg = self.cells[other]
             if abs(cfg.center_x_nm - cell.center_x_nm) < limit and abs(cfg.center_y_nm - cell.center_y_nm) < limit:
-                self.status.setText("此格与已选或已扫格重叠")
+                self.status.setText("Cell overlaps a selected or scanned cell")
                 return False
         if key is None:
             self._manual_cell_count += 1
@@ -1214,7 +783,7 @@ class CorralPage(QWidget):
         self.views.setCurrentWidget(self.run_view)
         self._reload_run_records()
         if row is None:
-            self.status.setText("此格尚无构筑记录")
+            self.status.setText("No runs for this cell")
         self._sync()
 
     def _focus_map_source(self, scan_id, open_grid):
@@ -1239,6 +808,17 @@ class CorralPage(QWidget):
         return (abs(xy[0] - config.center_x_nm) <= config.size_x_nm / 2
                 and abs(xy[1] - config.center_y_nm) <= config.size_y_nm / 2)
 
+    def _display_live(self, scan):
+        self._show_map(True)
+        self.scan_canvas.show_live(scan)
+
+    def _show_map(self, present):
+        self.empty_map.setVisible(not present)
+        self.scan_canvas.setVisible(present)
+        self.fit_map.setVisible(present)
+        self.map_legend.setVisible(present)
+        self.open_cell.setVisible(bool(self.map_sources))
+
     def _render_map(self, *, fit=False, show_archive=True, prefer=None):
         overview = self.overview or (self.saved_overview if show_archive else None)
         if self.overview is not None:
@@ -1260,6 +840,7 @@ class CorralPage(QWidget):
             MapFrame(scan.id, scan.config, scan.created_at, ScanRole.INITIAL,
                      "overview" if scan is overview else "local") for scan in scans
         ]
+        self._show_map(bool(frames))
         self.scan_canvas.set_frames(frames, lambda scan_id: prepare_preview(by_id[scan_id]), fit=fit)
         self._update_source_pickers(prefer=prefer)
         self._reload_run_records()
@@ -1293,7 +874,7 @@ class CorralPage(QWidget):
             if section == "corral_scan":
                 colors[scan_id] = "#50c890"
             elif section == "corral_label":
-                colors[scan_id] = {"已完成": "#50c890", "草稿": "#be9ce8"}.get(
+                colors[scan_id] = {"Complete": "#50c890", "Draft": "#be9ce8"}.get(
                     self.annotation_states.get(scan_id), "#75b4bc")
             elif scan_id in self.outlines:
                 colors[scan_id] = "#ffd166"
@@ -1308,12 +889,12 @@ class CorralPage(QWidget):
                         xy = pixel_to_stm(point, scan.config)
                         sites.append((xy.x * 1e9, xy.y * 1e9))
         self.scan_canvas.set_points_nm(sites)
-        self.map_title.setText(f"样本地图 · {len(self.map_sources)} 格" if self.map_sources else "样本地图")
+        self.map_title.setText(f"Sample map · Cells {len(self.map_sources)}" if self.map_sources else "Sample map")
         self.map_legend.setText({
-            "corral_scan": "点击选格 · 双击标注",
-            "corral_label": "双击标注 · 绿框已完成 · 紫框草稿",
-            "corral_plan": "双击格子圈定边界 · 黄点为提取位置",
-            "corral_run": "双击查看结果 · 绿框完成 · 红框暂停或异常",
+            "corral_scan": "Click to select · Double-click to label",
+            "corral_label": "Double-click to label · Green complete · Purple draft",
+            "corral_plan": "Double-click to draw a boundary · Yellow marks pickup sites",
+            "corral_run": "Double-click for results · Green complete · Red paused or failed",
         }[section])
 
     def _reload_run_records(self):
@@ -1369,7 +950,7 @@ class CorralPage(QWidget):
                     center = f"({cfg.center_x_nm:g}, {cfg.center_y_nm:g}) nm"
                     label = f"{cell} · {acquired:%H:%M}" if cell else center
                     if scan.id not in self.map_sources:
-                        label = f"归档 · {label}"
+                        label = f"Archive · {label}"
                     combo.addItem(label, scan.id)
                     combo.setItemData(combo.count() - 1, f"{center} · {acquired:%m-%d %H:%M:%S}",
                                       Qt.ItemDataRole.ToolTipRole)
@@ -1427,7 +1008,7 @@ class CorralPage(QWidget):
             for index, (key, frame) in enumerate(fields, 1):
                 if stop.is_set():
                     break
-                self.progress.emit(f"识别分子 · {index}/{len(fields)} 格")
+                self.progress.emit(f"Detecting molecules · Cell {index}/{len(fields)}")
                 found[key] = tuple(service.detect(frame))
             return found
 
@@ -1435,7 +1016,7 @@ class CorralPage(QWidget):
             self.predictions.update(found)
             self._refresh_plan()
             detected = sum(len(molecules) for molecules in found.values())
-            self.status.setText(f"已识别 {len(found)}/{len(fields)} 格 · {detected} 颗分子")
+            self.status.setText(f"Cells {len(found)}/{len(fields)} · Molecules {detected}")
 
         self._job(work, ready, require_stm=False)
 
@@ -1563,14 +1144,14 @@ class CorralPage(QWidget):
             completed = 0
             for index, (source, boundary) in enumerate(fields, 1):
                 if stop.is_set():
-                    raise CancelledError("围栏任务已停止")
+                    raise CancelledError("Run stopped")
                 run_id = service.create_region_plan(overview, source, boundary, recipe,
                                                      offset_nm=offset, auto_clean=auto_clean)
                 self.run_started.emit(run_id, source.id)
                 try:
                     state = service.run(
                         run_id, operator_confirmed=True, cancel_event=stop,
-                        on_progress=lambda text: self.progress.emit(f"构筑 {index}/{len(fields)} 格 · {text}"))
+                        on_progress=lambda text: self.progress.emit(f"Cell {index}/{len(fields)} · {text}"))
                 finally:
                     self.run_saved.emit()
                 if state != "completed":
@@ -1580,8 +1161,8 @@ class CorralPage(QWidget):
 
         def ready(result):
             completed, state = result
-            text = "构筑完成" if state == "completed" else "构筑已暂停"
-            self.status.setText(f"{text} · 完成 {completed}/{len(fields)} 格")
+            text = "Run complete" if state == "completed" else "Run paused"
+            self.status.setText(f"{text} · Completed cells {completed}/{len(fields)}")
             self._reload_run_records()
             self.records_changed.emit()
 
@@ -1616,34 +1197,34 @@ class CorralPage(QWidget):
             self.pose_page.stop()
         elif self.cancel is not None:
             self.cancel.set()
-            self.status.setText("正在停止…")
+            self.status.setText("Stopping…")
         self._sync()
 
     def _construction_blocker(self, idle, planned):
         if not idle:
-            return "请等当前任务结束。"
+            return "Wait for this task to finish."
         if not self.connected or self.factory is None:
-            return "请先连接 STM。"
+            return "Connect the STM first."
         if self.overview is None:
-            return "请在「样本扫描」取得本次连接的概览。"
+            return "Acquire a new overview in Sample scan after connecting."
         if not self.live_sources:
-            return "已取得概览。请回到「样本扫描」，在地图上选作业格，再点「实扫所选 20 nm 格」。"
+            return "Select cells in Sample scan and click Scan selected cells."
         if not planned:
             if self.checkpoint is None:
-                return "请先完成标注并训练围栏定位。"
+                return "Finish labeling and train a corral model."
             if not self.predictions:
-                return "请先点「识别全部格」。"
-            return "请在作业格内依次点选相连的边界分子，然后闭合边界。"
+                return "Run detection on all cells."
+            return "Select connected molecules and close the boundary."
         if any(not self._can_execute(scan.id) for scan, _ in planned):
-            return "请用本次连接实扫的作业格圈定边界。"
+            return "Use a cell acquired during this connection."
         try:
             self.settings_dialog.recipe()
         except ValueError as error:
-            return f"实验设置 · {error}"
+            return f"Settings · {error}"
         for scan, _ in planned:
             sites = list(self._preview_sites(scan))
             if sites and all(point is None for _, point in sites):
-                return "圈内分子均无可用的内侧落点，请调整提取偏移。"
+                return "No inward pickup site is available. Adjust the offset."
         return ""
 
     def _sync(self, *_):
@@ -1668,8 +1249,8 @@ class CorralPage(QWidget):
         focused = self._focused_cell() if located else None
         self.scan_source.setVisible(located)
         self.scan_source.setEnabled(live and located and bool(self.selected_cells or focused))
-        self.scan_source.setText("重扫当前格" if focused and not self.selected_cells else "实扫所选 20 nm 格")
-        self.open_cell.setText({"corral_plan": "打开此格", "corral_run": "查看此格"}.get(section, "标注此格"))
+        self.scan_source.setText("Rescan cell" if focused and not self.selected_cells else "Scan selected cells")
+        self.open_cell.setText({"corral_plan": "Open cell", "corral_run": "View cell"}.get(section, "Label cell"))
         can_open_annotation = annotation_available and section in {"corral_scan", "corral_label"}
         self.open_cell.setEnabled((idle or can_open_annotation or section == "corral_run")
                                   and self.scan_canvas.selected_scan_id in self.map_sources)
@@ -1679,15 +1260,15 @@ class CorralPage(QWidget):
         pending = self.map_sources.keys() - self.predictions.keys()
         self.infer.setEnabled(idle and self.factory is not None and self.checkpoint is not None and bool(pending))
         self.infer.setVisible(self.checkpoint is not None and bool(pending))
-        self.infer.setText("识别待处理格" if self.predictions else "识别全部格")
+        self.infer.setText("Detect remaining" if self.predictions else "Detect all cells")
         planned = tuple(self._planned_fields())
         blocker = self._construction_blocker(idle, planned)
         ready = not blocker
         if not ready:
             self._invalidate_confirmation()
         self.start.setEnabled(ready and self.confirm.isChecked())
-        self.start.setText(f"开始构筑 · {len(planned)} 格" if planned else "开始构筑")
-        self.start.setToolTip("按各格已闭合的分子边界依次执行。")
+        self.start.setText(f"Start run ({len(planned)})" if len(planned) > 1 else "Start run")
+        self.start.setToolTip("Run cells in order using their closed boundaries.")
         self.confirm.setEnabled(ready)
         stoppable = self.cancel is not None and not self.cancel.is_set()
         self.stop.setEnabled(stoppable or self._training)
@@ -1698,9 +1279,10 @@ class CorralPage(QWidget):
         self.evidence.set_annotation_enabled(annotation_available)
         for field in (self.x, self.y, self.offset):
             field.setEnabled(idle)
-        self.grid_numbers.setText(f"建议 {len(self.recommended_cells)} 格 · 已选 {len(self.selected_cells)} · 已扫 {len(self.live_sources)}"
-                                  if located else "100 × 100 nm 概览 · 自动实扫首个建议格")
+        self.grid_numbers.setText(f"{len(self.recommended_cells)} suggested · {len(self.selected_cells)} selected · {len(self.live_sources)} scanned"
+                                  if located else "100 nm overview and first recommended cell")
         self.grid_legend.setVisible(located)
+        self.grid_numbers.setVisible(located)
         key = self.plan_source.currentData()
         selected = self.boundaries.get(key, ())
         editable = self._plan_editable(key)
@@ -1710,13 +1292,13 @@ class CorralPage(QWidget):
         if not on_map and section == "corral_plan" and key in self.outlines:
             sites = list(self._preview_sites(self.sources[key]))
             unavailable = sum(point is None for _, point in sites)
-            summary = f"本格边界 {len(selected)} 颗 · 圈内 {len(sites)} 颗"
+            summary = f"Boundary {len(selected)} · Inside {len(sites)}"
             if unavailable:
-                summary += f" · {unavailable} 颗无内侧落点"
+                summary += f" · {unavailable} without an inward site"
         elif not on_map and section == "corral_plan" and key in self.predictions:
-            summary = f"已点选 {len(selected)} 颗边界分子 · 按相连顺序点选，点回首颗闭合"
+            summary = f"Boundary molecules {len(selected)} · Click the first to close"
         else:
-            summary = f"已圈定 {len(planned)} 格" if planned else ""
-        hint = blocker or ("" if self.confirm.isChecked() else "请核对配方并勾选「已核对配方」。")
-        self.count.setText("　".join(filter(None, (summary, hint))))
-        self.confirm.setToolTip(blocker or "核对 Z 方向和本轮提取配方。裸金清针点由软件选取。")
+            summary = f"Planned cells {len(planned)}" if planned else ""
+        hint = blocker or ("" if self.confirm.isChecked() else "Check the recipe and select Recipe verified.")
+        self.count.setText(" · ".join(filter(None, (summary, hint))))
+        self.confirm.setToolTip(blocker or "Verify the Z direction and pickup recipe. The software selects bare gold sites.")

@@ -24,10 +24,10 @@ class MoleculeImageQualityError(ValueError):
 def normalized_image(raw, *, check_signal=False, allow_flat=False):
     z = np.asarray(raw, dtype=np.float64)
     if z.ndim != 2 or z.shape[0] != z.shape[1] or z.shape[0] < 16:
-        raise ValueError("分子边界需要方形局部 Z 图。")
+        raise ValueError("Boundary detection requires a square local Z scan.")
     valid = np.isfinite(z)
     if valid.sum() < 16:
-        raise MoleculeImageQualityError("Z 图有效像素不足。")
+        raise MoleculeImageQualityError("Too few valid Z pixels.")
     values = z[valid]
     lo, hi = np.percentile(values, [1, 99])
     if hi <= lo:
@@ -35,20 +35,20 @@ def normalized_image(raw, *, check_signal=False, allow_flat=False):
     if hi <= lo:
         if allow_flat:
             return np.zeros(z.shape, np.float32), valid
-        raise MoleculeImageQualityError("Z 图缺少可分辨的对比度。")
+        raise MoleculeImageQualityError("Insufficient Z contrast.")
     img = np.where(valid, (z-lo)/(hi-lo), 0.5).clip(0, 1).astype(np.float32)
     if check_signal:
         # Scaling a featureless noise field to its own quantiles can make it
         # look as bright as a molecule. Require coherent contrast in native pixels.
         paired = valid[:, 1:] & valid[:, :-1]
         if not paired.any():
-            raise MoleculeImageQualityError("Z 图缺少相邻有效像素。")
+            raise MoleculeImageQualityError("No adjacent valid Z pixels.")
         differences = np.diff(img, axis=1)[paired]
         noise = np.median(np.abs(differences - np.median(differences))) / (0.6745 * np.sqrt(2))
         smooth = cv.GaussianBlur(img, (0, 0), 2)
         limits = np.percentile(smooth[valid], [0.1, 99.9])
         if np.ptp(limits) <= noise:
-            raise MoleculeImageQualityError("分子尺度的连续图像信号不足，无法可靠分割。")
+            raise MoleculeImageQualityError("Too little connected signal at the molecular scale for reliable segmentation.")
     return img, valid
 
 
@@ -87,16 +87,16 @@ class MoleculeMaskModel:
         fs = cv.FileStorage()
         try:
             if not fs.open(gzip.decompress(data).decode("utf-8"), cv.FILE_STORAGE_READ | cv.FILE_STORAGE_MEMORY):
-                raise ValueError("无法读取分子边界模型。")
+                raise ValueError("Cannot read the boundary model.")
             if fs.getNode("format_version").real() != 1:
-                raise ValueError("分子边界模型版本无效。")
+                raise ValueError("Unsupported boundary model version.")
             radius, min_area = (float(fs.getNode(key).real()) for key in ("radius", "min_area"))
             forest = cv.ml.RTrees_create()
             forest.read(fs.getNode("forest"))
             if not forest.isTrained() or not (0 < radius <= 2*MAP_PIXELS and min_area > 0):
-                raise ValueError("分子边界模型内容不完整。")
+                raise ValueError("Incomplete boundary model.")
         except (cv.error, gzip.BadGzipFile, EOFError) as exc:
-            raise ValueError("无法解析分子边界模型。") from exc
+            raise ValueError("Cannot parse the boundary model.") from exc
         finally:
             fs.release()
         self.model_id = sha256(data).hexdigest()
@@ -105,7 +105,7 @@ class MoleculeMaskModel:
 
     def predict(self, z):
         if self._forest is None and self._unet is None:
-            raise RuntimeError("尚未载入分子边界模型。")
+            raise RuntimeError("Load a boundary model first.")
         z = np.asarray(z)
         img, valid = normalized_image(z, check_signal=True)
         if self._unet is not None:

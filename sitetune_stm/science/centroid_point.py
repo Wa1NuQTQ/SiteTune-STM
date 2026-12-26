@@ -52,7 +52,7 @@ def locate_centroid_pca(
     foreground, origin, segmentation = _threshold_foreground(raw, bbox)
     local_v, local_u = np.nonzero(foreground)
     if local_u.size < 8:
-        raise PointLocalizationError("阈值前景像素不足，未生成施压点")
+        raise PointLocalizationError("Too few foreground pixels to position the tip")
     coordinates = np.column_stack((local_u + origin[0], local_v + origin[1])).astype(float)
     center = coordinates.mean(axis=0)
     # Every foreground pixel has equal area; intensity is deliberately not a weight.
@@ -85,19 +85,19 @@ def locate_centroid_pca(
     axis_reliable = anisotropy >= MIN_AXIS_ANISOTROPY
     if not axis_reliable:
         if offset != 0:
-            raise PointLocalizationError("目标缺少明确的 PCA 主轴，不能沿轴偏移；可将偏移设为 0 使用质心")
+            raise PointLocalizationError("No clear PCA axis. Use zero offset for the centroid.")
         warnings.append("weak_principal_axis")
     direction_px = axis_pixel if offset_unit == "px" else axis / metric
     with np.errstate(over="ignore", invalid="ignore"):
         selected = center + offset * direction_px
     if not np.isfinite(selected).all():
-        raise PointLocalizationError("沿 PCA 主轴偏移后的施压点无效")
+        raise PointLocalizationError("Invalid site after PCA offset")
     point = PixelPoint(float(selected[0]), float(selected[1]))
     if not (bbox.x <= point.u <= bbox.x + bbox.width
             and bbox.y <= point.v <= bbox.y + bbox.height
             and 0 <= point.u <= raw.shape[1] - 1
             and 0 <= point.v <= raw.shape[0] - 1):
-        raise PointLocalizationError("沿 PCA 主轴偏移后的施压点超出目标框或图像，请减小偏移")
+        raise PointLocalizationError("Offset exceeds the target or image. Reduce the distance.")
 
     local_point_u = round(point.u) - origin[0]
     local_point_v = round(point.v) - origin[1]
@@ -139,7 +139,7 @@ def _threshold_foreground(image: np.ndarray, bbox: BoundingBox) -> tuple[np.ndar
     x0, y0 = math.floor(bbox.x), math.floor(bbox.y)
     x1, y1 = math.ceil(bbox.x + bbox.width), math.ceil(bbox.y + bbox.height)
     if min(x1 - x0, y1 - y0) < 5:
-        raise PointLocalizationError("阈值定位的目标框过小")
+        raise PointLocalizationError("Target too small for thresholding")
     margin = max(3, round(.18 * max(bbox.width, bbox.height)))
     xa, ya = max(0, x0 - margin), max(0, y0 - margin)
     xb, yb = min(image.shape[1], x1 + margin), min(image.shape[0], y1 + margin)
@@ -148,7 +148,7 @@ def _threshold_foreground(image: np.ndarray, bbox: BoundingBox) -> tuple[np.ndar
     inside[y0 - ya:y1 - ya, x0 - xa:x1 - xa] = True
     low, high = np.percentile(image[y0:y1, x0:x1], (5, 95))
     if high <= low:
-        raise PointLocalizationError("目标图像缺少对比度，未生成质心")
+        raise PointLocalizationError("Insufficient contrast for a centroid")
     gray = np.clip((patch - low) / (high - low) * 255, 0, 255).round().astype(np.uint8)
     smooth = cv2.GaussianBlur(gray, (0, 0), .7)
     threshold, _ = cv2.threshold(smooth[inside].reshape(-1, 1), 0, 255,
@@ -163,13 +163,13 @@ def _threshold_foreground(image: np.ndarray, bbox: BoundingBox) -> tuple[np.ndar
                + ((yy - center_v) / (bbox.height * .3)) ** 2 <= 1)
     seed_area = (bright > 0) & central
     if not seed_area.any():
-        raise PointLocalizationError("目标框中心附近未找到阈值前景，未生成施压点")
+        raise PointLocalizationError("No foreground near the box center")
     distance = cv2.distanceTransform(bright, cv2.DIST_L2, 5)
     seed_v, seed_u = np.unravel_index(int(np.where(seed_area, distance, 0.).argmax()), distance.shape)
     _, labels, _, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
     label = int(labels[seed_v, seed_u])
     if not label:
-        raise PointLocalizationError("阈值前景种子已丢失，未生成施压点")
+        raise PointLocalizationError("Foreground seed lost. No site selected.")
     foreground = cv2.morphologyEx((labels == label).astype(np.uint8), cv2.MORPH_CLOSE,
                                   np.ones((3, 3), dtype=np.uint8)) > 0
     foreground &= inside

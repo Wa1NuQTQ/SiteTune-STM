@@ -4,9 +4,11 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QCursor, QPolygonF, QTransform
-from PySide6.QtWidgets import QGraphicsPolygonItem, QGraphicsRectItem, QLabel, QStackedLayout, QWidget
+from PySide6.QtWidgets import (
+    QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QLabel, QStackedLayout, QWidget,
+)
 
-from sitetune_stm.domain.experiment import molecule_pair_description
+from sitetune_stm.domain.experiment import PixelPoint, molecule_pair_description
 from sitetune_stm.science.leveling import height_display_levels, subtract_plane
 from sitetune_stm.ui.widgets.category_picker import class_color
 
@@ -19,9 +21,10 @@ class STMCanvas(QWidget):
     bbox_drawn = Signal(object)
     point_clicked = Signal(object)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, selectable_boxes=False) -> None:
         super().__init__(parent)
         self.setProperty("surface", "canvas")
+        self._selectable_boxes = selectable_boxes
         self._image: np.ndarray | None = None
         self._point_selection_enabled = False
         self.view_box = _DrawingViewBox()
@@ -38,6 +41,8 @@ class STMCanvas(QWidget):
         self.plot.getViewBox().setDefaultPadding(0.025)
         self.plot.getViewBox().setMouseEnabled(x=True, y=True)
         self.image_item = pg.ImageItem(axisOrder="row-major")
+        # Clip overlays at the scan boundary without changing measured box geometry.
+        self.image_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemClipsChildrenToShape)
         self.plot.addItem(self.image_item)
         self.point_heatmap_item = pg.ImageItem(axisOrder="row-major")
         self.point_heatmap_item.setZValue(3)
@@ -62,7 +67,6 @@ class STMCanvas(QWidget):
         self.plot.scene().sigMouseClicked.connect(self._scene_clicked)
         self._bbox_items: dict[str, pg.ROI] = {}
         self._bbox_colors: dict[str, str] = {}
-        self._bbox_labels: dict[str, pg.TextItem] = {}
         self._molecule_outlines = []
         self._selected_bbox_id: str | None = None
         self._selected_bbox_ids: set[str] = set()
@@ -73,10 +77,11 @@ class STMCanvas(QWidget):
             pen=pg.mkPen("#ffffff", width=2),
             brush=pg.mkBrush("#ff3b30"),
         )
-        self.target_item.setZValue(20)
+        # A measured position can coincide with the planned cross.
+        self.target_item.setZValue(22)
         self.plot.addItem(self.target_item)
 
-        self.empty_state = QLabel("暂无图像")
+        self.empty_state = QLabel("No image")
         self.empty_state.setObjectName("canvas_empty_state")
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_state.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -193,14 +198,19 @@ class STMCanvas(QWidget):
             self.predicted_point_item.setData([point.u], [point.v], size=point_size,
                                               pen=pg.mkPen("#39ed83", width=2 if point_size <= 10 else 3))
 
+    def set_review_point(self, xy, geometry=None) -> None:
+        """Show the commanded site in this frame, including the axis only when known."""
+        point = PixelPoint(*xy) if xy is not None else None
+        self.set_point_geometry(point, geometry, point_size=10, show_offset=False)
+
     def point_geometry_legend(self) -> str:
         labels = []
         if self.point_center_item.data.size:
-            labels.append('<span style="color:#a06f07">○</span> 分子中点')
+            labels.append('<span style="color:#a06f07">○</span> Center')
         if self.point_axis_arrow_item.xData is not None:
-            labels.append('<span style="color:#3277ad">→</span> 骨架方向')
+            labels.append('<span style="color:#3277ad">→</span> Axis')
         if self.predicted_point_item.data.size:
-            labels.append('<span style="color:#16864a">＋</span> 施压点')
+            labels.append('<span style="color:#16864a">＋</span> Site')
         return "&ensp;".join(labels)
 
     def set_selected_point(self, u: float, v: float, *, size: float = 12) -> None:
@@ -242,35 +252,24 @@ class STMCanvas(QWidget):
                 transform = QTransform(a, c, b, d, tx, ty)
                 roi.setPos(transform.map(roi.pos()))
                 roi.setTransform(roi.transform() * QTransform(a, c, b, d, 0, 0))
-                quad = quad @ projection[:, :2].T + projection[:, 2]
-            x, y = quad[quad[:, 1].argmin()]
         else:
             roi = _SelectableRectROI(annotation_id, (x, y), (width, height), color)
         roi.setZValue(10)
-        roi.sig_selected.connect(self._bbox_clicked)
-        self.plot.addItem(roi)
+        if self._selectable_boxes:
+            roi.sig_selected.connect(self._bbox_clicked)
+        else:
+            roi.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        if label:
+            roi.setToolTip(label)
+        roi.setParentItem(self.image_item)
         self._bbox_items[annotation_id] = roi
         self._bbox_colors[annotation_id] = color
-        if label:
-            text = pg.TextItem(
-                label,
-                color="#ffffff",
-                anchor=(0.0, 1.0),
-                fill=pg.mkBrush(color),
-            )
-            text.setZValue(12)
-            text.setPos(x, y)
-            self.plot.addItem(text)
-            self._bbox_labels[annotation_id] = text
 
     def remove_bbox(self, annotation_id: str) -> None:
         roi = self._bbox_items.pop(annotation_id, None)
         self._bbox_colors.pop(annotation_id, None)
-        label = self._bbox_labels.pop(annotation_id, None)
         if roi is not None:
-            self.plot.removeItem(roi)
-        if label is not None:
-            self.plot.removeItem(label)
+            self.plot.scene().removeItem(roi)
         if self._selected_bbox_id == annotation_id:
             self._selected_bbox_id = None
         self._selected_bbox_ids.discard(annotation_id)
@@ -281,7 +280,7 @@ class STMCanvas(QWidget):
 
     def clear_molecule_outlines(self):
         for item in self._molecule_outlines:
-            self.plot.removeItem(item)
+            self.plot.scene().removeItem(item)
         self._molecule_outlines.clear()
 
     def show_molecule_outlines(self, comparison, frame: str, *, aligned=False):
@@ -318,23 +317,23 @@ class STMCanvas(QWidget):
                 item = QGraphicsPolygonItem(QPolygonF([QPointF(x, y) for x, y in points]))
                 item.setPen(pen)
                 item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-                label = "前图" if frame == "before" else "后图"
-                tooltip = f"{label} {index + 1}：未取得配对结论"
+                label = "Before" if frame == "before" else "After"
+                tooltip = f"{label} {index + 1} · No match result"
                 if pair:
                     tooltip = molecule_pair_description(pair, evidence.get("target_before"))
                 elif index in excluded:
-                    tooltip = f"{label} {index + 1}：可见范围不足，已排除"
+                    tooltip = f"{label} {index + 1} · Excluded due to limited visibility"
                 elif frame == "after" and index in evidence.get("unassigned_after", ()):
-                    tooltip = f"后图 {index + 1}：未配对"
+                    tooltip = f"After {index + 1} · Unmatched"
                 if comparison.classification_mode:
-                    frame_class = f"类别 {category}" if category is not None else "无类别记录"
+                    frame_class = f"Class {category}" if category is not None else "Class unavailable"
                     tooltip = f"{label} {index + 1} · {frame_class}\n{tooltip}"
                 item.setToolTip(tooltip)
             else:
                 loop = np.vstack((points, points[0]))
                 item = pg.PlotCurveItem(loop[:, 0], loop[:, 1], pen=pen)
             item.setZValue(8)
-            self.plot.addItem(item, ignoreBounds=True)
+            item.setParentItem(self.image_item)
             self._molecule_outlines.append(item)
 
         if frame == "after" and comparison.alignment_matrix is not None:
@@ -348,16 +347,16 @@ class STMCanvas(QWidget):
                     item = QGraphicsPolygonItem(QPolygonF([QPointF(*point) for point in corners]))
                     item.setPen(pg.mkPen("#e68626", width=2))
                     item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-                    item.setToolTip("端部表观减弱 · 缺失未证实")
+                    item.setToolTip("Weaker end · Loss unconfirmed")
                     item.setZValue(9)
-                    self.plot.addItem(item, ignoreBounds=True)
+                    item.setParentItem(self.image_item)
                     self._molecule_outlines.append(item)
 
     def set_review_overlays_visible(self, visible: bool) -> None:
         """Toggle the archived point and rectangles without resetting the image or zoom."""
         for item in (self.target_item, self.predicted_point_item, self.point_center_item,
                      self.point_axis_item, self.point_axis_arrow_item, self.point_offset_item,
-                     *self._bbox_items.values(), *self._bbox_labels.values(), *self._molecule_outlines):
+                     *self._bbox_items.values(), *self._molecule_outlines):
             item.setVisible(visible)
 
     def select_bbox(self, annotation_id: str) -> None:

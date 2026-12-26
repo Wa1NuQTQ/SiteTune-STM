@@ -86,17 +86,17 @@ class IVSweepService:
         if not isinstance(config, (NativeIVConfig, IVSweepConfig)):
             raise TypeError("config must be NativeIVConfig or IVSweepConfig")
         if operator_confirmed is not True:
-            raise PermissionError("请先确认启动一次原生 Bias Spectroscopy")
+            raise PermissionError("Confirm one native Bias Spectroscopy sweep")
         apply_parameters = isinstance(config, NativeIVConfig)
         if not apply_parameters and (operator_settings_reviewed is not True or expected_snapshot is None):
-            raise PermissionError("旧批次配置须先读取并确认原生谱测设置")
+            raise PermissionError("Read and verify native settings for this legacy batch first.")
         event = cancel_event if cancel_event is not None else Event()
         with self.nanonis._operation_lock:
             if not self.nanonis.is_connected():
-                raise ConnectionError("请先连接 STM，再开始 I–V 扫描")
+                raise ConnectionError("Connect the STM before starting I–V")
             if event.is_set():
                 return IVSweepResult(config, (), IVSweepStatus.CANCELLED,
-                                    error="未启动原生谱测，未发送写指令")
+                                    error="Native sweep not started. No write sent.")
             initial_bias = None
             initial_feedback = None
             started = False
@@ -114,17 +114,17 @@ class IVSweepService:
                 else:
                     validate_native_settings(config, expected_snapshot)
                     if expected_snapshot.get("fingerprint") != iv_snapshot_fingerprint(expected_snapshot):
-                        raise ValueError("原生设置快照已改变，请重新读取并确认")
+                        raise ValueError("Native settings changed. Read and verify again.")
                     fresh = self.nanonis.capture_iv_diagnostics(operator_read_confirmed=True)
                     if not iv_snapshots_match(expected_snapshot, fresh):
-                        raise ValueError("原生设置或工作点已改变，未启动；请重新读取并确认")
+                        raise ValueError("Settings or setpoint changed. Read and verify again before starting.")
                 diagnostic_path = fresh.get("diagnostic_path")
                 warnings = tuple(fresh.get("warnings", {}).values())
                 validate_native_settings(config, fresh)
                 initial_bias = finite_float(fresh["device"]["bias_v"], "Initial bias")
                 initial_feedback = fresh["device"]["z_feedback"]
                 if not isinstance(initial_feedback, bool):
-                    raise ValueError("无法确认初始 Z 反馈状态")
+                    raise ValueError("Initial Z feedback status unknown")
                 if event.is_set():
                     return IVSweepResult(config, (), IVSweepStatus.CANCELLED,
                                         initial_bias_v=initial_bias,
@@ -157,7 +157,7 @@ class IVSweepService:
                     done.set()
                     watcher.join(timeout=3.0)
                     if watcher.is_alive():
-                        live_state["error"] = "实时读取线程未及时结束"
+                        live_state["error"] = "Live monitor did not stop in time"
                         monitor.close()
                         watcher.join(timeout=1.0)
                 # Optional parameters such as Final Z may be unavailable when
@@ -178,9 +178,9 @@ class IVSweepService:
                     for point in points:
                         point_ready(point)
                 if live_state["error"] is not None:
-                    raise ValueError("实时监测失败：" + str(live_state["error"]))
+                    raise ValueError("Live monitoring failed · " + str(live_state["error"]))
                 if not verified:
-                    raise ValueError("原生结束后偏压/反馈/运行状态与预期不一致；请现场核实，无自动恢复写入")
+                    raise ValueError("Final bias, feedback or run state unexpected. Check the instrument. No automatic restore.")
                 stopped = live_state["stop_reason"] is not None or len(points) != len(config.voltages)
                 status = IVSweepStatus.CANCELLED if stopped else IVSweepStatus.COMPLETE
                 candidate = live_state["candidate"]
@@ -203,9 +203,9 @@ class IVSweepService:
                 )
             except Exception as error:
                 note = (
-                    "；Start 已尝试发送，设备可能仍在谱测；请在 Nanonis 核实，禁止自动重试"
-                    if started else ("；未发送 Start；面板参数可能已应用，请核对日志"
-                                     if apply_parameters else "；未发送谱测写指令")
+                    ". Start attempted. Spectroscopy may still be running. Verify in Nanonis. Do not retry automatically."
+                    if started else (". Start not sent. Panel settings may have changed. Check the log."
+                                     if apply_parameters else ". No spectroscopy write sent.")
                 )
                 self._record(config, started=started, status="failed", error=str(error),
                              point_count=len(points), live_points=live_state["points"],
@@ -217,7 +217,7 @@ class IVSweepService:
                     config, points, IVSweepStatus.FAILED,
                     initial_bias_v=initial_bias, initial_z_feedback=initial_feedback,
                     error=(f"{type(error).__name__}: {error}"
-                           + (f"；实时监测：{live_state['error']}" if live_state["error"] else "") + note),
+                           + (f". Live monitor · {live_state['error']}" if live_state["error"] else "") + note),
                     diagnostic_path=diagnostic_path, native_parameters=parameters,
                     started=started, warnings=warnings,
                     live_points=tuple(live_state["points"]), stop_reason=live_state["stop_reason"],
@@ -235,7 +235,7 @@ class IVSweepService:
             if monitor.stop(reason):
                 state["stop_reason"] = state["stop_reason"] or reason
         except Exception as error:
-            state["error"] = f"{state['error'] or ''}；停止确认失败：{error}"
+            state["error"] = f"{state['error'] or ''}. Stop unconfirmed · {error}"
             # Stop was attempted once even if its reply was lost.
             if monitor.stop_sent:
                 state["stop_reason"] = state["stop_reason"] or reason

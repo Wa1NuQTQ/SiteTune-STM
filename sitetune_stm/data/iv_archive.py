@@ -46,7 +46,7 @@ class IVArchive:
     @staticmethod
     def _identifier(value):
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
-            raise ValueError("归档编号含不支持的路径字符")
+            raise ValueError("Invalid characters in archive ID")
         return value
 
     def _entry(self, record, *, create=False):
@@ -66,14 +66,14 @@ class IVArchive:
                 day = record.created_at.astimezone().strftime("%Y-%m-%d")
                 folder = f"{day}/{self._parameter_name(record)}_{number:04d}"
                 if (self.root / folder).exists():
-                    raise FileExistsError(f"操纵目录已存在，未覆盖：{self.root / folder}")
+                    raise FileExistsError(f"Run folder already exists. Preserved {self.root / folder}")
                 connection.execute("UPDATE iv_archive_entries SET relative_folder = ? WHERE iv_id = ?",
                                    (folder, record.id))
                 return {"number": number, "relative_folder": folder}
         if row is not None:
             folder = (self.root / row["relative_folder"]).resolve()
             if not folder.is_relative_to(self.root.resolve()) or folder == self.root.resolve():
-                raise ValueError("操纵目录超出归档范围")
+                raise ValueError("Run folder outside the archive")
             return dict(row)
         return None
 
@@ -98,7 +98,7 @@ class IVArchive:
 
     def label(self, record):
         entry = self._entry(record)
-        return f"操纵 {entry['number']:04d}" if entry else f"IV-{record.id[:8]}"
+        return f"Run {entry['number']:04d}" if entry else f"IV-{record.id[:8]}"
 
     @staticmethod
     def _scan_roles(record):
@@ -216,7 +216,7 @@ class IVArchive:
                 if fifth_id is not None:
                     fifth, _, error = self._scan(fifth_id)
                     if fifth is None:
-                        raise OSError(f"第5遍扫描 {fifth_id} 无法读取：{error}")
+                        raise OSError(f"Cannot read fifth scan {fifth_id} · {error}")
                     preview = paths["grid_json"].parent / f"scan_{self._identifier(fifth_id)}.png"
                     if not current_scan_preview(preview):
                         write_scan_preview(preview, fifth.channels["Z"], "Fifth", fifth_id, None)
@@ -248,14 +248,14 @@ class IVArchive:
         with self.database.connect() as connection:
             row = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
         if row is None:
-            return None, {"id": scan_id, "raw_path": None}, "数据库未找到图像记录"
+            return None, {"id": scan_id, "raw_path": None}, "No image record in the database"
         paths = self._raw_candidates(row["zarr_path"])
         info = {"id": scan_id, "raw_path": str(paths[0]), "created_at": row["created_at"],
                 "config": json.loads(row["config_json"])}
         errors = []
         for path in paths:
             if path.stem != scan_id or path.suffix.lower() != ".zarr":
-                errors.append(f"{path}: 文件名与扫描编号不一致")
+                errors.append(f"{path} · File name does not match the scan ID")
                 continue
             try:
                 scan = ScanStore(path.parent).load(scan_id)
@@ -265,7 +265,7 @@ class IVArchive:
             info.update(raw_path=str(path), workpoint=scan.workpoint, stability=scan.stability,
                         preparation=scan.preparation)
             return scan, info, None
-        return None, info, "；".join(errors)
+        return None, info, " · ".join(errors)
 
     def _recovery_scans(self, record, preparation):
         """Use explicit recovery links, including a post-bias failure before the new baseline existed."""
@@ -318,7 +318,7 @@ class IVArchive:
                     if scan is not None:
                         self._export_raw(scan, target)
             else:
-                error = "未记录此阶段的扫描编号"
+                error = "No scan ID recorded for this stage"
             frame["relative_raw_path"] = target.relative_to(paths["folder"]).as_posix() if target and not error else None
             if error:
                 frame["error"] = error
@@ -367,7 +367,7 @@ class IVArchive:
                     self._export_raw(scan, paths[role + "_raw"])
                     scan_info[role]["exported_raw_path"] = str(paths[role + "_raw"])
                 if scan is not None and "Z" not in scan.channels:
-                    image_errors[role] = "图像缺少 Z 通道"
+                    image_errors[role] = "Z channel missing"
                 if (scan is not None and "Z" in scan.channels and path is not None
                         and (role != "Coarse" or not current_scan_preview(path))):
                     write_scan_preview(path, scan.channels["Z"], role, scan.id,
@@ -405,7 +405,7 @@ class IVArchive:
                              {5: "Fifth", 6: "Sixth"}.get(index, f"Before pass {index}/6")),
                             scan.id, point, iv_id=f"{entry['number']:04d}", scan_label=f"scan_{index:02d}")
                     else:
-                        image_errors[role] = "图像缺少 Z 通道"
+                        image_errors[role] = "Z channel missing"
                 preparation_info.append(item)
             for index, attempt in enumerate(record.post_scan_attempts[:-1], 1):
                 role = f"rescan_{index:02d}"
@@ -416,7 +416,7 @@ class IVArchive:
                     continue
                 self._export_raw(scan, paths[role + "_raw"])
                 if "Z" not in scan.channels:
-                    image_errors[role] = "图像缺少 Z 通道"
+                    image_errors[role] = "Z channel missing"
                     continue
                 point = needle_points(record, {"Before": scans["Before"], "After": scan})["After"]
                 write_scan_preview(paths[role + "_png"], scan.channels["Z"], "After", scan.id,
@@ -441,7 +441,7 @@ class IVArchive:
                 if source.is_file():
                     self._atomic_bytes(paths["diagnostic"], source.read_bytes())
                 else:
-                    diagnostic_error = f"原诊断文件不存在：{source}"
+                    diagnostic_error = f"Original diagnostic file missing · {source}"
             with self.database.connect() as connection:
                 row = connection.execute(
                     "SELECT sessions.id, sessions.name FROM iv_sweeps LEFT JOIN sessions "
@@ -474,7 +474,7 @@ class IVArchive:
                                      and record.after_scan_id is not None
                                      and not image_errors),
                 "preparation_note": (None if len(preparation_info) == expected_frames else
-                    "扫描序列资料不完整，仅保留已有图像，不补造缺失扫描。"),
+                    "Incomplete scan sequence. Only acquired images are retained."),
                 "derived_images": ({"Changes": {"id": "aligned_" + record.id,
                     "source_scan_id": record.after_scan_id, "reference_scan_id": record.before_scan_id,
                     "alignment_matrix": record.comparison.alignment_matrix,
@@ -562,10 +562,10 @@ class IVArchive:
         """Copy immutable completed Zarr groups; keep every channel and attribute."""
         root = self.root.resolve()
         if not path.resolve().is_relative_to(root):
-            raise ValueError("原始数据副本超出归档范围")
+            raise ValueError("Raw copy outside the archive")
         if path.exists():
             if not self._current_raw(path, scan.id):
-                raise OSError(f"原始数据副本不完整或编号不符，未覆盖：{path}")
+                raise OSError(f"Raw copy is incomplete or has a different ID. Preserved {path}")
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")

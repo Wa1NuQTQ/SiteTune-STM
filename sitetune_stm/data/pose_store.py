@@ -41,7 +41,7 @@ class PoseStore:
                 if payload["format"] == 3:
                     ids = payload["completed"]
                     if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
-                        raise ValueError("完成格编号无效")
+                        raise ValueError("Invalid completed cell ID")
                     completed = set(ids)
                 region = payload.get("window")
                 window = PoseWindow(**region) if region is not None else None
@@ -49,9 +49,9 @@ class PoseStore:
             marks = {scan_id: [PoseMark(**mark) for mark in values] for scan_id, values in payload.items()}
             self._check_window(marks, window)
             if not completed.issubset(marks):
-                raise ValueError("完成格缺少标注记录")
+                raise ValueError("Completed cell has no labels")
         except (AttributeError, KeyError, TypeError, ValueError, UnicodeError) as error:
-            raise ValueError("中心与主轴标注文件内容无效。") from error
+            raise ValueError("Invalid center and axis labels.") from error
         # A draft in a different grid must not invalidate a trained model.
         # Preserve the byte fingerprint used by published v1/v2 checkpoints.
         if format_version == 3:
@@ -69,7 +69,7 @@ class PoseStore:
         if window is not None and any(
             not window.contains(mark.x, mark.y) for values in marks.values() for mark in values
         ):
-            raise ValueError("中心标注超出了已确认的标注范围。")
+            raise ValueError("Center outside the confirmed region.")
 
     def save_grid(self, scan_id: str, marks: list[PoseMark], *, complete: bool) -> None:
         all_marks, completed, _, _ = self.read_labels()
@@ -90,11 +90,11 @@ class PoseStore:
 
     def publish(self, checkpoint: Path, annotations_fingerprint: str) -> None:
         if self.fingerprint() != annotations_fingerprint:
-            raise ValueError("标注在训练期间已变更，训练结果未设为当前模型。")
+            raise ValueError("Labels changed during training. Model not activated.")
         if (checkpoint != self.root / "runs" / checkpoint.parent.name / "pose.pt"
                 or not checkpoint.is_file() or checkpoint.stat().st_size == 0
                 or UUID(checkpoint.parent.name).hex != checkpoint.parent.name):
-            raise ValueError("定位模型文件不完整。")
+            raise ValueError("Positioning model incomplete.")
         write_json(self.active, {"run": checkpoint.parent.name, "annotations": annotations_fingerprint})
 
     @property
@@ -118,4 +118,4 @@ class PoseStore:
         except FileNotFoundError:
             return None
         except (ValueError, UnicodeError) as error:
-            raise ValueError(f"无法读取 {path.name}。") from error
+            raise ValueError(f"Cannot read {path.name}.") from error

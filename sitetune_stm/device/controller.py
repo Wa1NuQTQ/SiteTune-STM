@@ -107,7 +107,7 @@ def _serialized(operation):
             unknown = getattr(self, "_tip_shaper_unknown", None)
             if unknown is not None and operation.__name__ in _TIP_SHAPER_BLOCKED_WRITES:
                 raise TipShaperExecutionUnknown(
-                    "针尖处理执行状态尚未核实，已阻止后续设备操作；请人工检查设备", unknown
+                    "Tip operation unverified. Further commands are blocked. Check the instrument.", unknown
                 )
             depth = getattr(self, "_serialized_depth", 0)
             if depth == 0 and operation.__name__ != "is_connected":
@@ -195,7 +195,7 @@ class NanonisService:
         connection = self.connection
         host, port = connection.host, connection.port
         if local_simulator_owns_port(host, port):
-            raise ConnectionError(f"{host}:{port} 由本机 Nanonis STM Simulator 监听，请核对真机端口")
+            raise ConnectionError(f"Nanonis STM Simulator is listening on {host}:{port}. Check the hardware port.")
         owners = local_connection_owners(host, port)
         if owners:
             _logger.warning("Connection slot occupied at %s:%s; client_pids=%s", host, port, owners)
@@ -207,8 +207,8 @@ class NanonisService:
             # Each native Connection slot must remain with its current client.
             pids = ", ".join(str(pid) for pid in owners)
             raise ConnectionError(
-                f"{host}:{port} 已有本机客户端连接（PID {pids}）。"
-                "请在旧 SiteTune-STM 窗口或其他 TCP 客户端中断开连接后重试"
+                f"A local client is already connected to {host}:{port} (PID {pids}). "
+                "Disconnect other SiteTune-STM windows or TCP clients and try again."
             )
         _logger.info("Connecting to %s:%s; RT=%s", host, port, connection.version)
         client = NanonisExperimentClient(
@@ -239,7 +239,7 @@ class NanonisService:
                 )
             hint = self._connection_failure_hint(step, error)
             raise ConnectionError(
-                f"无法从 Nanonis Programming Interface 读取设备状态；{port} / {step}: {error}{hint}"
+                f"Cannot read the Nanonis Programming Interface · {port} / {step} · {error}{hint}"
             ) from error
         self._client = client
         self.corral_coordinate_id = uuid4().hex
@@ -249,16 +249,16 @@ class NanonisService:
         hint = ""
         if isinstance(error, TimeoutError) and step != "TCP connect":
             hint = (
-                "。TCP 连接已建立，但未在时限内收齐 Nanonis 只读握手响应。"
-                "请核对原生 System → Main Options → TCP Programming Interface "
-                "中本次端口的连接状态，并检查是否有旧窗口或其他客户端占用；"
-                "仅增加扫描超时不能解决此握手问题"
+                ". TCP connected but the read-only Nanonis handshake timed out. "
+                "Check System → Main Options → TCP Programming Interface "
+                "for the port status and other clients. "
+                "Increasing the scan timeout will not resolve this handshake error."
             )
         if isinstance(error, ConnectionResetError):
             hint = (
-                "。连接在只读握手时被重置（10054）。请检查 Nanonis 原生错误提示及 "
-                "System → Main Options → TCP Programming Interface 的连接状态；"
-                "排除其他客户端占用。软件没有更改设备参数，不会自动重启 Nanonis"
+                ". Read-only handshake reset (10054). Check the Nanonis error and "
+                "System → Main Options → TCP Programming Interface. "
+                "Disconnect other clients. No instrument settings changed. Nanonis will not restart automatically."
             )
         if (
             self.connection.host.lower() in {"127.0.0.1", "localhost", "::1"}
@@ -273,10 +273,10 @@ class NanonisService:
                 )
             if locator_state == "STOPPED":
                 hint = (
-                    "。检测到本机 NI Service Locator（NiSvcLoc）已停止，"
-                    "这会影响 Nanonis TCP 接口注册。请在 Windows 服务中启动"
-                    "“NI Service Locator”，待原生 TCP 状态就绪后重新连接。"
-                    "SiteTune-STM 不会自动启动系统服务或重启 Nanonis"
+                    ". NI Service Locator (NiSvcLoc) is stopped. "
+                    "This may prevent Nanonis TCP registration. Start "
+                    "NI Service Locator in Windows Services. Reconnect once TCP is ready. "
+                    "SiteTune-STM will not start services or restart Nanonis."
                 )
         return hint
 
@@ -304,12 +304,12 @@ class NanonisService:
         """Record an operator's About-screen evidence for this endpoint."""
         build = integer_at_least(build, "Actual Nanonis build", 1)
         if not isinstance(evidence, str) or not evidence.strip():
-            raise ValueError("请提供 About 中的完整版本及确认来源")
+            raise ValueError("Provide the complete build from About and the verification source.")
         if build != self.connection.version:
             if not update_protocol:
-                raise ValueError(f"实际 R{build} 与当前协议配置 R{self.connection.version} 不一致")
+                raise ValueError(f"Verified R{build} differs from configured R{self.connection.version}")
             if self._client is not None:
-                raise ValueError("请先断开 STM 连接，再更新 RT Engine 版本")
+                raise ValueError("Disconnect the STM before updating the RT Engine build.")
             self.connection = replace(self.connection, version=build)
         self._hardware_version_evidence = {
             "build": build, "source": "operator_about_screen",
@@ -329,7 +329,7 @@ class NanonisService:
     def confirm_amplifier_gain(self, evidence: str) -> None:
         """Record the actual preamp setting observed by the operator; no write."""
         if not isinstance(evidence, str) or not evidence.strip():
-            raise ValueError("请填写现场放大器型号、实际增益及核对来源")
+            raise ValueError("Enter the amplifier model, actual gain and verification source.")
         self._amplifier_gain_evidence = {
             "source": "operator_preamp_observation", "evidence": evidence.strip(),
             "confirmed_at": _utc_now(), "host": self.connection.host,
@@ -342,7 +342,7 @@ class NanonisService:
         if (evidence is None or evidence["build"] != self.connection.version
                 or evidence["host"] != self.connection.host
                 or evidence["port"] != self.connection.port):
-            raise PermissionError("尚未核对 Nanonis 的实际 RT Engine 版本，请在连接时输入 Help → About 中显示的版本号")
+            raise PermissionError("Verify the RT Engine build in Nanonis Help → About when connecting.")
         return dict(evidence)
 
     def diagnostic_phase(self, phase: str) -> None:
@@ -379,7 +379,7 @@ class NanonisService:
     def capture_iv_diagnostics(self, *, operator_read_confirmed: bool = False) -> dict:
         """Read and save exposed I–V state once; never send a setter or retry."""
         if operator_read_confirmed is not True:
-            raise PermissionError("请操作人员先确认设备可读取，再查询 I–V 状态")
+            raise PermissionError("Confirm the instrument is ready for read-only access before querying I–V status.")
         self._native_start_token = None
         version = self._version_evidence()
         client = self._require_client()
@@ -395,8 +395,8 @@ class NanonisService:
             "version": version, "configured_build": self.connection.version,
             "device": {}, "spectroscopy": {}, "errors": {}, "warnings": {},
             "unread_settings": [
-                "已读取本库支持的原生设置；实际版本新增的 GUI/Advanced 选项仍需现场逐项核对",
-                "电流校准、外部前放实际档位及安全阈值未查询或更改；需核对现场记录",
+                "Supported settings read. Check any additional GUI and Advanced options on the instrument.",
+                "Current calibration, external preamplifier gain and safety limits were neither queried nor changed. Check the instrument records.",
             ],
             "diagnostic_path": str(self._diagnostic.path.resolve()),
         }
@@ -458,12 +458,12 @@ class NanonisService:
         ):
             operation = getattr(spectr, method, None)
             if operation is None:
-                report["errors"][f"BiasSpectr.{method}"] = "此库未实现该设置读取"
+                report["errors"][f"BiasSpectr.{method}"] = "Reading this setting is unsupported"
             else:
                 reads.append(("spectroscopy", key, f"BiasSpectr.{method}", operation))
         for section, key, command, operation in reads:
             if not self.is_connected():
-                report["errors"][command] = "连接已失效，未继续读取"
+                report["errors"][command] = "Connection lost. Read stopped."
                 continue
             if (command == "BiasSpectr.MLSLockinPerSegGet"
                     and str(report["spectroscopy"].get("sweep_mode", "")).lower() == "linear"):
@@ -488,17 +488,17 @@ class NanonisService:
                         name: field for name, field in value.items() if name != "maximum_slew_rate"
                     }
                     report[section]["timing_interpretation"] = (
-                        "maximum_slew_rate 读回 +∞ V/s，未提供有限的最大变化率上限；"
-                        "须与原生界面核对含义；该字段不是等待或积分时间"
+                        "maximum_slew_rate returned +∞ V/s. No finite upper limit was reported. "
+                        "Confirm the meaning in Nanonis. This field is independent of delay and integration time."
                     )
                 json.dumps(validation_value, allow_nan=False)
                 if command == "Current.GainsGet" and value["gain_known"] is False:
                     report["warnings"][command] = (
-                        "实际放大器增益未能由 Current.GainsGet 读取；"
-                        "空增益列表为合法回包，增益记录为未知；电流使用 Nanonis 的 Current (A) 读回"
+                        "Current.GainsGet did not supply the actual amplifier gain. "
+                        "An empty list is valid. Gain is unknown. Current uses the Nanonis Current (A) readback."
                     )
                     report["unread_settings"].append(
-                        "Current.GainsGet 未提供可选增益；实际放大器增益未知，需操作人员现场核实"
+                        "Current.GainsGet returned no gains. Verify the amplifier gain on the instrument."
                     )
             except Exception as error:
                 report["errors"][command] = f"{type(error).__name__}: {error}"
@@ -525,7 +525,7 @@ class NanonisService:
     ) -> dict:
         """One blocking native Start; independent connections observe/stop it."""
         if operator_confirmed is not True or operator_settings_reviewed is not True:
-            raise PermissionError("启动原生 Bias Spectroscopy 需要操作人员确认操作和完整设置")
+            raise PermissionError("Confirm the action and all settings before starting native Bias Spectroscopy.")
         self._version_evidence()
         timeout_s = finite_float(timeout_s, "Native spectroscopy response timeout")
         if timeout_s <= 0:
@@ -533,11 +533,11 @@ class NanonisService:
         client = self._require_client()
         if (expected_fingerprint is None
                 or self._native_start_token != (expected_fingerprint, id(client))):
-            raise PermissionError("当前连接没有已保存且未使用的完整谱测状态；请重新读取并确认")
+            raise PermissionError("No unused complete spectroscopy snapshot for this connection. Read and confirm again.")
         self._native_start_token = None
         self.diagnostic_phase("native_spectroscopy")
         if self._diagnostic is None:
-            raise PermissionError("请先读取并保存原生谱测设置")
+            raise PermissionError("Read and save native spectroscopy settings first.")
         self._diagnostic.record("native_spectroscopy", "BiasSpectr.Start",
                                 parameters={"get_data": True, "save_base_name": ""},
                                 response_timeout_s=timeout_s)
@@ -565,19 +565,19 @@ class NanonisService:
 
         self._version_evidence()
         if self.connection.version < 10255:
-            raise ValueError("实时 I–V 与测量中停止需要 Nanonis R10255 或更新版本")
+            raise ValueError("Live I–V monitoring and stopping require Nanonis R10255 or later")
         self._require_client()
         if len({self.connection.port, self.connection.iv_live_port, self.connection.iv_stop_port}) != 3:
-            raise ValueError("测量、实时读取和停止控制端口重复；请在配置中指定三个独立 TCP 端口")
+            raise ValueError("Use distinct TCP ports for measurement, live monitoring and Stop")
         clients = []
-        step = "辅助连接初始化"
+        step = "Auxiliary connection setup"
         try:
             for phase, port in (("native_live_read", self.connection.iv_live_port),
                                 ("native_stop_control", self.connection.iv_stop_port)):
-                role = "实时读取" if phase == "native_live_read" else "停止控制"
-                step = f"{role}连接 {self.connection.host}:{port} / connect"
+                role = "Live monitor" if phase == "native_live_read" else "Stop control"
+                step = f"{role} connection {self.connection.host}:{port} / connect"
                 if local_simulator_owns_port(self.connection.host, port):
-                    raise ConnectionError("该端口由本机 Nanonis STM Simulator 监听，请核对真机端口")
+                    raise ConnectionError("Nanonis STM Simulator is listening on this port. Check the hardware port.")
                 client = NanonisExperimentClient(
                     ip="127.0.0.1" if self.connection.host == "::1" else self.connection.host,
                     port=port, version=self.connection.version,
@@ -587,11 +587,11 @@ class NanonisService:
                 clients.append(client)
                 client.connect()
                 self._attach_diagnostics(client, phase)
-                step = f"{role}连接 {self.connection.host}:{port} / BiasSpectr.StatusGet"
+                step = f"{role} connection {self.connection.host}:{port} / BiasSpectr.StatusGet"
                 if client.get_module("BiasSpectr").StatusGet() != 0:
-                    raise ValueError("原生谱测已经运行，未启动新的 I–V")
+                    raise ValueError("Native spectroscopy is already running. No new sweep started.")
             monitor = NativeIVMonitor(clients[0], clients[1], self._diagnostic)
-            step = f"实时读取连接 {self.connection.host}:{self.connection.iv_live_port} / 信号列表与首帧"
+            step = f"Live connection {self.connection.host}:{self.connection.iv_live_port} / signal list and first sample"
             monitor.validate()
             # Only steady-state observation uses a short deadline, so the
             # watcher can finish promptly when the native Start returns.
@@ -602,8 +602,8 @@ class NanonisService:
             for client in clients:
                 client.close()
             raise ConnectionError(
-                f"{step} 失败（握手超时 {self.connection.response_timeout:g} s），"
-                f"未启动 I–V：{error}。请检查 Nanonis TCP 接口的并发连接支持和连接占用"
+                f"{step} failed (handshake timeout {self.connection.response_timeout:g} s). "
+                f"I–V did not start. {error}. Check Nanonis TCP concurrency and connected clients."
             ) from error
 
     @_serialized
@@ -635,19 +635,19 @@ class NanonisService:
         ScanConfig.direction independently selects forward/backward data.
         """
         if operator_confirmed is not True:
-            raise PermissionError("扫描参数、开始扫描及结束/超时后 Stop 处理须先获得操作人员确认")
+            raise PermissionError("Confirm scan settings, Start and Stop behavior on completion or timeout.")
         if type(accept_nonfinite_pixels) is not bool or (accept_nonfinite_pixels and not any(
                 all(np.isclose(extent, side, rtol=1e-6, atol=0) for extent in (config.size_x, config.size_y))
                 for side in (100e-9, 20e-9))):
-            raise ValueError("人工负责图像完整性仅适用于 100 nm 概览或 20 nm 围栏初扫")
+            raise ValueError("Manual image checks are only available for 100 nm overviews or 20 nm corral surveys.")
         if scan_direction not in ("up", "down"):
             raise ValueError("Scan direction must be up or down")
         if frame_duration_s is not None:
-            frame_duration_s = finite_float(frame_duration_s, "单帧扫描用时 (s)")
+            frame_duration_s = finite_float(frame_duration_s, "Frame duration (s)")
             if frame_duration_s <= 0:
-                raise ValueError("单帧扫描用时必须为正")
+                raise ValueError("Frame duration must be positive")
         if cancel_event is not None and cancel_event.is_set():
-            raise CancelledError("扫描已取消，未启动扫描")
+            raise CancelledError("Scan canceled before Start")
         effective_config = _align_scan_config(config)
         timeout_ms = (
             self.connection.scan_timeout_ms
@@ -655,7 +655,7 @@ class NanonisService:
             else integer_at_least(timeout_ms, "timeout_ms", 1)
         )
         if frame_duration_s is not None and timeout_ms / 1000 < frame_duration_s:
-            raise ValueError(f"扫描超时 {timeout_ms / 1000:g} s 短于目标单帧用时 {frame_duration_s:g} s")
+            raise ValueError(f"Scan timeout {timeout_ms / 1000:g} s is shorter than the planned frame duration of {frame_duration_s:g} s")
         client = self._require_client()
         acquisition = NativeScanAcquisition(
             self, client, NativeScanPreview,
@@ -689,7 +689,7 @@ class NanonisService:
     def restore_tip_shaper_unknown(self, evidence: dict) -> None:
         """Restore a persisted interruption latch without issuing device commands."""
         if not isinstance(evidence, dict) or not evidence:
-            raise ValueError("恢复针尖处理阻断需要已保存的执行证据")
+            raise ValueError("Restoring the tip interlock requires saved execution evidence.")
         if self._tip_shaper_unknown is None:
             self._tip_shaper_unknown = deepcopy(evidence)
 
@@ -697,18 +697,18 @@ class NanonisService:
     def read_tip_shaper_snapshot(self, *, operator_read_confirmed: bool = False) -> dict:
         """Read the existing recipe and working point without opening or setting it."""
         if operator_read_confirmed is not True:
-            raise PermissionError("请先确认读取原生针尖处理配方与设备状态")
+            raise PermissionError("Confirm reading the native tip recipe and instrument status.")
         version = self._version_evidence()
         client = self._require_client()
         values = self._execute(client.get_module("TipShaper").PropsGet)
         if not isinstance(values, (list, tuple)) or len(values) != len(_TIP_SHAPER_RECIPE_FIELDS):
-            raise ValueError("原生针尖处理配方不完整，需要全部 11 项设置")
+            raise ValueError("All 11 native recipe settings are required")
         recipe = _tip_shaper_recipe(dict(zip(_TIP_SHAPER_RECIPE_FIELDS, values)))
         device = self.read_workpoint()
         device["xy_m"] = list(self.tip_position(wait_for_newest_data=True))
         status = self._execute(client.scan.StatusGet)
         if status not in (0, 1):
-            raise ValueError("原生扫描状态无效，无法核对针尖处理条件")
+            raise ValueError("Invalid native scan state. Cannot verify tip conditions.")
         device["scan_running"] = bool(status)
         _tip_shaper_device(device)
         return {"recipe": recipe, "device": device, "version": version,
@@ -729,22 +729,22 @@ class NanonisService:
         The caller must persist that state before permitting another session.
         """
         if operator_confirmed is not True:
-            raise PermissionError("针尖处理需要确认完整原生配方、位置及一次执行")
-        timeout_s = finite_float(timeout_s, "针尖处理超时 (s)")
+            raise PermissionError("Confirm the full native tip recipe, location and single execution.")
+        timeout_s = finite_float(timeout_s, "Tip operation timeout (s)")
         if timeout_s <= 0 or timeout_s * 1000 > 2**31 - 1:
-            raise ValueError("针尖处理超时须为正值且在原生 int32 毫秒范围内")
+            raise ValueError("Timeout must be positive and fit in int32 milliseconds")
         if not isinstance(expected_snapshot, dict):
-            raise ValueError("针尖处理需要完整的已确认原生快照")
+            raise ValueError("A complete verified native snapshot is required")
         expected = deepcopy(expected_snapshot)
         recipe = _tip_shaper_recipe(expected.get("recipe"))
         _tip_shaper_device(expected.get("device"))
         if recipe["restore_feedback"] != 1:
-            raise ValueError("自动针尖处理要求原生配方恢复初始 Z 反馈")
+            raise ValueError("The native recipe must restore the initial Z feedback")
         nominal_s = tip_shaper_nominal_duration(recipe)
         if nominal_s <= 0 or nominal_s >= timeout_s:
-            raise ValueError("针尖处理超时必须大于配方完整时长；配方时长须为正")
+            raise ValueError("Timeout must exceed the full positive recipe duration")
         if cancel_event is not None and cancel_event.is_set():
-            raise CancelledError("针尖处理已取消，未发送 Start")
+            raise CancelledError("Tip operation canceled before Start")
         before = self.read_tip_shaper_snapshot(operator_read_confirmed=True)
         _match_tip_shaper_snapshot(expected, before, self.TIP_XY_READBACK_TOLERANCE_M)
         client = self._require_client()
@@ -754,11 +754,11 @@ class NanonisService:
                     "start_attempted": False, "completed": False,
                     "cancel_requested": False, "started_at": None}
         if cancel_event is not None and cancel_event.is_set():
-            raise CancelledError("针尖处理已取消，未发送 Start")
+            raise CancelledError("Tip operation canceled before Start")
         try:
             with client.temporary_response_timeout(timeout_s + self.connection.response_timeout):
                 if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("针尖处理已取消，未发送 Start")
+                    raise CancelledError("Tip operation canceled before Start")
                 # Set this before calling: a send failure can occur after delivery.
                 evidence["start_attempted"] = True
                 evidence["started_at"] = _utc_now()
@@ -767,7 +767,7 @@ class NanonisService:
             evidence["native_wait_acknowledged"] = True
             evidence["elapsed_s"] = time.monotonic() - started
             if evidence["elapsed_s"] >= timeout_s:
-                raise TimeoutError("原生针尖处理达到等待上限，不能确认正常结束")
+                raise TimeoutError("Tip operation timed out. Completion is unconfirmed.")
             after = self.read_tip_shaper_snapshot(operator_read_confirmed=True)
             evidence["after"] = after
             _match_tip_shaper_snapshot(before, after, self.TIP_XY_READBACK_TOLERANCE_M)
@@ -786,7 +786,7 @@ class NanonisService:
             self._tip_shaper_unknown = deepcopy(evidence)
             self.disconnect()
             raise TipShaperExecutionUnknown(
-                "针尖处理已尝试启动，但执行或结束状态无法确认；已停止后续动作，禁止自动重试",
+                "Tip operation was attempted but execution or completion is unknown. Further actions stopped. Do not retry automatically.",
                 evidence,
             ) from error
 
@@ -880,37 +880,37 @@ class NanonisService:
     ) -> dict:
         """Verify native TipLift, optionally wait with feedback On, then switch Off once."""
         if operator_confirmed is not True:
-            raise PermissionError("I–V 前 Tip Lift 与关闭反馈须包含在本轮授权中")
+            raise PermissionError("Authorize tip lift and disabling feedback before the sweep.")
         tip_lift_m = tip_lift_value(tip_lift_m)
         feedback_off_wait_s = finite_float(feedback_off_wait_s, "Wait before feedback Off")
         if feedback_off_wait_s < 0:
-            raise ValueError("设置 Tip Lift 后、关闭反馈前的等待时间不能小于零")
+            raise ValueError("The delay between setting tip lift and disabling feedback must be nonnegative")
         self._native_start_token = None
         client = self._require_client()
         evidence = {"requested_m": tip_lift_m, "feedback_off_requested": False}
 
         def check_cancel():
             if cancel_event is not None and cancel_event.is_set():
-                raise CancelledError("I–V 前 Tip Lift 已取消，未执行后续动作")
+                raise CancelledError("Pre-sweep tip lift canceled. No further actions.")
 
         try:
             check_cancel()
             before = self.read_relocation_state()
             target = Workpoint(expected_state["bias_v"], expected_state["setpoint_a"])
             if not target.matches(before) or not before["z_feedback"] or before["z_status"] != 2:
-                raise ValueError("I–V 前工作点或反馈已改变，未关闭反馈")
+                raise ValueError("Setpoint or feedback changed before I–V. Feedback was not disabled.")
             self._check_iv_tip_xy(expected_xy)
             switch = self.read_z_switch_parameters()
             evidence.update(before=before, original_tip_lift_m=switch["tip_lift_m"],
                             switch_off_delay_s=switch["switch_off_delay_s"])
             if not 0 <= switch["switch_off_delay_s"] < self.connection.move_timeout_s:
-                raise ValueError("原生关闭反馈等待时间超出本次移动超时，未关闭反馈")
+                raise ValueError("Native feedback-off delay exceeds the move timeout. Feedback was not disabled.")
             check_cancel()
             self._execute(lambda: client.zctrl.TipLiftSet(tip_lift_m))
             actual = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift readback")
             evidence["tip_lift_readback_m"] = actual
             if not np.isclose(actual, tip_lift_m, rtol=1e-6, atol=1e-15):
-                raise ValueError("Tip Lift 读回不一致，未关闭反馈")
+                raise ValueError("Tip lift readback mismatch. Feedback was not disabled.")
             if feedback_off_wait_s:
                 started = time.monotonic()
                 deadline = started + feedback_off_wait_s
@@ -921,11 +921,11 @@ class NanonisService:
                     check_cancel()
                     fresh = self.read_relocation_state()
                     if not target.matches(fresh) or not fresh["z_feedback"] or fresh["z_status"] != 2:
-                        raise ValueError("关闭反馈前等待期间工作点或反馈已改变，未关闭反馈")
+                        raise ValueError("Setpoint or feedback changed during the delay. Feedback was not disabled.")
                     self._check_iv_tip_xy(expected_xy)
                     retained = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift before feedback Off")
                     if not np.isclose(retained, tip_lift_m, rtol=1e-6, atol=1e-15):
-                        raise ValueError("关闭反馈前等待期间 Tip Lift 已改变，未关闭反馈")
+                        raise ValueError("Tip lift changed during the delay. Feedback was not disabled.")
                     waiting["elapsed_s"] = time.monotonic() - started
                     waiting["samples"].append({"elapsed_s": waiting["elapsed_s"],
                                                "z_m": fresh["z_m"], "current_a": fresh["current_a"]})
@@ -944,12 +944,12 @@ class NanonisService:
                 evidence["before"] = before
             fresh = self.read_relocation_state()
             if not target.matches(fresh) or not fresh["z_feedback"] or fresh["z_status"] != 2:
-                raise ValueError("设置 Tip Lift 后工作点或反馈已改变，未关闭反馈")
+                raise ValueError("Setpoint or feedback changed after setting tip lift. Feedback was not disabled.")
             self._check_iv_tip_xy(expected_xy)
             if feedback_off_wait_s:
                 retained = finite_float(self._execute(client.zctrl.TipLiftGet), "Final Tip Lift before feedback Off")
                 if not np.isclose(retained, tip_lift_m, rtol=1e-6, atol=1e-15):
-                    raise ValueError("关闭反馈前 Tip Lift 已改变，未关闭反馈")
+                    raise ValueError("Tip lift changed. Feedback was not disabled.")
                 before = fresh
                 evidence["before"] = before
                 waiting["end_readback"] = before
@@ -966,7 +966,7 @@ class NanonisService:
                     evidence["feedback_off_confirmed_at_utc"] = datetime.now(timezone.utc).isoformat()
                     break
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("关闭反馈后未确认 Z 控制器为 Off，未启动 I–V")
+                    raise TimeoutError("Z controller Off not confirmed. Sweep not started.")
                 if cancel_event is not None:
                     cancel_event.wait(.05)
                 else:
@@ -975,7 +975,7 @@ class NanonisService:
             evidence["after"] = after
             evidence["tip_xy_readback_m"] = list(self._check_iv_tip_xy(expected_xy))
             if not target.matches(after) or after["z_feedback"] or after["z_status"] != 1:
-                raise ValueError("Tip Lift 后工作点或反馈读回异常，未启动 I–V")
+                raise ValueError("Unexpected feedback or setpoint after tip lift. Sweep not started.")
             evidence["z_change_m"] = after["z_m"] - before["z_m"]
             evidence["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
             return evidence
@@ -989,7 +989,7 @@ class NanonisService:
         xy = self.tip_position()
         if len(expected_xy) != 2 or len(xy) != 2 or not np.allclose(
                 xy, expected_xy, rtol=0, atol=self.TIP_XY_READBACK_TOLERANCE_M):
-            raise ValueError("Tip Lift 前后 XY 与施压点不一致，未继续 I–V")
+            raise ValueError("XY readback differs from the bias site across tip lift. Sweep aborted.")
         return xy
 
     @_serialized
@@ -1016,7 +1016,7 @@ class NanonisService:
         if bounded_wait:
             timeout_s = finite_float(timeout_s, "Tip Lift read-only wait timeout")
             if timeout_s < 0:
-                raise ValueError("Tip Lift 只读等待超时不能小于零")
+                raise ValueError("Tip lift readback timeout must be nonnegative")
             wait_limit_s = min(wait_limit_s, timeout_s)
         started = time.monotonic()
         deadline = started + wait_limit_s
@@ -1025,7 +1025,7 @@ class NanonisService:
 
         def bounded_timeout(last_readback=None, span=None):
             elapsed = time.monotonic() - started
-            error = TimeoutError("Tip Lift 读回核对超过本次关闭反馈停留期限，未继续接近")
+            error = TimeoutError("Tip lift check exceeded the feedback-off hold. Approach stopped.")
             error.height_check = {"samples": samples, "last_readback": last_readback,
                                   "span_m": span, "tolerance_m": self.IV_FROZEN_Z_TOLERANCE_M,
                                   "requested_timeout_s": timeout_s, "effective_timeout_s": wait_limit_s,
@@ -1036,7 +1036,7 @@ class NanonisService:
 
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise CancelledError("Tip Lift 稳定读回已取消，未启动 I–V")
+                raise CancelledError("Tip lift stability check canceled. Sweep not started.")
             if bounded_wait and time.monotonic() >= deadline:
                 raise bounded_timeout(state, span)
             try:
@@ -1050,9 +1050,9 @@ class NanonisService:
                                           "read_error": f"{type(error).__name__}: {error}"}
                 raise
             if state["z_feedback"] or state["z_status"] != 1 or not target.matches(state):
-                raise ValueError("Tip Lift 等待后反馈或工作点已改变，未启动 I–V")
+                raise ValueError("Feedback or setpoint changed after the tip lift delay. Sweep not started.")
             if not np.isclose(actual, requested, rtol=1e-6, atol=1e-15):
-                raise ValueError("Tip Lift 等待后设置值已改变，未启动 I–V")
+                raise ValueError("Tip lift changed during settling. Sweep not started.")
             samples.append({"elapsed_s": time.monotonic() - started, "z_m": state["z_m"]})
             recent = samples[-3:]
             span = max(sample["z_m"] for sample in recent) - min(sample["z_m"] for sample in recent)
@@ -1062,7 +1062,7 @@ class NanonisService:
                 raise bounded_timeout(state, span)
             if len(recent) == 3 and span <= self.IV_FROZEN_Z_TOLERANCE_M:
                 if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("Tip Lift 稳定读回已取消，未启动 I–V")
+                    raise CancelledError("Tip lift stability check canceled. Sweep not started.")
                 timing = ({"requested_timeout_s": timeout_s, "effective_timeout_s": wait_limit_s,
                            "elapsed_s": time.monotonic() - started, "deadline_monotonic": deadline}
                           if bounded_wait else {})
@@ -1077,7 +1077,7 @@ class NanonisService:
             if remaining <= 0:
                 if bounded_wait:
                     raise bounded_timeout(state, span)
-                error = TimeoutError(f"Tip Lift 等待后 Z 仍未稳定（末三次跨度 {span * 1e12:.3f} pm），未启动 I–V")
+                error = TimeoutError(f"Z unstable after settling (last three readings span {span * 1e12:.3f} pm). Sweep not started.")
                 error.height_check = {"samples": samples, "last_readback": state,
                                       "span_m": span, "tolerance_m": self.IV_FROZEN_Z_TOLERANCE_M}
                 raise error
@@ -1096,13 +1096,13 @@ class NanonisService:
     ) -> dict:
         """Restore feedback On, then optionally reset TipLift before imaging."""
         if operator_confirmed is not True:
-            raise PermissionError("I–V 后恢复 Tip Lift 和反馈须包含在本轮授权中")
+            raise PermissionError("Authorize tip lift and feedback restoration after I–V.")
         feedback_on_wait_s = finite_float(feedback_on_wait_s, "Feedback-On wait")
         if feedback_on_wait_s < 0:
-            raise ValueError("开启反馈后的等待时间不能小于零")
+            raise ValueError("Delay after feedback activation must be nonnegative")
         self._native_start_token = None
         if cancel_event is not None and cancel_event.is_set():
-            raise CancelledError("已停止，未恢复反馈或继续复扫")
+            raise CancelledError("Stopped. Feedback not restored. No rescan.")
         requested = tip_lift_value(evidence["requested_m"])
         restore_to = requested
         if reset_tip_lift:
@@ -1111,17 +1111,17 @@ class NanonisService:
         before = self.read_relocation_state()
         target = Workpoint(evidence["before"]["bias_v"], evidence["before"]["setpoint_a"])
         if not target.matches(before) or before["z_feedback"] or before["z_status"] != 1:
-            raise ValueError("I–V 后工作点或反馈状态异常，未恢复反馈或继续复扫")
+            raise ValueError("Unexpected setpoint or feedback after I–V. Feedback not restored. No rescan.")
         self._check_iv_tip_xy(expected_xy)
         client = self._require_client()
         if not np.isclose(self._execute(client.zctrl.TipLiftGet), requested, rtol=1e-6, atol=1e-15):
-            raise ValueError("I–V 后 Tip Lift 已改变，未恢复反馈")
+            raise ValueError("Tip lift changed after I–V. Feedback not restored.")
         if cancel_event is not None and cancel_event.is_set():
-            raise CancelledError("已停止，未恢复反馈或继续复扫")
+            raise CancelledError("Stopped. Feedback not restored. No rescan.")
         self.set_z_feedback_enabled(True, operator_confirmed=True)
         feedback_on = self.read_relocation_state()
         if not target.matches(feedback_on) or not feedback_on["z_feedback"] or feedback_on["z_status"] != 2:
-            raise ValueError("恢复时反馈未确认为 On，未改写 Tip Lift 或继续复扫")
+            raise ValueError("Feedback On not confirmed. Tip lift was not reset. No rescan.")
         feedback_on_confirmed_monotonic = time.monotonic()
         feedback_on_confirmed_at_utc = datetime.now(timezone.utc).isoformat()
         self._check_iv_tip_xy(expected_xy)
@@ -1141,7 +1141,7 @@ class NanonisService:
                     time.sleep(min(.1, remaining))
                 waiting = self.read_relocation_state()
                 if not target.matches(waiting) or not waiting["z_feedback"] or waiting["z_status"] != 2:
-                    raise ValueError("反馈开启后等待期间工作点或反馈改变，未重设 Tip Lift")
+                    raise ValueError("Feedback or setpoint changed during settling. Tip lift was not reset.")
                 self._check_iv_tip_xy(expected_xy)
                 feedback_on_wait["samples"].append({"elapsed_s": time.monotonic() - started,
                                                      "z_m": waiting["z_m"], "current_a": waiting["current_a"]})
@@ -1149,10 +1149,10 @@ class NanonisService:
                     break
             retained_lift = finite_float(self._execute(client.zctrl.TipLiftGet), "Tip Lift after feedback-On wait")
             if not np.isclose(retained_lift, requested, rtol=1e-6, atol=1e-15):
-                raise ValueError("反馈开启后等待期间 Tip Lift 改变，未继续重设或复扫")
+                raise ValueError("Tip lift changed during settling. No reset or rescan.")
             reset_ready = self.read_relocation_state()
             if not target.matches(reset_ready) or not reset_ready["z_feedback"] or reset_ready["z_status"] != 2:
-                raise ValueError("反馈开启后的等待已结束，但反馈或工作点已改变，未重设 Tip Lift")
+                raise ValueError("Feedback or setpoint changed after settling. Tip lift was not reset.")
             self._check_iv_tip_xy(expected_xy)
             feedback_on_wait["elapsed_s"] = time.monotonic() - started
             feedback_on_wait["tip_lift_readback_before_reset_m"] = retained_lift
@@ -1163,10 +1163,10 @@ class NanonisService:
             order.append("tip_lift_set")
         actual = finite_float(self._execute(client.zctrl.TipLiftGet), "Restored Tip Lift")
         if not np.isclose(actual, restore_to, rtol=1e-6, atol=1e-15):
-            raise ValueError("反馈已开启，Tip Lift 读回与本次结束设置不一致，未继续复扫")
+            raise ValueError("Feedback on, but final tip lift readback differs. No rescan.")
         after = self.read_relocation_state()
         if not target.matches(after) or not after["z_feedback"] or after["z_status"] != 2:
-            raise ValueError("I–V 后反馈未恢复为 On，未继续复扫")
+            raise ValueError("Feedback On not restored after I–V. No rescan.")
         self._check_iv_tip_xy(expected_xy)
         timing = {"feedback_on_wait": feedback_on_wait} if feedback_on_wait is not None else {}
         return {"before": before, "feedback_on": feedback_on, "after": after, "tip_lift_readback_m": actual,
@@ -1203,18 +1203,18 @@ class NanonisService:
         feedback toggle, gain, calibration, safety limit or retry is added.
         """
         if operator_confirmed is not True:
-            raise PermissionError("切换偏压和反馈电流设定值需要确认具体工作点")
+            raise PermissionError("Confirm the bias and current setpoint before switching.")
         if not isinstance(point, Workpoint) or not point.resolved:
-            raise ValueError("需要完整的偏压与反馈电流设定值")
+            raise ValueError("Specify both bias and current setpoint.")
         if cancel_event is not None and cancel_event.is_set():
-            raise CancelledError("工作点切换已取消")
+            raise CancelledError("Setpoint change canceled")
         fresh = self.read_relocation_state()
         if not fresh["z_feedback"] or fresh["z_status"] != 2:
-            raise ValueError("分阶段工作点需要 Z 反馈为 On；请先在原生界面确认稳定工作点")
+            raise ValueError("Verify a stable operating point with Z feedback On in Nanonis.")
         if (not Workpoint(expected_state["bias_v"], expected_state["setpoint_a"]).matches(fresh)
                 or fresh["z_feedback"] is not expected_state["z_feedback"]
                 or fresh["z_status"] != expected_state["z_status"]):
-            raise ValueError("确认后的工作点已改变，未切换")
+            raise ValueError("Setpoint changed after confirmation. No switch.")
         client = self._require_client()
         bias_changed = not np.isclose(point.bias_v, fresh["bias_v"], rtol=1e-6, atol=0)
         current_changed = not np.isclose(point.setpoint_a, fresh["setpoint_a"], rtol=1e-6, atol=0)
@@ -1229,18 +1229,18 @@ class NanonisService:
         try:
             for operation in operations:
                 if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("工作点切换已取消，未执行后续写入")
+                    raise CancelledError("Setpoint change canceled. No further writes.")
                 if not self.z_feedback_enabled() or self._execute(client.zctrl.StatusGet)[0] != 2:
-                    raise ValueError("Z 反馈已离开 On，未执行后续写入")
+                    raise ValueError("Z feedback left the On state. No further writes.")
                 attempted = True
                 self._execute(operation)
             result = self.read_relocation_state()
             if not point.matches(result) or not result["z_feedback"] or result["z_status"] != 2:
-                raise ValueError("工作点读回不一致，未继续实验")
+                raise ValueError("Setpoint readback mismatch. Run halted.")
             return result
         except Exception as error:
-            note = "部分设置可能已生效" if attempted else "未发送工作点写入"
-            raise RuntimeError(f"工作点切换失败：{error}；{note}，请核对 Nanonis；不自动恢复或重试") from error
+            note = "Some settings may have taken effect" if attempted else "No setpoint write was sent"
+            raise RuntimeError(f"Setpoint change failed · {error}. {note}. Verify in Nanonis. No automatic restore or retry.") from error
 
     @_serialized
     def read_relocation_state(self) -> dict:
@@ -1248,12 +1248,12 @@ class NanonisService:
         self._version_evidence()
         client = self._require_client()
         if self._execute(client.scan.StatusGet):
-            raise ValueError("扫描仍在运行，不能切换工作点或换位置")
+            raise ValueError("Scan running. Cannot change setpoints or relocate.")
         if self._execute(client.get_module("BiasSpectr").StatusGet) != 0:
-            raise ValueError("原生谱测仍在运行，不能切换工作点或换位置")
+            raise ValueError("Spectroscopy running. Cannot change setpoints or relocate.")
         z_status = self._execute(client.zctrl.StatusGet)[0]
         if z_status not in (1, 2):
-            raise ValueError(f"Z 控制器状态 {z_status} 不适合切换工作点或换位置，请现场核实")
+            raise ValueError(f"Z controller state {z_status} prevents switching setpoints or relocating. Check the instrument.")
         return {**self._read_feedback_parameters(client), "z_status": z_status}
 
     @_serialized
@@ -1339,7 +1339,7 @@ class NanonisService:
     def ensure_native_iv_module(self, *, operator_confirmed: bool = False) -> None:
         """Open once when unavailable, then wait with bounded read-only probes."""
         if operator_confirmed is not True:
-            raise PermissionError("打开原生谱测模块须由明确的测量操作触发")
+            raise PermissionError("Opening native spectroscopy requires an explicit measurement request.")
         self._version_evidence()
         client = self._require_client()
         module = client.get_module("BiasSpectr")
@@ -1372,7 +1372,7 @@ class NanonisService:
                 if not module_initializing(str(error).lower()):
                     raise
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Bias Spectroscopy 模块初始化未完成；尚未发送 Start") from error
+                    raise TimeoutError("Bias Spectroscopy is not ready. Start was not sent.") from error
                 time.sleep(.05)
 
     @_serialized
@@ -1387,17 +1387,17 @@ class NanonisService:
         """
         from sitetune_stm.domain.iv_sweep import IVSweepConfig
         if operator_confirmed is not True:
-            raise PermissionError("应用原生谱测参数属于设备写入，须先确认具体操作")
+            raise PermissionError("Confirm the instrument write before applying native spectroscopy settings.")
         if not isinstance(config, (IVSweepConfig, NativeIVConfig)):
             raise TypeError("config must be NativeIVConfig or IVSweepConfig")
         if expected_snapshot is None:
             self.ensure_native_iv_module(operator_confirmed=True)
         fresh = self.capture_iv_diagnostics(operator_read_confirmed=True)
         if not fresh["complete"]:
-            raise ValueError("原生设置读取不完整，未应用：" + str(fresh["errors"]))
+            raise ValueError("Incomplete settings. Nothing applied · " + str(fresh["errors"]))
         if expected_snapshot is not None and not iv_snapshots_match(expected_snapshot, fresh):
             self._native_start_token = None
-            raise ValueError("设备或原生设置已经变化，未应用；请重新读取和确认")
+            raise ValueError("Instrument state or settings changed. Read and confirm again.")
         require_idle_linear_iv(fresh)
         client = self._require_client()
         module = client.get_module("BiasSpectr")
@@ -1415,16 +1415,16 @@ class NanonisService:
         result = self.capture_iv_diagnostics(operator_read_confirmed=True) if operations else fresh
         if expected_snapshot is not None and not iv_frozen_z_matches(expected_snapshot, result):
             self._native_start_token = None
-            raise ValueError("应用原生参数后冻结 Z 或反馈状态已改变，未启动 I–V")
+            raise ValueError("Z hold or feedback changed after applying settings. Sweep not started.")
         limits = result.get("spectroscopy", {}).get("limits", {})
         props = result.get("spectroscopy", {}).get("props", {})
         if (not np.isclose(limits.get("start_value", np.nan), config.v_min, rtol=1e-6, atol=1e-6)
                 or not np.isclose(limits.get("end_value", np.nan), config.v_max, rtol=1e-6, atol=1e-6)
                 or props.get("num_points") != len(config.voltages)):
-            raise ValueError("原生范围/点数的写后读回不一致；请检查日志，不自动重试")
+            raise ValueError("Native range or point count readback mismatch. Check the log. No automatic retry.")
         if isinstance(config, NativeIVConfig):
             if result.get("complete") is not True:
-                raise ValueError("应用参数后的读取不完整，未启动：" + str(result.get("errors")))
+                raise ValueError("Incomplete readback. Sweep not started · " + str(result.get("errors")))
             config.validate_readback(result["spectroscopy"])
         else:
             self._native_start_token = None
@@ -1458,20 +1458,20 @@ def _match_tip_shaper_snapshot(expected: dict, actual: dict, xy_tolerance_m: flo
     if (not isinstance(expected.get("version"), dict)
             or expected["version"].get("build") != actual["version"]["build"]
             or expected.get("endpoint") != actual["endpoint"]):
-        raise ValueError("针尖处理设备连接或版本与确认快照不一致")
+        raise ValueError("Tip connection or build differs from the confirmed snapshot.")
     expected_recipe = _tip_shaper_recipe(expected.get("recipe"))
     for name, value in expected_recipe.items():
         if not np.isclose(value, actual["recipe"][name], rtol=1e-6, atol=0):
-            raise ValueError(f"原生针尖处理配方 {name} 与确认值不一致")
+            raise ValueError(f"Tip recipe setting {name} differs from the confirmed value.")
     before, now = expected["device"], actual["device"]
     _tip_shaper_device(before)
     _tip_shaper_device(now)
     if (before["scan_running"] or now["scan_running"]
             or not before["z_feedback"] or not now["z_feedback"]
             or before["z_status"] != 2 or now["z_status"] != 2):
-        raise ValueError("针尖处理要求扫描空闲、Z 反馈开启且处于工作状态")
+        raise ValueError("Tip conditioning requires an idle scanner and active Z feedback.")
     for name in ("bias_v", "setpoint_a"):
         if not np.isclose(before[name], now[name], rtol=1e-6, atol=0):
-            raise ValueError(f"针尖处理工作点 {name} 与确认值不一致")
+            raise ValueError(f"Tip setpoint {name} differs from the confirmed value.")
     if not np.allclose(before["xy_m"], now["xy_m"], rtol=0, atol=xy_tolerance_m):
-        raise ValueError("针尖处理 XY 位置与已授权位置不一致")
+        raise ValueError("Tip XY differs from the authorized location.")

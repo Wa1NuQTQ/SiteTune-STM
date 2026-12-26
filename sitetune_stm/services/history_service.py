@@ -49,11 +49,11 @@ def target_result(record: IVSweepRecord) -> str:
     # Early records may localize a change only in the saved result description.
     if comparison.outcome is ImageChangeOutcome.UNCHANGED:
         return "unchanged"
-    if comparison.outcome is ImageChangeOutcome.CHANGED:
-        if comparison.reason.startswith(("目标区域变化", "目标及周围区域变化")):
-            return "changed"
-        if comparison.reason.startswith("目标外区域变化"):
-            return "unchanged"
+    location = comparison.legacy_location
+    if location in (ResultOutcome.TARGET_CHANGED, ResultOutcome.BOTH_CHANGED):
+        return "changed"
+    if location is ResultOutcome.OTHER_CHANGED:
+        return "unchanged"
     return "uncertain"
 
 
@@ -128,10 +128,10 @@ class HistoryService:
                     # manifest, without scheduling archive repairs on the GUI thread.
                     manifest = json.loads(Path(archive["files"]["record_json"]).read_text(encoding="utf-8"))
                     if not isinstance(manifest, dict) or manifest.get("iv_id") != sweep.id:
-                        raise ValueError("归档清单与所选记录不符")
+                        raise ValueError("Archive manifest and record differ")
                     archive = {**manifest, **archive}
             except (OSError, ValueError, KeyError) as error:
-                archive_error = f"归档文件读取不完整，数据库记录仍保留：{error}"
+                archive_error = f"Incomplete archive. Database record preserved · {error}"
         scans, image_errors = {}, {}
         for name, key in (("Coarse", sweep.coarse_scan_id), ("Before", sweep.before_scan_id),
                           ("After", sweep.after_scan_id), ("Fifth", sweep.fifth_scan_id),
@@ -139,9 +139,9 @@ class HistoryService:
             try:
                 scans[name] = self.scans.get(key) if key is not None else None
                 if key is not None and scans[name] is None:
-                    image_errors[name] = "未找到图像记录"
+                    image_errors[name] = "Scan record missing"
                 elif scans[name] is not None and channel not in scans[name].channels:
-                    image_errors[name] = f"未保存 {channel} 通道"
+                    image_errors[name] = f"Channel {channel} was not saved"
             except (OSError, ValueError, KeyError) as error:
                 scans[name] = None
                 image_errors[name] = str(error)
@@ -152,9 +152,9 @@ class HistoryService:
             try:
                 scans["StableReference"] = self.scans.get(reference_id) if reference_id else None
                 if scans["StableReference"] is None:
-                    image_errors["StableReference"] = "未找到稳定比较参考帧"
+                    image_errors["StableReference"] = "No stability reference frame"
                 elif channel not in scans["StableReference"].channels:
-                    image_errors["StableReference"] = f"未保存 {channel} 通道"
+                    image_errors["StableReference"] = f"Channel {channel} was not saved"
             except (OSError, ValueError, KeyError) as error:
                 scans["StableReference"] = None
                 image_errors["StableReference"] = str(error)

@@ -44,9 +44,9 @@ def read_device_report(
 ) -> dict:
     """Capture I–V state only after readiness and release evidence are supplied."""
     if operator_read_confirmed is not True:
-        raise PermissionError("请操作人员确认设备处于可读取状态，再执行只读诊断")
+        raise PermissionError("Confirm the instrument is ready for read-only diagnostics.")
     if actual_build is None or not isinstance(version_evidence, str) or not version_evidence.strip():
-        raise PermissionError("请从 Nanonis About 核实 RT Engine build 并记录版本证据")
+        raise PermissionError("Verify and record the RT Engine build in Nanonis About.")
     service.confirm_hardware_version(actual_build, version_evidence)
     if amplifier_evidence is not None:
         service.confirm_amplifier_gain(amplifier_evidence)

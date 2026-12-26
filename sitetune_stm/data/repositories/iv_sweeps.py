@@ -21,7 +21,7 @@ class IVSweepRepository(ScopedRepository):
         try:
             self.archive.save(record)
         except Exception as error:
-            raise OSError(f"数据库记录 {record.id} 已保存，但文件归档失败：{error}") from error
+            raise OSError(f"Saved database record {record.id} but the file archive failed · {error}") from error
 
     def save(self, record: IVSweepRecord) -> IVSweepRecord:
         session_id = self.session_id
@@ -40,7 +40,7 @@ class IVSweepRepository(ScopedRepository):
                            json_extract(evidence_json, '$.measurement.start_attempted') IS NOT 0)
                     LIMIT 1""", (session_id, record.id, tile["map_acquisition_id"], tile["tile_id"])).fetchone()
                 if duplicate:
-                    raise ValueError("该地图格已施压或 Start 状态未确认，禁止再次启动")
+                    raise ValueError("Bias was already applied or Start is unconfirmed. This cell cannot run again.")
             saved = connection.execute("SELECT * FROM iv_sweeps WHERE id = ?", (record.id,)).fetchone()
             if saved is not None and saved["session_id"] != session_id:
                 raise KeyError(f"I–V record {record.id!r} belongs to another session")
@@ -138,7 +138,7 @@ class IVSweepRepository(ScopedRepository):
                            json_extract(evidence_json, '$.measurement.start_attempted') IS NOT 0)
                     LIMIT 1""", (session_id, record.id, tile["map_acquisition_id"], tile["tile_id"])).fetchone()
                 if duplicate:
-                    raise ValueError("该地图格已施压或 Start 状态未确认，禁止再次启动")
+                    raise ValueError("Bias was already applied or Start is unconfirmed. This cell cannot run again.")
             saved = connection.execute("SELECT * FROM iv_sweeps WHERE id = ?", (record.id,)).fetchone()
             record = _iv_sweep_from_row(saved)
         self._archive_record(record)
@@ -190,7 +190,7 @@ class IVSweepRepository(ScopedRepository):
         if include:
             voltage_v = finite_float(voltage_v, "Candidate voltage")
             if record.config is None:
-                raise ValueError("原曲线图未提供可核对的采样范围")
+                raise ValueError("The original curve has no verifiable sampling range")
             if not record.config.v_min <= voltage_v <= record.config.v_max:
                 raise ValueError(
                     "Reviewed candidate voltage must be within the measured I–V range"
@@ -231,7 +231,7 @@ class IVSweepRepository(ScopedRepository):
                 raise KeyError(sweep_id)
             expected = IVSweepStatus.COMPLETE if outcome is not None else IVSweepStatus.FAILED
             if row["status"] != expected.value:
-                raise ValueError("仅已完成记录可标注人工结论；失败记录请使用已核查")
+                raise ValueError("Only complete sweeps can be reviewed. Acknowledge failed runs separately.")
             evidence = json.loads(row["evidence_json"])
             evidence.setdefault("measurement", {})["reviewed_at"] = datetime.now(timezone.utc).isoformat()
             connection.execute(

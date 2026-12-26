@@ -32,7 +32,7 @@ class NativeIVMonitor:
         bias_alias = next((alias for alias in BIAS_CHANNEL_NAMES if alias in names), None)
         currents = [index for index, name in enumerate(names) if name in CURRENT_CHANNEL_NAMES]
         if bias_alias is None or names.count(bias_alias) != 1 or len(currents) != 1:
-            raise ValueError("实时观测需要唯一的 Bias (V) 和 Current (A) 信号")
+            raise ValueError("Live monitoring requires unique Bias (V) and Current (A) signals")
         self.indexes = names.index(bias_alias), currents[0]
         # Independent publications at the current workpoint estimate noise
         # before Start, without changing bias, feedback or acquisition timing.

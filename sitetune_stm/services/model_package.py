@@ -6,11 +6,17 @@ from pathlib import Path
 
 from sitetune_stm.domain.model import ModelRecord, ModelState
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan
-from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES
+from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, OBB_CHECKPOINT
 
 
 DETECTOR_CHECKPOINT = "detector/detector.pt"
 CLASSIFIER_CHECKPOINT = "classifier/classifier_head.pt"
+
+
+def has_dino_backbone(directory: Path) -> bool:
+    return all((directory / name).is_file() for name in (
+        "config.json", "preprocessor_config.json", "model.safetensors",
+    ))
 
 
 def supports_dbpe_comparison(model) -> bool:
@@ -47,7 +53,7 @@ def detection_source_label(checkpoint: Path, scan: Scan) -> str:
     try:
         manifest = read_model_manifest(checkpoint.parent.parent)
         if manifest is None:
-            return "训练来源未知"
+            return "Training sources unknown"
         sources = manifest["detection_training_sources"]
         scan_ids = sources["scan_ids"]
         image_digests = sources["image_digests"]
@@ -55,17 +61,17 @@ def detection_source_label(checkpoint: Path, scan: Scan) -> str:
                 or not isinstance(image_digests, list) or not image_digests
                 or any(not isinstance(value, str) for value in (*scan_ids, *image_digests))
                 or sha256_file(checkpoint) != manifest["artifacts"][DETECTOR_CHECKPOINT]):
-            return "训练来源未知"
+            return "Training sources unknown"
     except (OSError, UnicodeError, ValueError, KeyError, TypeError):
-        return "训练来源未知"
+        return "Training sources unknown"
     if scan_source_ids(scan).intersection(scan_ids) or scan_image_digest(scan) in image_digests:
-        return "训练来源或关联帧"
-    return "未见于训练来源"
+        return "Training or related frame"
+    return "No matching training source"
 
 
 def load_molecule_geometry(checkpoint: Path):
     """Open the same per-molecule predictor for preview, targeting and comparison."""
-    if checkpoint.name == "molecule_obb.pt":
+    if checkpoint.name == OBB_CHECKPOINT:
         from sitetune_stm.ai.molecule_obb import MoleculeOBBModel
 
         return MoleculeOBBModel(checkpoint)

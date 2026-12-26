@@ -52,25 +52,25 @@ def recentered_corral_config(config, observed_outline, planned_outline, overview
     observed, planned = np.asarray(observed_outline, float), np.asarray(planned_outline, float)
     if (observed.shape != planned.shape or observed.ndim != 2 or observed.shape[1] != 2
             or len(observed) < 3 or not np.isfinite(observed).all() or not np.isfinite(planned).all()):
-        raise ValueError("围栏回中需要对应且有效的前后轮廓")
+        raise ValueError("Recentering needs valid corresponding outlines")
     offsets = observed-planned
     offset = np.median(offsets, axis=0)
     if not np.allclose(offsets, offset, rtol=0, atol=1e-4):
-        raise ValueError("围栏轮廓变化不能用一次平移描述，未调整扫描中心")
+        raise ValueError("Outline change exceeds a translation. Scan center unchanged.")
     limit = np.array([config.pixels_x-1, config.pixels_y-1])
     if (limit < 1).any() or (planned < 0).any() or (planned > limit).any():
-        raise ValueError("规划围栏超出原始视野")
+        raise ValueError("Planned corral outside the original field")
     start = pixel_to_stm(PixelPoint(0, 0), config)
     end = pixel_to_stm(PixelPoint(*limit), config)
     step = np.array([end.x-start.x, end.y-start.y])/limit
     radius = np.array([overview_config.size_x-config.size_x, overview_config.size_y-config.size_y])/2
     if (radius < 0).any():
-        raise ValueError("当前概览不足以容纳作业格")
+        raise ValueError("Overview too small for the cell")
     origin = np.array([overview_config.center_x, overview_config.center_y])
     center = np.array([config.center_x, config.center_y]) + offset*step
     x, y = np.clip(center, origin-radius, origin+radius)
     corrected = replace(config, center_x=float(x), center_y=float(y))
     expected = planned + expected_corral_offset(config, corrected, offset)
     if (expected < 0).any() or (expected > limit).any():
-        raise ValueError("概览范围内无法完整覆盖原围栏，请重扫概览")
+        raise ValueError("Cannot cover the corral within this overview. Rescan the overview.")
     return corrected, tuple(float(value) for value in offset)

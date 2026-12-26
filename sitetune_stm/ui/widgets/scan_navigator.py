@@ -37,13 +37,13 @@ class ScanNavigator(QWidget):
         self.selector.setObjectName(selector_name)
         self.selector.currentIndexChanged.connect(self._selection_changed)
 
-        self.position = QLabel("扫描图 0 / 0")
+        self.position = QLabel("Scan 0 / 0")
         self.position.setObjectName("page_meta")
         self.previous_button = self._navigation_button(
-            QStyle.StandardPixmap.SP_ArrowLeft, "上一张"
+            QStyle.StandardPixmap.SP_ArrowLeft, "Previous"
         )
         self.next_button = self._navigation_button(
-            QStyle.StandardPixmap.SP_ArrowRight, "下一张"
+            QStyle.StandardPixmap.SP_ArrowRight, "Next"
         )
         self.previous_button.clicked.connect(self.previous)
         self.next_button.clicked.connect(self.next)
@@ -134,7 +134,7 @@ class ScanNavigator(QWidget):
         count = len(self.scans)
         index = self.selector.currentIndex()
         current = index + 1 if count and index >= 0 else 0
-        self.position.setText(f"扫描图 {current} / {count}")
+        self.position.setText(f"Scan {current} / {count}")
         self.selector.setEnabled(self._interaction_enabled and count > 0)
         self.previous_button.setEnabled(
             self._interaction_enabled and count > 1 and index > 0

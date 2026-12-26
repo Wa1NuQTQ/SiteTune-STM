@@ -133,7 +133,7 @@ class TrainingService:
                    else BoundingBox(region['x'], region['y'], region['width'], region['height']))
             bounds = bbox_pixel_bounds(box, scan.channels[channel].shape)
             if bounds is None:
-                raise ValueError("标注区域位于图像之外")
+                raise ValueError("Labeled region outside the image")
             x0, y0, x1, y1 = bounds
             image = scan.channels[channel][y0:y1, x0:x1]
             height, width = image.shape
@@ -188,7 +188,7 @@ class TrainingService:
                 annotation
             )
 
-        for scan_id, annotations in annotations_by_scan.items():
+        for scan_id, scan_annotations in annotations_by_scan.items():
             scan = self.scans.get(scan_id)
             if scan is None:
                 raise LookupError(
@@ -199,7 +199,7 @@ class TrainingService:
                     f"Scan {scan.id} is not persisted; DINO training requires its raw Zarr data"
                 )
             image_shape = scan.channels[channel].shape
-            for annotation in annotations:
+            for annotation in scan_annotations:
                 bbox = BoundingBox(
                     float(annotation["x"]),
                     float(annotation["y"]),
@@ -212,8 +212,8 @@ class TrainingService:
                 x0, y0, x1, y1 = bounds
                 if not has_image_contrast(scan.channels[channel][y0:y1, x0:x1]):
                     raise ValueError(
-                        f"标注区域 {annotation['id']} 的 Z 图像没有对比度；"
-                        "请检查扫描设置和 Z 反馈，重新扫描并标注后再训练。"
+                        f"No Z contrast in region {annotation['id']}. "
+                        "Check scan settings and Z feedback. Rescan and relabel before training."
                     )
                 samples.append(
                     {
@@ -249,12 +249,12 @@ class TrainingService:
         self._recover_interrupted_training()
         latest = self.models.latest()
         if latest is not None and latest.state is ModelState.TRAINING:
-            raise RuntimeError("已有训练任务正在运行，请等待其完成")
+            raise RuntimeError("Wait for the active training job to finish")
 
         package = (Path(models_root) / uuid4().hex).resolve()
         snapshot = self._training_snapshot()
         if not snapshot or not any(r["annotations"] for r in snapshot):
-            raise ValueError("请先划定区域、完整标注其中目标，并点击“本区域标注完成”")
+            raise ValueError("Draw a region, label all targets and click Finish region.")
         fingerprint = self._snapshot_fingerprint(snapshot)
         package.parent.mkdir(parents=True, exist_ok=True)
         package.mkdir(exist_ok=False)
@@ -596,7 +596,7 @@ class TrainingService:
             if (package / "training_complete.txt").is_file():
                 self._finalize_training_result(0, package)
                 return
-            self._append_training_log(package, "训练已中断：工作进程已退出，未记录完整训练结果；可以重新训练。\n")
+            self._append_training_log(package, "Training interrupted. Worker exited before saving complete results. Retrain to continue.\n")
         self.record_model(ModelState.FAILED, latest.package_path,
                           annotation_fingerprint=latest.annotation_fingerprint)
 

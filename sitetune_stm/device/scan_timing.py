@@ -19,10 +19,10 @@ class _Speed:
         speed = cls(*call(scan.SpeedGet))
         for value in (speed.forward_m_s, speed.backward_m_s, speed.forward_line_s,
                       speed.backward_line_s, speed.ratio):
-            if finite_float(value, "扫描速度读回") <= 0:
-                raise ValueError("扫描速度、行时间和正反扫速比读回必须为正")
+            if finite_float(value, "Scan speed readback") <= 0:
+                raise ValueError("Scan speed, line time and forward/backward ratio must be positive")
         if speed.keep_parameter not in (0, 1):
-            raise ValueError("Nanonis 扫速保持模式读回无效")
+            raise ValueError("Invalid Nanonis scan speed hold mode")
         return speed
 
     def set(self, scan, call):
@@ -81,8 +81,8 @@ class NativeFrameTiming:
             measured = _Speed.read(self.scan, self.call)
         duration = (measured.forward_line_s + measured.backward_line_s) * self.lines
         if self.duration_s is not None and not self._matches_request(measured):
-            raise ValueError(f"扫描用时或正反扫设置读回不符，目标 {self.duration_s:g} s，"
-                             f"读回 {duration:.3f} s，未启动扫描")
+            raise ValueError(f"Duration or direction mismatch. Planned {self.duration_s:g} s, "
+                             f"read back {duration:.3f} s. Scan not started.")
         self.applied = measured
         self.observed = measured
         self.evidence = dict(target_frame_s=self.duration_s, readback_frame_s=duration, lines=self.lines,
@@ -110,7 +110,7 @@ class NativeFrameTiming:
 
     def restore(self):
         if self.call(self.scan.StatusGet):
-            raise ValueError("原生扫描仍在运行，无法恢复此前扫速")
+            raise ValueError("Cannot restore speed while native scanning is active.")
         current = _Speed.read(self.scan, self.call)
         own_setting = current.matches(self.applied) if self.applied is not None else self._matches_request(current)
         if self.operator_changed or (not own_setting and not current.matches(self.original)):
@@ -122,5 +122,5 @@ class NativeFrameTiming:
         self.original.set(self.scan, self.call)
         current = _Speed.read(self.scan, self.call)
         if not self.original.matches(current):
-            raise ValueError("恢复扫描前的扫速时读回不一致，请核对原生扫速")
+            raise ValueError("Restored speed readback mismatch. Check native scan speed.")
         return self._restoration(current, "restored_original")

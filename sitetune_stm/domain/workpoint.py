@@ -11,9 +11,9 @@ def tip_lift_value(value: float) -> float:
     try:
         encoded = struct.unpack(">f", struct.pack(">f", value))[0]
     except (OverflowError, struct.error) as error:
-        raise ValueError("Tip Lift 超出原生 float32 范围") from error
+        raise ValueError("Tip lift exceeds float32 range") from error
     if not math.isfinite(encoded) or (value != 0 and encoded == 0):
-        raise ValueError("Tip Lift 无法编码为有限的原生 float32")
+        raise ValueError("Tip lift cannot be encoded as a finite float32")
     return value
 
 
@@ -30,15 +30,15 @@ class Workpoint:
                 continue
             value = finite_float(value, name)
             if value == 0:
-                raise ValueError("反馈工作点的偏压与电流不能为 0；I–V 起始电压仍可单独设为 0")
+                raise ValueError("Feedback bias and current must be nonzero. The I–V starting voltage may be zero.")
             if name == "bias_v" and abs(value) > 100:
-                raise ValueError("工作点偏压须在 −100～100 V 内")
+                raise ValueError("Bias must be between −100 and 100 V")
             try:
                 encoded = struct.unpack(">f", struct.pack(">f", value))[0]
             except (OverflowError, struct.error) as error:
-                raise ValueError(f"{name} 超出原生 float32 范围") from error
+                raise ValueError(f"{name} exceeds float32 range") from error
             if encoded == 0 or not math.isfinite(encoded):
-                raise ValueError(f"{name} 无法编码为非零原生 float32")
+                raise ValueError(f"{name} cannot be encoded as a nonzero float32")
             object.__setattr__(self, name, value)
 
     @property
@@ -67,7 +67,7 @@ class ManipulationWorkpoints:
 
     def __post_init__(self):
         if any(not isinstance(getattr(self, name), Workpoint) for name in ("scan", "manipulation", "rescan")):
-            raise TypeError("每个阶段必须提供 Workpoint")
+            raise TypeError("Each stage requires a Workpoint")
         if self.tip_lift_m is not None:
             object.__setattr__(self, "tip_lift_m", tip_lift_value(self.tip_lift_m))
 

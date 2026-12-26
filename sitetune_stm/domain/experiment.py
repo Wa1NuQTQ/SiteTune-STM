@@ -119,20 +119,20 @@ class ResultOutcome(str, Enum):
     @property
     def label(self) -> str:
         return {
-            self.TARGET_CHANGED: "仅目标区域变化",
-            self.OTHER_CHANGED: "仅非目标区域变化",
-            self.BOTH_CHANGED: "目标区域与非目标区域同时变化",
-            self.CHANGED: "有变化（历史记录未区分区域）",
-            self.UNCHANGED: "无变化",
-            self.UNCERTAIN: "无法判断",
+            self.TARGET_CHANGED: "Target only",
+            self.OTHER_CHANGED: "Outside only",
+            self.BOTH_CHANGED: "Target and surroundings",
+            self.CHANGED: "Change without localization",
+            self.UNCHANGED: "No change",
+            self.UNCERTAIN: "Uncertain",
         }[self]
 
     @property
     def loss_label(self) -> str:
         return {
-            self.TARGET_CHANGED: "仅目标缺失", self.OTHER_CHANGED: "仅其他分子缺失",
-            self.BOTH_CHANGED: "两者均有缺失", self.UNCHANGED: "均未见缺失",
-            self.CHANGED: "有缺失（范围未区分）", self.UNCERTAIN: "缺失未定",
+            self.TARGET_CHANGED: "Target loss only", self.OTHER_CHANGED: "Other loss only",
+            self.BOTH_CHANGED: "Both lost", self.UNCHANGED: "No loss",
+            self.CHANGED: "Unlocalized loss", self.UNCERTAIN: "Loss uncertain",
         }[self]
 
 
@@ -146,42 +146,42 @@ class ImageChangeOutcome(str, Enum):
     @property
     def label(self) -> str:
         return {
-            self.CHANGED: "外观变化",
-            self.UNCHANGED: "外观稳定",
-            self.UNCERTAIN: "图像证据不确定",
+            self.CHANGED: "Appearance changed",
+            self.UNCHANGED: "Appearance stable",
+            self.UNCERTAIN: "Inconclusive image",
         }[self]
 
 
 _MOLECULE_APPEARANCE = {
-    "outside_common_field": "超出共同视野",
-    "class_changed": "类别变化",
-    "class_retained": "类别相同",
-    "preserved": "原有形貌保留",
-    "partial_loss": "局部缺失",
-    "whole_loss": "整体缺失",
-    "morphology_changed": "形貌有变化（缺失未证实）",
-    "possible_missed_detection": "疑似漏检",
-    "unresolved": "证据不足",
+    "outside_common_field": "Outside shared field",
+    "class_changed": "Class changed",
+    "class_retained": "Same class",
+    "preserved": "Appearance preserved",
+    "partial_loss": "Partial loss",
+    "whole_loss": "Complete loss",
+    "morphology_changed": "Appearance changed · Loss unconfirmed",
+    "possible_missed_detection": "Possible missed detection",
+    "unresolved": "Insufficient evidence",
 }
 
 
 def molecule_pair_label(pair: dict) -> str:
-    match = {"excluded": "已排除", "matched": "已配对", "unmatched": "未配对", "ambiguous": "配对有歧义"}
-    return (f"{match.get(pair.get('match_state'), '配对未定')} · "
-            f"{_MOLECULE_APPEARANCE.get(pair.get('appearance'), '证据不足')}")
+    match = {"excluded": "Excluded", "matched": "Matched", "unmatched": "Unmatched", "ambiguous": "Ambiguous match"}
+    return (f"{match.get(pair.get('match_state'), 'Match uncertain')} · "
+            f"{_MOLECULE_APPEARANCE.get(pair.get('appearance'), 'Insufficient evidence')}")
 
 
 def molecule_pair_description(pair: dict, target: int | None) -> str:
     before, after = pair["before"], pair.get("after")
-    source = f"前图 {before + 1}" + ("（目标）" if before == target else "")
+    source = f"Before {before + 1}" + (" (target)" if before == target else "")
     if after is not None:
-        source += f" → 后图 {after + 1}"
+        source += f" → After {after + 1}"
     text, reason = molecule_pair_label(pair), pair.get("reason")
     before_category, after_category = pair.get("before_category"), pair.get("after_category")
     if (before_category is not None and after_category is not None
             and (before_category != after_category or pair.get("appearance") == "class_retained")):
-        text += f" · 类别 {before_category} → {after_category}"
-    return f"{source}：{text}" + (f" · {reason}" if reason and reason not in text else "")
+        text += f" · Class {before_category} → {after_category}"
+    return f"{source} · {text}" + (f" · {reason}" if reason and reason not in text else "")
 
 
 @dataclass(frozen=True)
@@ -239,9 +239,9 @@ class ComparisonResult:
 
     def review_label(self, outcome: ResultOutcome) -> str:
         if self.classification_mode:
-            return {ResultOutcome.TARGET_CHANGED: "仅目标分子类别变化", ResultOutcome.OTHER_CHANGED: "仅其他分子类别变化",
-                    ResultOutcome.BOTH_CHANGED: "两者类别均变化", ResultOutcome.UNCHANGED: "均未见类别变化",
-                    ResultOutcome.CHANGED: "有类别变化", ResultOutcome.UNCERTAIN: "无法判断"}[outcome]
+            return {ResultOutcome.TARGET_CHANGED: "Target only", ResultOutcome.OTHER_CHANGED: "Others only",
+                    ResultOutcome.BOTH_CHANGED: "Both", ResultOutcome.UNCHANGED: "Neither",
+                    ResultOutcome.CHANGED: "Class change", ResultOutcome.UNCERTAIN: "Uncertain"}[outcome]
         return outcome.loss_label if self.paired_molecule_mode else outcome.label
 
     @property
@@ -251,8 +251,21 @@ class ComparisonResult:
         report = (self.scan_quality or {}).get("molecules", {})
         lines = [molecule_pair_description(p, report.get("target_before")) for p in report.get("pairs", ())]
         if extra := report.get("unassigned_after"):
-            lines.append("后图未配对：" + "、".join(str(i + 1) for i in extra))
+            lines.append("Unmatched after · " + ", ".join(str(i + 1) for i in extra))
         return "\n".join(lines)
+
+    @property
+    def legacy_location(self) -> ResultOutcome | None:
+        """Only early archives encoded the affected region in localized prose."""
+        if self.outcome is ImageChangeOutcome.CHANGED:
+            for prefixes, location in (
+                (("Target changed", "目标区域变化"), ResultOutcome.TARGET_CHANGED),
+                (("Outside target changed", "目标外区域变化"), ResultOutcome.OTHER_CHANGED),
+                (("Target and surroundings changed", "目标及周围区域变化"), ResultOutcome.BOTH_CHANGED),
+            ):
+                if self.reason.startswith(prefixes):
+                    return location
+        return None
 
     @property
     def regional_summary(self) -> str | None:
@@ -263,66 +276,66 @@ class ComparisonResult:
             pairs = report.get("pairs", ())
             target = next((p for p in pairs if p["before"] == report.get("target_before")), None)
             if self.classification_mode:
-                states = {ImageChangeOutcome.CHANGED: "类别变化", ImageChangeOutcome.UNCHANGED: "未见类别变化",
-                          ImageChangeOutcome.UNCERTAIN: "无法判断"}
+                states = {ImageChangeOutcome.CHANGED: "Class changed", ImageChangeOutcome.UNCHANGED: "Class unchanged",
+                          ImageChangeOutcome.UNCERTAIN: "Uncertain"}
                 if "field_outcome" in report and target is None:
-                    scope = {"molecule-class-pair-v2": "共同视野内完整分子",
-                             MOLECULE_CLASS_METHOD: "共同视野内可比较分子"}.get(self.comparison_method, "全视野")
-                    return f"{scope}（未指定目标）：{states[self.outcome]}"
+                    scope = {"molecule-class-pair-v2": "Fully visible molecules",
+                             MOLECULE_CLASS_METHOD: "Comparable molecules"}.get(self.comparison_method, "Entire field")
+                    return f"{scope} (no target)  —  {states[self.outcome]}"
                 result = states[self.target_change]
                 if (self.target_change is not ImageChangeOutcome.UNCERTAIN and target
                         and target.get("before_category") and target.get("after_category")):
-                    result += f"（{target['before_category']} → {target['after_category']}）"
+                    result += f" ({target['before_category']} → {target['after_category']})"
                 elif self.target_change is ImageChangeOutcome.UNCERTAIN and self.target_reason:
                     result += f" · {self.target_reason}"
                 outside = states[self.outside_change]
                 if self.outside_change is ImageChangeOutcome.UNCERTAIN and self.outside_reason:
                     outside += f" · {self.outside_reason}"
-                label = {"molecule-class-pair-v2": "其他完整入镜分子",
-                         MOLECULE_CLASS_METHOD: "其他可比较分子"}.get(self.comparison_method, "其他分子")
-                return f"目标分子：{result}\n{label}：{outside}"
+                label = {"molecule-class-pair-v2": "Other fully visible molecules",
+                         MOLECULE_CLASS_METHOD: "Other comparable molecules"}.get(self.comparison_method, "Other molecules")
+                return f"Target molecule  —  {result}\n{label}  —  {outside}"
             if target is None and "field_outcome" in report:
-                counts = Counter(_MOLECULE_APPEARANCE.get(p.get("appearance"), "证据不足") for p in pairs)
-                details = "、".join(f"{label} {count}" for label, count in counts.items())
-                return "全视野（未指定目标）：" + (details or self.reason)
+                counts = Counter(_MOLECULE_APPEARANCE.get(p.get("appearance"), "Insufficient evidence") for p in pairs)
+                details = ", ".join(f"{label} {count}" for label, count in counts.items())
+                return "Entire field (no target)  —  " + (details or self.reason)
             if target is not None:
-                counts = Counter(_MOLECULE_APPEARANCE.get(p.get("appearance"), "证据不足")
+                counts = Counter(_MOLECULE_APPEARANCE.get(p.get("appearance"), "Insufficient evidence")
                                  for p in pairs if p is not target)
                 details = [f"{label} {count}" for label, count in counts.items()]
                 if extra := report.get("unassigned_after"):
-                    details.append(f"后图未配对 {len(extra)}")
-                conclusion = {ImageChangeOutcome.CHANGED: "有缺失", ImageChangeOutcome.UNCHANGED: "未见缺失",
-                              ImageChangeOutcome.UNCERTAIN: "缺失未定"}[self.outside_change]
-                outside = "、".join(details) or self.outside_reason
+                    details.append(f"{len(extra)} unmatched after")
+                conclusion = {ImageChangeOutcome.CHANGED: "Loss observed", ImageChangeOutcome.UNCHANGED: "No loss observed",
+                              ImageChangeOutcome.UNCERTAIN: "Loss uncertain"}[self.outside_change]
+                outside = ", ".join(details) or self.outside_reason
                 label = molecule_pair_label(target)
                 if target.get("appearance") in ("partial_loss", "morphology_changed"):
                     relation = (report.get("site_relation") or {}).get("relation")
-                    side = {"selected_end": "变化在施压端", "other_end": "变化在另一端",
-                            "unassigned": "变化端未定"}.get(relation)
+                    side = {"selected_end": "Change at bias end", "other_end": "Change at opposite end",
+                            "unassigned": "End uncertain"}.get(relation)
                     if side:
                         label += f" · {side}"
-                return (f"目标分子：{label}\n其他分子：{conclusion}"
+                return (f"Target molecule  —  {label}\nOther molecules  —  {conclusion}"
                         + (f" · {outside}" if outside else ""))
-        labels = {ImageChangeOutcome.CHANGED: "有变化", ImageChangeOutcome.UNCHANGED: "未见明显变化",
-                  ImageChangeOutcome.UNCERTAIN: "无法判断"}
+        labels = {ImageChangeOutcome.CHANGED: "Changed", ImageChangeOutcome.UNCHANGED: "No visible change",
+                  ImageChangeOutcome.UNCERTAIN: "Uncertain"}
         provisional = (self.scan_quality or {}).get("provisional_changes", {})
         lines = []
-        for name, key, state, reason in (("目标", "target", self.target_change, self.target_reason),
-                                         ("目标外", "outside", self.outside_change, self.outside_reason)):
+        for name, key, state, reason in (("Target", "target", self.target_change, self.target_reason),
+                                         ("Outside target", "outside", self.outside_change, self.outside_reason)):
             if self.molecule_loss_mode:
-                region = "目标分子" if key == "target" else "其他分子"
-                status = {ImageChangeOutcome.CHANGED: "有缺失", ImageChangeOutcome.UNCHANGED: "未见缺失",
-                          ImageChangeOutcome.UNCERTAIN: "无法判断"}[state]
-                lines.append(f"{region}：{status}" + (f" · {reason}" if reason else ""))
+                region = "Target molecule" if key == "target" else "Other molecules"
+                status = {ImageChangeOutcome.CHANGED: "Loss observed", ImageChangeOutcome.UNCHANGED: "No loss observed",
+                          ImageChangeOutcome.UNCERTAIN: "Uncertain"}[state]
+                lines.append(f"{region}  —  {status}" + (f" · {reason}" if reason else ""))
                 continue
             label = labels[state]
             if state is ImageChangeOutcome.UNCERTAIN:
                 estimate = provisional.get(key)
                 if estimate == ImageChangeOutcome.CHANGED:
-                    label = "倾向有变化（待复核）"
+                    label = "Likely change · Review"
                 elif estimate == ImageChangeOutcome.UNCHANGED:
-                    label = "有效区域暂未见变化（待复核）"
-            lines.append(f"{name}：{label}" + (f" · {reason}" if reason else ""))
+                    label = "No visible change in valid area · Review"
+            lines.append(f"{name}  —  {label}" + (f" · {reason}" if reason else ""))
         return "\n".join(lines)
 
     def __post_init__(self) -> None:

@@ -23,10 +23,10 @@ class EllipseMark:
         for name in ("x", "y", "radius_x", "radius_y", "angle_deg"):
             value = float(getattr(self, name))
             if not math.isfinite(value):
-                raise ValueError("椭圆坐标和半径须为有限数值。")
+                raise ValueError("Ellipse coordinates and radii must be finite.")
             object.__setattr__(self, name, value)
         if min(self.x, self.y) < 0 or min(self.radius_x, self.radius_y) < 1:
-            raise ValueError("中心须在图内，两条半轴至少为一个像素。")
+            raise ValueError("Keep the center inside the image. Each radius must be at least one pixel.")
         object.__setattr__(self, "angle_deg", self.angle_deg % 180)
 
 
@@ -50,10 +50,10 @@ class MaskStore:
                 key = record["scan_id"]
                 if (self._label_path(key) != path or type(record["complete"]) is not bool
                         or not isinstance(record["ellipses"], list)):
-                    raise ValueError("格号或标注格式无效")
+                    raise ValueError("Invalid cell ID or label format")
                 marks[key] = [EllipseMark(**ellipse) for ellipse in record["ellipses"]]
             except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"无法读取分子边界标注 {path.name} · {exc}") from exc
+                raise ValueError(f"Cannot read boundary labels for {path.name} · {exc}") from exc
             if record["complete"]:
                 complete.add(key)
         fingerprint = _training_fingerprint({key: marks[key] for key in complete})
@@ -78,9 +78,9 @@ class MaskStore:
         if (not path.is_file() or path.stat().st_size == 0
                 or path != self.root / "runs" / path.parent.name / "mask.pt"
                 or UUID(path.parent.name).hex != path.parent.name):
-            raise ValueError("分子边界模型路径无效。")
+            raise ValueError("Invalid boundary model path.")
         if self.training_snapshot()[1] != annotations_fingerprint:
-            raise ValueError("完成格标注已更改，请重新训练边界模型。")
+            raise ValueError("Labels changed. Retrain the boundary model.")
         write_json(self.active, {"run": path.parent.name, "file": path.name, "annotations": annotations_fingerprint})
 
     @property
@@ -94,14 +94,14 @@ class MaskStore:
             # Older sessions stored a random forest and only recorded its run ID.
             filename = active.get("file", "mask.yml.gz")
             if filename not in ("mask.pt", "mask.yml.gz"):
-                raise ValueError("未知的边界模型文件")
+                raise ValueError("Unknown boundary model file")
         except FileNotFoundError:
             return None
         except (KeyError, ValueError, AttributeError, TypeError) as exc:
-            raise ValueError("分子边界模型索引无效。") from exc
+            raise ValueError("Invalid boundary model index.") from exc
         if trained_on != self.training_snapshot()[1]:
             return None
         path = self.root / "runs" / run / filename
         if not path.is_file():
-            raise ValueError("当前分子边界模型权重缺失。")
+            raise ValueError("Boundary weights missing.")
         return path

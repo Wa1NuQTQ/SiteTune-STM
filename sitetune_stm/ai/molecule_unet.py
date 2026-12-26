@@ -77,16 +77,16 @@ class InstanceUNet:
         try:
             checkpoint = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
             if checkpoint["pixels"] != INPUT:
-                raise ValueError("边界模型输入大小不符。")
+                raise ValueError("Unexpected boundary model input size.")
             self.area, self.minor, self.major = (float(checkpoint[k]) for k in ("area","minor","major"))
             if not (isfinite(self.area) and self.area > 0 and 0 < self.minor <= self.major <= 2*INPUT):
-                raise ValueError("边界模型的分子几何参数无效。")
+                raise ValueError("Invalid molecular geometry in the boundary model.")
             self.net = _Network()
             self.net.load_state_dict(checkpoint["state"])
             if any(not parameter.isfinite().all() for parameter in self.net.parameters()):
-                raise ValueError("边界模型权重包含非有限数值。")
+                raise ValueError("Nonfinite boundary model weights.")
         except (RuntimeError, KeyError, TypeError, EOFError, UnpicklingError) as error:
-            raise ValueError("无法解析 U-Net 分子边界模型。") from error
+            raise ValueError("Cannot parse the U-Net boundary model.") from error
         self.net.eval().to(self.device)
 
     @torch.inference_mode()

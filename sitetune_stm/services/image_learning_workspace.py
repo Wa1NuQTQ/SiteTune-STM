@@ -24,7 +24,7 @@ class ImageLearningWorkspace:
         database = self.database = Database(self.path / "image_tests.sqlite")
         sessions = SessionRepository(database)
         available = sessions.list()
-        session = available[0] if available else sessions.add(ExperimentSession("离线图像测试"))
+        session = available[0] if available else sessions.add(ExperimentSession("Offline images"))
         scope = SessionScope()
         scope.select(session.id)
         self.scans = ScanRepository(database, ScanStore(self.path / "scans"), scope)
@@ -54,9 +54,9 @@ class ImageLearningWorkspace:
                 pixels = np.asarray(source, dtype=np.float32)
         if (pixels.ndim != 2 or min(pixels.shape) < 1
                 or not np.issubdtype(pixels.dtype, np.number) or not np.isrealobj(pixels)):
-            raise ValueError("需要二维灰度图；NPY 必须为二维数值数组")
+            raise ValueError("Use a 2D grayscale image or a numeric 2D NPY array")
         if not np.isfinite(pixels).all():
-            raise ValueError("图像包含 NaN 或无穷值，请先清理数据")
+            raise ValueError("Remove NaN and infinite values before importing")
         height, width = pixels.shape
         # Offline image coordinates are pixels, not calibrated STM positions.
         scan = self.scans.add(Scan(ScanConfig(0, 0, 1, 1, width, height, ("Z",)), {"Z": pixels}))

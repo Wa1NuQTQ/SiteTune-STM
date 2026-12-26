@@ -26,7 +26,7 @@ class SourceCurveLabel(QLabel):
         self._image = QPixmap(str(path)) if path and path.is_file() else QPixmap()
         self.clear()
         if self._image.isNull():
-            self.setText("未找到归档的 I–V 曲线原图")
+            self.setText("Archived I–V image unavailable")
         else:
             self._fit()
 
@@ -49,17 +49,19 @@ class ReviewIVPlot(pg.PlotWidget):
         self.showGrid(x=True, y=True, alpha=0.15)
         for name in ("bottom", "left"):
             axis = self.getAxis(name)
+            # X and Y already use display units. Never prefix pA a second time.
+            axis.enableAutoSIPrefix(False)
             axis.setPen("#64748b")
             axis.setTextPen("#64748b")
         self.setLabel("bottom", "Bias", units="V", color="#64748b")
         self.setLabel("left", "Current", units="pA", color="#64748b")
         self.setMinimumHeight(180)
-        self.addLegend(labelTextColor="#64748b")
         self.integrated = self.plot(
             [], [], pen=pg.mkPen("#2563eb", width=2),
-            symbol="o", symbolSize=3, symbolBrush="#2563eb", symbolPen="#2563eb", name="积分电流",
+            symbol="o", symbolSize=3, symbolBrush="#2563eb", symbolPen="#2563eb",
         )
-        self.realtime = self.plot([], [], name="实时电流", pen=pg.mkPen("#7c3aed", width=2))
+        self.realtime = self.plot([], [], pen=pg.mkPen("#087c78", width=2))
+        self._legend = self.addLegend(labelTextColor="#64748b")
         self.realtime.setZValue(1)
         self.jump_arrow = pg.ArrowItem(angle=145, headLen=8, tailLen=8, tailWidth=1.5,
                                        pen="#9a5000", brush="#9a5000")
@@ -72,13 +74,30 @@ class ReviewIVPlot(pg.PlotWidget):
             self.jump_arrow.setPos(marker[0], marker[1] * 1e12)
         self.jump_arrow.setVisible(marker is not None)
 
+    def _show_legend_item(self, curve, name, has_data):
+        listed = self._legend.getLabel(curve) is not None
+        if has_data and not listed:
+            self._legend.addItem(curve, name)
+        elif listed and not has_data:
+            self._legend.removeItem(curve)
+
+    def set_integrated(self, points) -> None:
+        self.integrated.setData([p.voltage_v for p in points], [p.mean_current_pa for p in points])
+        self._show_legend_item(self.integrated, "Integrated current", bool(points))
+
+    def set_live(self, voltages, currents_pa) -> None:
+        self.realtime.setData(voltages, currents_pa, symbol="o" if len(voltages) == 1 else None,
+                              symbolSize=5, symbolBrush="#087c78", symbolPen=None)
+        self._show_legend_item(self.realtime, "Live current", len(voltages) > 0)
+
+    def reset_traces(self) -> None:
+        self.set_integrated(())
+        self.set_live([], [])
+        self.set_marker(None)
+
     def set_record(self, record: IVSweepRecord) -> None:
-        self.integrated.setData([point.voltage_v for point in record.points],
-                                [point.mean_current_pa for point in record.points])
-        self.realtime.setData([point.voltage_v for point in record.live_points],
-                              [point.mean_current_pa for point in record.live_points],
-                              symbol="o" if len(record.live_points) == 1 else None,
-                              symbolSize=5, symbolBrush="#7c3aed", symbolPen=None)
+        self.set_integrated(record.points)
+        self.set_live([p.voltage_v for p in record.live_points], [p.mean_current_pa for p in record.live_points])
         self.set_marker(jump_marker_position(record))
         self.enableAutoRange()
 
@@ -103,10 +122,8 @@ class LiveIVPanel(QWidget):
         self._closed_ids: set[str] = set()
         self._voltages: list[float] = []
         self._currents_pa: list[float] = []
-        self._stage = "等待目标开始 I–V"
-        self.plot.integrated.setData([], [])
-        self.plot.realtime.setData([], [])
-        self.plot.set_marker(None)
+        self._stage = "Waiting for I–V"
+        self.plot.reset_traces()
         self.summary.setText(self._stage)
         self.summary.setToolTip("")
 
@@ -121,10 +138,9 @@ class LiveIVPanel(QWidget):
         self.record = record
         self._voltages.clear()
         self._currents_pa.clear()
-        self.plot.integrated.setData([], [])
-        self.plot.set_marker(None)
+        self.plot.reset_traces()
         self.plot.enableAutoRange()
-        self.summary.setToolTip(f"记录：{record.id}")
+        self.summary.setToolTip(f"Record · {record.id}")
         return True
 
     def add_points(self, record: IVSweepRecord, points: tuple[IVPoint, ...]) -> None:
@@ -135,7 +151,7 @@ class LiveIVPanel(QWidget):
             self._currents_pa.append(point.mean_current_pa)
             if point.candidate:
                 self.plot.set_marker((point.voltage_v, point.mean_current_a))
-        self._stage = "正在采集 I–V" if self._voltages else "等待首个 I–V 采样点"
+        self._stage = "Acquiring I–V" if self._voltages else "Waiting for the first sample"
         if self.isVisible():
             self._render()
 
@@ -146,43 +162,44 @@ class LiveIVPanel(QWidget):
         self.record = record
         self._voltages = [p.voltage_v for p in record.live_points]
         self._currents_pa = [p.mean_current_pa for p in record.live_points]
-        self.plot.integrated.setData([p.voltage_v for p in record.points],
-                                     [p.mean_current_pa for p in record.points])
+        self.plot.set_integrated(record.points)
         self.plot.set_marker(jump_marker_position(record))
         if archived:
-            self._stage = "本目标已归档"
+            self._stage = "Target archived"
         elif record.iv_status is IVSweepStatus.FAILED or record.status is IVSweepStatus.FAILED:
-            self._stage = "I–V 失败"
+            self._stage = "I–V failed"
         elif record.status is IVSweepStatus.CANCELLED:
-            self._stage = "I–V 已停止"
+            self._stage = "I–V stopped"
         else:
-            self._stage = "I–V 已结束，等待复扫结果"
+            self._stage = "Sweep complete · Waiting for rescan"
         if record.stop_reason in {"current_jump", "confirmed_jump"}:
-            self._stage += " · 电流突变停止"
-        self.summary.setToolTip(record.error or f"记录：{record.id}")
+            self._stage += " · Stopped on current jump"
+        self.summary.setToolTip(record.error or f"Record · {record.id}")
         self._render()
 
     def end_run(self) -> None:
         if self.record is None:
-            self._stage = "本轮操纵已结束，未收到 I–V 采样点"
+            self._stage = "Run ended without I–V samples"
         elif self.record.status not in (IVSweepStatus.COMPLETE, IVSweepStatus.FAILED, IVSweepStatus.CANCELLED):
-            self._stage = "本轮操纵已结束"
+            self._stage = "Run complete"
         self._render()
 
     def _render(self) -> None:
-        self.plot.realtime.setData(self._voltages, self._currents_pa,
-                                   symbol="o" if len(self._voltages) == 1 else None,
-                                   symbolSize=5, symbolBrush="#7c3aed", symbolPen=None)
+        self.plot.set_live(self._voltages, self._currents_pa)
         record = self.record
         parts = [self._stage]
         if record is not None:
-            if record.position_index is not None:
-                parts.append(f"位置 {record.position_index + 1}")
-            cell = (record.grid_context or {}).get("cell_number")
+            grid = record.grid_context or {}
+            cell = grid.get("tile_id") or grid.get("cell_number")
             if cell is not None:
-                parts.append(f"格 {cell}")
-            parts += [f"目标 {record.target_order + 1}（{record.target_class_name}）",
-                      f"实时 {len(self._voltages)} 点"]
+                parts.append(f"Cell {cell}")
+            else:
+                if record.position_index is not None:
+                    parts.append(f"Position {record.position_index + 1}")
+                parts.append(f"Target {record.target_order + 1}")
+            parts.append(f"Live samples · {len(self._voltages)}")
+            if self._voltages:
+                parts.append(f"{self._voltages[-1]:.4f} V · {self._currents_pa[-1]:.1f} pA")
         self.summary.setText(" · ".join(parts))
 
     def showEvent(self, event) -> None:

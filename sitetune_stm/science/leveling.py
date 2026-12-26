@@ -28,26 +28,39 @@ def subtract_plane(image: np.ndarray, *, fit_max_side: int = 512) -> np.ndarray:
     valid = np.isfinite(sample)
     if not valid.any():
         return leveled
-    values = sample[valid]
-    xx = np.broadcast_to(x[None, ::step_x], sample.shape)[valid]
-    yy = np.broadcast_to(y[::step_y, None], sample.shape)[valid]
-    design = np.column_stack((np.ones(values.size), xx, yy))
+    xs, ys = x[::step_x], y[::step_y]
+    complete = valid.all()
+    values = sample if complete else sample[valid]
     offset = float(values.mean())
-    coefficients = np.linalg.lstsq(design, values - offset, rcond=None)[0]
     tolerance = 16 * np.finfo(np.float64).eps * float(np.abs(values).max())
-    inliers = np.ones(values.size, dtype=bool)
-    for _ in range(5):
-        residual = values - offset - design @ coefficients
-        center = float(np.median(residual))
-        scale = 1.4826 * float(np.median(np.abs(residual - center)))
-        mask = np.abs(residual - center) <= 5 * max(scale, tolerance)
-        if np.array_equal(mask, inliers) or mask.sum() < min(3, values.size):
+    centered = sample - offset
+    mask = valid
+    # One initial fit, then at most five refits after rejection of outliers.
+    max_refits = 5
+    for attempt in range(max_refits + 1):
+        if attempt == 0 and complete and step_x == step_y == 1 and min(height, width) > 1:
+            # On the full centered grid, 1, x and y are orthogonal. The least-squares
+            # slopes follow from the column and row means without an N × 3 matrix.
+            c = 0.
+            dx = centered.mean(axis=0) @ xs / (xs @ xs)
+            dy = centered.mean(axis=1) @ ys / (ys @ ys)
+        else:
+            rows, cols = np.nonzero(mask)
+            design = np.column_stack((np.ones(rows.size), xs[cols], ys[rows]))
+            c, dx, dy = np.linalg.lstsq(design, centered[mask], rcond=None)[0]
+        if attempt == max_refits:
             break
-        inliers = mask
-        coefficients = np.linalg.lstsq(design[mask], values[mask] - offset, rcond=None)[0]
-    leveled -= offset + coefficients[0]
-    leveled -= coefficients[1] * x[None, :]
-    leveled -= coefficients[2] * y[:, None]
+        residual = centered - c - dx * xs[None, :] - dy * ys[:, None]
+        finite = residual if complete else residual[valid]
+        center = np.median(finite)
+        scale = 1.4826 * np.median(np.abs(finite - center))
+        inliers = valid & (np.abs(residual - center) <= 5 * max(scale, tolerance))
+        if np.array_equal(mask, inliers) or inliers.sum() < min(3, values.size):
+            break
+        mask = inliers
+    leveled -= offset + c
+    leveled -= dx * x[None, :]
+    leveled -= dy * y[:, None]
     # Avoid stretching roundoff in a perfectly planar image into visible bands.
     leveled[np.abs(leveled) <= tolerance] = 0.0
     return leveled

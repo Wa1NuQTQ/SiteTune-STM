@@ -40,7 +40,8 @@ from sitetune_stm.ai.preprocessing import has_image_contrast
 from sitetune_stm.ai.detector import DEFAULT_DETECTION_CONFIDENCE
 from sitetune_stm.science.detection_review import review_detections
 from sitetune_stm.services.inference_service import InferenceService
-from sitetune_stm.services.model_package import DETECTOR_CHECKPOINT, detection_source_label
+from sitetune_stm.data.molecule_rectangles import OBB_CHECKPOINT
+from sitetune_stm.services.model_package import detection_source_label, load_molecule_geometry
 from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan
 from sitetune_stm.domain.training import TrainingConfig
 from sitetune_stm.services.annotation_service import AnnotationService
@@ -56,11 +57,11 @@ class AnnotationPage(QWidget):
     evaluation_busy_changed = Signal(bool)
 
     MODEL_STATE_LABELS = {
-        "no_model": "尚未训练",
-        "stale": "待重新训练",
-        "training": "训练中",
-        "ready": "已就绪",
-        "failed": "训练失败",
+        "no_model": "Not trained",
+        "stale": "Retrain needed",
+        "training": "Training",
+        "ready": "Ready",
+        "failed": "Failed",
     }
     def __init__(self, *, region_workflow: bool = False) -> None:
         super().__init__()
@@ -70,9 +71,7 @@ class AnnotationPage(QWidget):
         self.scan: Scan | None = None
         self._active_region_id = None
         self._region_mode = region_workflow
-        self._evaluation_package = None
         self._evaluation_checkpoint = None
-        self._evaluation_class_names = {}
         self._evaluation_results = []
         self._evaluation_inference = None
         self._class_ids_by_name: dict[str, str] = {}
@@ -85,6 +84,7 @@ class AnnotationPage(QWidget):
         self._loss_epochs = {"detector": [], "classifier": []}
         self._loss_values = {"detector": [], "classifier": []}
         self._training_running = False
+        self.training_available = True
         self._evaluation_running = False
         self._training_recovery = False
         self._annotation_summary = {"scans": 0, "targets": 0, "classes": 0}
@@ -92,219 +92,19 @@ class AnnotationPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
-        toolbar = QWidget()
-        toolbar.setProperty("role", "toolbar")
-        header = QHBoxLayout(toolbar)
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(8)
-        self.scan_navigator = ScanNavigator(
-            self._scan_label, selector_name="annotation_scan_selector"
-        )
-        self.scan_navigator.selector.setPlaceholderText("暂无图像")
-        self.scan_navigator.selector.setMinimumWidth(160)
-        self.scan_navigator.selector.setMaximumWidth(240)
-        self.scan_navigator.selector.setMinimumContentsLength(12)
-        header.addWidget(self.scan_navigator.selector, 1)
-        for button in (self.scan_navigator.previous_button, self.scan_navigator.next_button):
-            button.setFixedWidth(32)
-            button.setProperty("compact", True)
-        header.addWidget(self.scan_navigator)
-        header.addStretch(1)
-        self.count_label = QLabel("已标注 0 个目标")
-        self.count_label.setObjectName("page_meta")
-        root.addWidget(toolbar)
-
+        root.addWidget(self._image_toolbar())
         content = QHBoxLayout()
         content.setSpacing(8)
-        self.annotations = QListWidget()
-        self.annotations.setMinimumHeight(100)
-        self.annotations.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.annotations.itemSelectionChanged.connect(self._selection_changed)
-        self.annotations.currentItemChanged.connect(self._select_list_item)
-        self._show_empty_annotation_list("暂无扫描数据")
-
-        self.draw_button = QPushButton("框选 B")
-        self.draw_button.setToolTip("拖动框选单个分子 · B；F1 查看全部快捷键")
-        self.region_button = QPushButton("区域 R")
-        self.region_button.setToolTip("划定完整标注区域，边界尽量不要截断目标")
-        self.region_button.clicked.connect(self._new_region_mode)
-        header.addWidget(self.region_button)
-        self.select_button = QPushButton("选择 V")
-        self.select_button.setToolTip("选择或平移 · V；Ctrl / Shift 点击多选")
-        self.mode_group = QButtonGroup(self)
-        for button in (self.draw_button, self.select_button):
-            button.setCheckable(True)
-            button.setProperty("class_picker", True)
-            button.setMinimumWidth(60)
-            self.mode_group.addButton(button)
-            header.addWidget(button)
-        self.draw_button.setChecked(True)
-        self.draw_button.clicked.connect(lambda: self._set_drawing_mode(True))
-        self.select_button.clicked.connect(lambda: self._set_drawing_mode(False))
-        self.fit_button = QPushButton("适应 F")
-        self.fit_button.clicked.connect(lambda: self.canvas.fit_image())
-        for button in (self.region_button, self.draw_button, self.select_button, self.fit_button):
-            button.setProperty("compact", True)
-        header.addWidget(self.fit_button)
-
-        self.canvas = STMCanvas()
+        self.canvas = STMCanvas(selectable_boxes=True)
         self.canvas.setObjectName("annotation_canvas")
         self.canvas.bbox_clicked.connect(self._select_canvas_bbox)
         self.canvas.bbox_drawn.connect(self._create_drawn_bbox)
         content.addWidget(self.canvas, 1)
         self.sidebar_tabs = QTabWidget()
         self.sidebar_tabs.setObjectName("annotation_sidebar_tabs")
-        classes = QWidget()
-        classes_layout = QVBoxLayout(classes)
-        classes_layout.setContentsMargins(12, 12, 12, 12)
-        classes_layout.setSpacing(8)
-        classes_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.region_selector = QComboBox()
-        self.region_selector.setPlaceholderText("暂无区域")
-        self.region_selector.currentIndexChanged.connect(self._region_selected)
-        region_actions = QHBoxLayout()
-        region_actions.setSpacing(6)
-        region_actions.addWidget(self.region_selector, 1)
-        self.complete_button = QPushButton("完成")
-        self.complete_button.setAccessibleName("完成区域标注")
-        self.complete_button.setProperty("role", "primary")
-        self.complete_button.setToolTip("确认区域内所有目标均已标注，将本区域加入训练 · Enter")
-        self.complete_button.clicked.connect(self._complete_region)
-        region_actions.addWidget(self.complete_button)
-        self.remove_region_button = QPushButton()
-        self.remove_region_button.setAccessibleName("移除区域")
-        self.remove_region_button.setFixedWidth(32)
-        self.remove_region_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
-        self.remove_region_button.setToolTip("移除当前区域，保留目标标注")
-        self.remove_region_button.clicked.connect(self._remove_region)
-        region_actions.addWidget(self.remove_region_button)
-        classes_layout.addLayout(region_actions)
-        self.class_grid = QGridLayout()
-        self.class_grid.setSpacing(4)
-        self.class_group = QButtonGroup(self)
-        self.class_group.setExclusive(True)
-        self.class_buttons: dict[str, QPushButton] = {}
-        class_actions = QHBoxLayout()
-        class_actions.setSpacing(6)
-        class_actions.addWidget(QLabel("类别"))
-        class_actions.addStretch(1)
-        self.add_class_button = QPushButton("新增")
-        self.add_class_button.setAccessibleName("新增类别")
-        self.add_class_button.setToolTip("新增类别")
-        self.add_class_button.setProperty("compact", True)
-        self.add_class_button.clicked.connect(self._add_class)
-        class_actions.addWidget(self.add_class_button)
-        self.delete_class_button = QPushButton("删除")
-        self.delete_class_button.setAccessibleName("删除类别")
-        self.delete_class_button.setToolTip("删除当前类别")
-        self.delete_class_button.setProperty("compact", True)
-        self.delete_class_button.setProperty("role", "danger")
-        self.delete_class_button.clicked.connect(self._delete_class)
-        class_actions.addWidget(self.delete_class_button)
-        classes_layout.addLayout(class_actions)
-        classes_layout.addLayout(self.class_grid)
-        edit_actions = QHBoxLayout()
-        edit_actions.setSpacing(6)
-        self.delete_button = QPushButton("删除")
-        self.delete_button.setProperty("compact", True)
-        self.delete_button.setProperty("role", "danger")
-        self.delete_button.clicked.connect(self._delete_selected)
-        edit_actions.addWidget(self.delete_button)
-        self.undo_button = QPushButton("撤销删除")
-        self.undo_button.setProperty("compact", True)
-        self.undo_button.setToolTip("撤销上一次批量删除 · Ctrl+Z")
-        self.undo_button.clicked.connect(self._undo_delete)
-        edit_actions.addWidget(self.undo_button)
-        self.selection_label = QLabel("未选择")
-        self.selection_label.setObjectName("page_meta")
-        self.selection_label.setToolTip("Ctrl / Shift 点击多选；Ctrl+A 全选；Delete 删除")
-        selection_summary = QHBoxLayout()
-        selection_summary.addWidget(self.count_label, 1)
-        selection_summary.addWidget(self.selection_label)
-        classes_layout.addLayout(selection_summary)
-        classes_layout.addWidget(self.annotations, 1)
-        classes_layout.addLayout(edit_actions)
-        self.region_status = QLabel("先框选标注区域")
-        self.region_status.setWordWrap(True)
-        classes_layout.addWidget(self.region_status)
-        self.sidebar_tabs.addTab(self._scrollable_panel(classes), "标注")
-        training_panel = QWidget()
-        training_layout = QVBoxLayout(training_panel)
-        training_layout.setContentsMargins(12, 12, 12, 12)
-        training_layout.setSpacing(8)
-        training_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.training_summary_label = QLabel()
-        training_layout.addWidget(self.training_summary_label)
-        self.sidebar_tabs.addTab(self._scrollable_panel(training_panel), "训练")
-
-        self.training_monitor = QWidget()
-        self.training_monitor.setObjectName("training_model_state")
-        monitor_layout = QVBoxLayout(self.training_monitor)
-        monitor_layout.setContentsMargins(0, 0, 0, 0)
-        monitor_layout.setSpacing(4)
-        self.model_status = QLabel("模型：尚未训练")
-        self.model_status.setWordWrap(True)
-        monitor_layout.addWidget(self.model_status)
-        self.training_progress_label = QLabel()
-        self.training_progress_label.setObjectName("training_progress")
-        self.training_progress_label.hide()
-        monitor_layout.addWidget(self.training_progress_label)
-        self.loss_plot = pg.PlotWidget()
-        self.loss_plot.setObjectName("loss_plot")
-        self.loss_plot.setBackground("#ffffff")
-        self.loss_plot.setMinimumHeight(170)
-        self.loss_plot.setMaximumHeight(220)
-        self.loss_plot.setMenuEnabled(False)
-        self.loss_plot.showGrid(x=True, y=True, alpha=0.18)
-        self.loss_plot.setLabel("bottom", "轮数")
-        self.loss_plot.setLabel("left", "损失")
-        for axis_name in ("bottom", "left"):
-            axis = self.loss_plot.getAxis(axis_name)
-            axis.setPen(pg.mkPen("#8796a5"))
-            axis.setTextPen(pg.mkPen("#526272"))
-        self.loss_plot.addLegend(
-            offset=(6, 6), labelTextColor="#344454", brush="#ffffffcc"
-        )
-        self.detector_loss_curve = self.loss_plot.plot(
-            pen=pg.mkPen("#2563eb", width=2), name="检测"
-        )
-        self.classifier_loss_curve = self.loss_plot.plot(
-            pen=pg.mkPen("#64748b", width=2), name="分类"
-        )
-        self.loss_plot.hide()
-        training_layout.addWidget(self.training_monitor)
-        self.train_button = QPushButton("开始训练")
-        self.train_button.setProperty("role", "primary")
-        self.train_button.clicked.connect(self._finish_annotations)
-        training_layout.addWidget(self.train_button)
-        self.training_curve_button = QToolButton()
-        self.training_curve_button.setText("训练曲线")
-        self.training_curve_button.setObjectName("training_curve_toggle")
-        self.training_curve_button.setCheckable(True)
-        self.training_curve_button.setAutoRaise(True)
-        self.training_curve_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.training_curve_button.setArrowType(Qt.ArrowType.RightArrow)
-        self.training_curve_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.training_curve_button.setEnabled(False)
-        self.training_curve_button.toggled.connect(self._toggle_training_curve)
-        training_layout.addWidget(self.training_curve_button)
-        training_layout.addWidget(self.loss_plot)
-        training_layout.addStretch(1)
-        preview_panel = QWidget(self)
-        self.evaluation_widget = preview_panel
-        preview_layout = QVBoxLayout(preview_panel)
-        self.evaluate_button = QPushButton("检测当前图像")
-        self.evaluate_button.setToolTip("整图与重叠切片多尺度检测，自动合并重复框")
-        self.evaluate_button.clicked.connect(self._evaluate)
-        preview_layout.addWidget(self.evaluate_button)
-        self.evaluation_status = QLabel("训练后可检测")
-        self.evaluation_status.setToolTip("请选择未参与训练的图像或区域检查泛化效果")
-        self.evaluation_status.setWordWrap(True)
-        preview_layout.addWidget(self.evaluation_status)
-        self.evaluation_list = QListWidget()
-        self.evaluation_list.currentRowChanged.connect(self._preview_bias_point)
-        preview_layout.addWidget(self.evaluation_list, 1)
-        preview_panel.hide()
+        self.sidebar_tabs.addTab(self._scrollable_panel(self._labels_panel()), "Labels")
+        self.sidebar_tabs.addTab(self._scrollable_panel(self._training_panel()), "Train")
+        self.evaluation_widget = self._detection_panel()
         self.sidebar_tabs.currentChanged.connect(self._tab_changed)
         settings_scroll = QScrollArea()
         settings_scroll.setObjectName("annotation_settings_scroll")
@@ -330,6 +130,214 @@ class AnnotationPage(QWidget):
         self.scan_navigator.scan_selected.connect(self._navigation_scan_selected)
         self._set_scan_ready(False)
         self._update_scan_navigation()
+
+    def _image_toolbar(self) -> QWidget:
+        toolbar = QWidget()
+        toolbar.setProperty("role", "toolbar")
+        header = QHBoxLayout(toolbar)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.scan_navigator = ScanNavigator(
+            self._scan_label, selector_name="annotation_scan_selector"
+        )
+        self.scan_navigator.selector.setPlaceholderText("No image")
+        self.scan_navigator.selector.setMinimumWidth(160)
+        self.scan_navigator.selector.setMaximumWidth(240)
+        self.scan_navigator.selector.setMinimumContentsLength(12)
+        header.addWidget(self.scan_navigator.selector, 1)
+        for button in (self.scan_navigator.previous_button, self.scan_navigator.next_button):
+            button.setFixedWidth(32)
+            button.setProperty("compact", True)
+        header.addWidget(self.scan_navigator)
+        header.addStretch(1)
+        self.draw_button = QPushButton("Box  B")
+        self.draw_button.setToolTip("Drag a box around a molecule. Press F1 for shortcuts.")
+        self.region_button = QPushButton("Region  R")
+        self.region_button.setToolTip("Draw a region without cutting across molecules.")
+        self.region_button.clicked.connect(self._new_region_mode)
+        header.addWidget(self.region_button)
+        self.select_button = QPushButton("Select  V")
+        self.select_button.setToolTip("Select or pan. Ctrl/Shift-click to select multiple labels.")
+        self.mode_group = QButtonGroup(self)
+        for button in (self.draw_button, self.select_button):
+            button.setCheckable(True)
+            button.setProperty("class_picker", True)
+            button.setMinimumWidth(60)
+            self.mode_group.addButton(button)
+            header.addWidget(button)
+        self.draw_button.setChecked(True)
+        self.draw_button.clicked.connect(lambda: self._set_drawing_mode(True))
+        self.select_button.clicked.connect(lambda: self._set_drawing_mode(False))
+        self.fit_button = QPushButton("Fit  F")
+        self.fit_button.clicked.connect(lambda: self.canvas.fit_image())
+        for button in (self.region_button, self.draw_button, self.select_button, self.fit_button):
+            button.setProperty("compact", True)
+        header.addWidget(self.fit_button)
+        return toolbar
+
+    def _labels_panel(self) -> QWidget:
+        self.count_label = QLabel("0 labels")
+        self.count_label.setObjectName("page_meta")
+        self.annotations = QListWidget()
+        self.annotations.setMinimumHeight(100)
+        self.annotations.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.annotations.itemSelectionChanged.connect(self._selection_changed)
+        self.annotations.currentItemChanged.connect(self._select_list_item)
+        self._show_empty_annotation_list("No scans")
+        classes = QWidget()
+        classes_layout = QVBoxLayout(classes)
+        classes_layout.setContentsMargins(12, 12, 12, 12)
+        classes_layout.setSpacing(8)
+        classes_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.region_selector = QComboBox()
+        self.region_selector.setPlaceholderText("No regions")
+        self.region_selector.currentIndexChanged.connect(self._region_selected)
+        region_actions = QHBoxLayout()
+        region_actions.setSpacing(6)
+        region_actions.addWidget(self.region_selector, 1)
+        self.complete_button = QPushButton("Finish")
+        self.complete_button.setAccessibleName("Finish region")
+        self.complete_button.setProperty("role", "primary")
+        self.complete_button.setToolTip("Confirm that all targets in this region are labeled. Enter adds it to training.")
+        self.complete_button.clicked.connect(self._complete_region)
+        region_actions.addWidget(self.complete_button)
+        self.remove_region_button = QPushButton()
+        self.remove_region_button.setAccessibleName("Remove region")
+        self.remove_region_button.setFixedWidth(32)
+        self.remove_region_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
+        self.remove_region_button.setToolTip("Remove the region and keep the labels")
+        self.remove_region_button.clicked.connect(self._remove_region)
+        region_actions.addWidget(self.remove_region_button)
+        classes_layout.addLayout(region_actions)
+        self.class_grid = QGridLayout()
+        self.class_grid.setSpacing(4)
+        self.class_group = QButtonGroup(self)
+        self.class_group.setExclusive(True)
+        self.class_buttons: dict[str, QPushButton] = {}
+        class_actions = QHBoxLayout()
+        class_actions.setSpacing(6)
+        class_actions.addWidget(QLabel("Class"))
+        class_actions.addStretch(1)
+        self.add_class_button = QPushButton("Add")
+        self.add_class_button.setAccessibleName("Add class")
+        self.add_class_button.setToolTip("Add class")
+        self.add_class_button.setProperty("compact", True)
+        self.add_class_button.clicked.connect(self._add_class)
+        class_actions.addWidget(self.add_class_button)
+        self.delete_class_button = QPushButton("Delete")
+        self.delete_class_button.setAccessibleName("Delete class")
+        self.delete_class_button.setToolTip("Delete the selected class")
+        self.delete_class_button.setProperty("compact", True)
+        self.delete_class_button.setProperty("role", "danger")
+        self.delete_class_button.clicked.connect(self._delete_class)
+        class_actions.addWidget(self.delete_class_button)
+        classes_layout.addLayout(class_actions)
+        classes_layout.addLayout(self.class_grid)
+        edit_actions = QHBoxLayout()
+        edit_actions.setSpacing(6)
+        self.delete_button = QPushButton("Delete")
+        self.delete_button.setProperty("compact", True)
+        self.delete_button.setProperty("role", "danger")
+        self.delete_button.clicked.connect(self._delete_selected)
+        edit_actions.addWidget(self.delete_button)
+        self.undo_button = QPushButton("Undo delete")
+        self.undo_button.setProperty("compact", True)
+        self.undo_button.setToolTip("Undo the last deletion · Ctrl+Z")
+        self.undo_button.clicked.connect(self._undo_delete)
+        edit_actions.addWidget(self.undo_button)
+        self.selection_label = QLabel("None selected")
+        self.selection_label.setObjectName("page_meta")
+        self.selection_label.setToolTip("Ctrl/Shift-click to select multiple labels. Ctrl+A selects all. Delete removes them.")
+        selection_summary = QHBoxLayout()
+        selection_summary.addWidget(self.count_label, 1)
+        selection_summary.addWidget(self.selection_label)
+        classes_layout.addLayout(selection_summary)
+        classes_layout.addWidget(self.annotations, 1)
+        classes_layout.addLayout(edit_actions)
+        self.region_status = QLabel("Draw a region first")
+        self.region_status.setWordWrap(True)
+        classes_layout.addWidget(self.region_status)
+        return classes
+
+    def _training_panel(self) -> QWidget:
+        training_panel = QWidget()
+        training_layout = QVBoxLayout(training_panel)
+        training_layout.setContentsMargins(12, 12, 12, 12)
+        training_layout.setSpacing(8)
+        training_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.training_summary_label = QLabel()
+        training_layout.addWidget(self.training_summary_label)
+        self.training_monitor = QWidget()
+        self.training_monitor.setObjectName("training_model_state")
+        monitor_layout = QVBoxLayout(self.training_monitor)
+        monitor_layout.setContentsMargins(0, 0, 0, 0)
+        monitor_layout.setSpacing(4)
+        self.model_status = QLabel("Model · Not trained")
+        self.model_status.setWordWrap(True)
+        monitor_layout.addWidget(self.model_status)
+        self.training_progress_label = QLabel()
+        self.training_progress_label.setObjectName("training_progress")
+        self.training_progress_label.hide()
+        monitor_layout.addWidget(self.training_progress_label)
+        self.loss_plot = pg.PlotWidget()
+        self.loss_plot.setObjectName("loss_plot")
+        self.loss_plot.setBackground("#ffffff")
+        self.loss_plot.setMinimumHeight(170)
+        self.loss_plot.setMaximumHeight(220)
+        self.loss_plot.setMenuEnabled(False)
+        self.loss_plot.showGrid(x=True, y=True, alpha=0.18)
+        self.loss_plot.setLabel("bottom", "Epochs")
+        self.loss_plot.setLabel("left", "Loss")
+        for axis_name in ("bottom", "left"):
+            axis = self.loss_plot.getAxis(axis_name)
+            axis.setPen(pg.mkPen("#8796a5"))
+            axis.setTextPen(pg.mkPen("#526272"))
+        self.loss_plot.addLegend(
+            offset=(6, 6), labelTextColor="#344454", brush="#ffffffcc"
+        )
+        self.detector_loss_curve = self.loss_plot.plot(
+            pen=pg.mkPen("#2563eb", width=2), name="Detection"
+        )
+        self.classifier_loss_curve = self.loss_plot.plot(
+            pen=pg.mkPen("#64748b", width=2), name="Classification"
+        )
+        self.loss_plot.hide()
+        training_layout.addWidget(self.training_monitor)
+        self.train_button = QPushButton("Train model")
+        self.train_button.setProperty("role", "primary")
+        self.train_button.clicked.connect(self._finish_annotations)
+        training_layout.addWidget(self.train_button)
+        self.training_curve_button = QToolButton()
+        self.training_curve_button.setText("Training curve")
+        self.training_curve_button.setObjectName("training_curve_toggle")
+        self.training_curve_button.setCheckable(True)
+        self.training_curve_button.setAutoRaise(True)
+        self.training_curve_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.training_curve_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.training_curve_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.training_curve_button.setEnabled(False)
+        self.training_curve_button.toggled.connect(self._toggle_training_curve)
+        training_layout.addWidget(self.training_curve_button)
+        training_layout.addWidget(self.loss_plot)
+        training_layout.addStretch(1)
+        return training_panel
+
+    def _detection_panel(self) -> QWidget:
+        preview_panel = QWidget(self)
+        preview_layout = QVBoxLayout(preview_panel)
+        self.evaluate_button = QPushButton("Detect molecules")
+        self.evaluate_button.setToolTip("Merge duplicate boxes from full-frame and overlapping tile detections.")
+        self.evaluate_button.clicked.connect(self._evaluate)
+        preview_layout.addWidget(self.evaluate_button)
+        self.evaluation_status = QLabel("Train a model to detect molecules")
+        self.evaluation_status.setToolTip("Use a held-out image or region to evaluate generalization.")
+        self.evaluation_status.setWordWrap(True)
+        preview_layout.addWidget(self.evaluation_status)
+        self.evaluation_list = QListWidget()
+        self.evaluation_list.currentRowChanged.connect(self._preview_bias_point)
+        preview_layout.addWidget(self.evaluation_list, 1)
+        preview_panel.hide()
+        return preview_panel
 
     @staticmethod
     def _scrollable_panel(panel: QWidget) -> QScrollArea:
@@ -364,7 +372,7 @@ class AnnotationPage(QWidget):
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
-        self.delete_button.setToolTip("删除选中项 · Delete；Ctrl+Z 撤销上一次删除")
+        self.delete_button.setToolTip("Delete selected labels · Ctrl+Z to undo")
 
     def _update_shortcuts(self, *_args) -> None:
         if not isValid(self.sidebar_tabs):
@@ -405,13 +413,13 @@ class AnnotationPage(QWidget):
         self._training_recovery = bool(required)
         if required:
             self.region_status.setText(
-                "上次训练异常中断，标注已锁定；请重新训练后继续实验"
+                "Training was interrupted. Retrain to unlock the labels and continue."
             )
         self._update_action_states()
 
     def _show_shortcuts(self):
-        region_keys = "R：新区域；Enter：本区域标注完成\n" if self.region_workflow else ""
-        QMessageBox.information(self, "标注快捷键", region_keys + "B：框目标；V：选择/平移；F：适应窗口\n1–9、0：类别；Ctrl/Shift 点击：多选\nCtrl+A：全选；Delete：删除目标；Ctrl+Z：撤销删除\nEsc：取消选择；Alt+←/→：切换图像")
+        region_keys = "R  New region     Enter  Finish region\n" if self.region_workflow else ""
+        QMessageBox.information(self, "Labeling shortcuts", region_keys + "B  Box     V  Select or pan     F  Fit\n1–9, 0  Class     Ctrl/Shift-click  Multi-select\nCtrl+A  Select all     Delete  Remove     Ctrl+Z  Undo\nEsc  Clear selection     Alt+←/→  Change image")
 
     @staticmethod
     def _scan_label(scan: Scan) -> str:
@@ -453,7 +461,7 @@ class AnnotationPage(QWidget):
             button.setIcon(color_icon(self._class_colors_by_id[class_id]))
             button.setIconSize(QSize(12, 12))
             hotkey = str(index + 1) if index < 9 else "0" if index == 9 else ""
-            button.setToolTip(f"类别 {name}" + (f" · 快捷键 {hotkey}" if hotkey else ""))
+            button.setToolTip(f"Class {name}" + (f" · Shortcut {hotkey}" if hotkey else ""))
             button.clicked.connect(
                 lambda checked=False, class_name=name: self._select_class(
                     class_name, checked
@@ -484,7 +492,7 @@ class AnnotationPage(QWidget):
             self._active_region_id = None
             self._evaluation_results = []
             self._region_mode = self.region_workflow
-            self.evaluation_status.setText("待检测")
+            self._show_detector_status()
         self.service = service
         if not self.scan_navigator.contains(scan.id):
             selected = self.scan_navigator.set_scans(
@@ -540,8 +548,8 @@ class AnnotationPage(QWidget):
         self.canvas.clear()
         self._update_scan_navigation()
         self._load_classes(service)
-        self.count_label.setText("已标注 0 个目标")
-        self._show_empty_annotation_list("暂无扫描数据")
+        self.count_label.setText("0 labels")
+        self._show_empty_annotation_list("No scans")
         self._refresh_regions()
         self._set_scan_ready(False)
 
@@ -560,7 +568,7 @@ class AnnotationPage(QWidget):
             saved_annotations = [a for a in saved_annotations if contains_box(region.bbox, a.bbox)]
         for index, annotation in enumerate(saved_annotations, 1):
             class_name = class_names.get(annotation.class_id, "?")
-            item = QListWidgetItem(f"目标 {index} · 类别 {class_name}")
+            item = QListWidgetItem(f"Target {index} · Class {class_name}")
             item.setData(Qt.ItemDataRole.UserRole, annotation.id)
             item.setData(Qt.ItemDataRole.UserRole + 1, annotation.class_id)
             item.setIcon(color_icon(self._class_color(annotation.class_id)))
@@ -571,13 +579,13 @@ class AnnotationPage(QWidget):
                 (bbox.x, bbox.y, bbox.width, bbox.height),
                 self._class_color(annotation.class_id),
             )
-        self.count_label.setText(f"已标注 {len(saved_annotations)} 个目标")
+        self.count_label.setText(f"{len(saved_annotations)} labels")
         if not has_image_contrast(self.scan.channels[ANALYSIS_CHANNEL]):
             self.count_label.setText(
-                f"已标注 {len(saved_annotations)} 个目标 · Z 图像没有对比度，请检查扫描设置和 Z 反馈"
+                f"{len(saved_annotations)} labels · No Z contrast. Check scan settings and Z feedback."
             )
         if not saved_annotations:
-            self._show_empty_annotation_list("暂无标注目标")
+            self._show_empty_annotation_list("No labels")
         self.annotations.blockSignals(False)
         b = region.bbox if region else None
         self.canvas.set_annotation_region((b.x,b.y,b.width,b.height) if b else None)
@@ -610,14 +618,14 @@ class AnnotationPage(QWidget):
             else:
                 region = self._active_region()
                 if self.region_workflow and (region is None or not contains_box(region.bbox,bbox)):
-                    raise ValueError("目标框必须完整位于当前标注区域内")
+                    raise ValueError("Keep the entire box inside the current region.")
                 self.service.add_bbox(self.scan.id,class_id,bbox)
             self._refresh_regions()
             self.reload_annotations()
             self._clear_selection()
             self._emit_annotations_changed()
         except (ValueError, KeyError) as error:
-            QMessageBox.warning(self,"无法保存",str(error))
+            QMessageBox.warning(self,"Cannot save",str(error))
 
     def _selected_items(self) -> list[QListWidgetItem]:
         return [item for item in self.annotations.selectedItems()
@@ -635,7 +643,7 @@ class AnnotationPage(QWidget):
             return
         selected = self._selected_items()
         self.canvas.set_selected_bboxes({str(item.data(Qt.ItemDataRole.UserRole)) for item in selected})
-        self.selection_label.setText(f"已选择 {len(selected)} 个" if selected else "未选择")
+        self.selection_label.setText(f"{len(selected)} selected" if selected else "None selected")
         self._update_action_states()
 
     def _select_only_ids(self, annotation_ids: set[str]) -> None:
@@ -664,14 +672,14 @@ class AnnotationPage(QWidget):
         try:
             self._deleted_batch = self.service.delete_many(self.scan.id,ids)
         except Exception as error:
-            QMessageBox.warning(self,"删除失败",str(error))
+            QMessageBox.warning(self,"Could not delete",str(error))
             return
         self._refresh_regions()
         self.reload_annotations()
         next_item = self.annotations.item(min(row, self.annotations.count() - 1))
         if next_item is not None and next_item.data(Qt.ItemDataRole.UserRole):
             self._select_only_ids({str(next_item.data(Qt.ItemDataRole.UserRole))})
-        self.region_status.setText(f"已删除 {len(ids)} 个 · Ctrl+Z 撤销")
+        self.region_status.setText(f"{len(ids)} deleted · Ctrl+Z to undo")
         self._emit_annotations_changed()
 
     def _undo_delete(self) -> None:
@@ -681,7 +689,7 @@ class AnnotationPage(QWidget):
         try:
             self.service.restore_deleted(saved)
         except Exception as error:
-            QMessageBox.warning(self,"撤销失败",str(error))
+            QMessageBox.warning(self,"Could not undo",str(error))
             return
         self._deleted_batch = None
         self._refresh_regions()
@@ -730,7 +738,7 @@ class AnnotationPage(QWidget):
         try:
             self.service.change_classes(saved_ids, class_id)
         except Exception as error:
-            QMessageBox.warning(self, "修改类别失败", str(error))
+            QMessageBox.warning(self, "Cannot change class", str(error))
             return
         self._refresh_regions()
         self.reload_annotations()
@@ -755,25 +763,25 @@ class AnnotationPage(QWidget):
         regions = self.service.list_regions(self.scan.id) if self.region_workflow and self.service and self.scan else []
         self.region_selector.blockSignals(True)
         self.region_selector.clear()
-        self.region_selector.addItem("全部标注",None)
-        self.region_selector.setToolTip("只有已确认完成区域内的目标参与训练")
+        self.region_selector.addItem("All labels",None)
+        self.region_selector.setToolTip("Only labels in finished regions are used for training.")
         for i,r in enumerate(regions):
-            self.region_selector.addItem(f"区域 {i+1} · {'已完成' if r.completed else '待完成'}",r.id)
+            self.region_selector.addItem(f"Region {i+1} · {'Complete' if r.completed else 'Unfinished'}",r.id)
         self.region_selector.setCurrentIndex(max(0,self.region_selector.findData(self._active_region_id)))
         self._active_region_id = self.region_selector.currentData()
         self.region_selector.blockSignals(False)
         region = next((item for item in regions if item.id == self._active_region_id), None)
         status = ""
         if region is not None:
-            status = "区域已确认" if region.completed else "区域待确认"
+            status = "Region complete" if region.completed else "Region pending"
         self.region_status.setText(status)
         self.region_status.setVisible(region is not None)
         self._update_training_summary()
 
     def _update_training_summary(self):
         summary = self.service.training_summary() if self.service else {'regions':0,'targets':0}
-        unit = "个已完成区域" if self.region_workflow else "张已标注扫描"
-        self.training_summary_label.setText(f"{summary['regions']} {unit} · {summary['targets']} 个目标")
+        unit = "Completed regions" if self.region_workflow else "Labeled scans"
+        self.training_summary_label.setText(f"{unit} {summary['regions']} · Targets {summary['targets']}")
 
     def _region_selected(self):
         self._active_region_id = self.region_selector.currentData()
@@ -788,7 +796,7 @@ class AnnotationPage(QWidget):
             self._region_mode = True
             self._drawing_mode = False
             self._clear_selection()
-            self.region_status.setText("拖动框选新区域")
+            self.region_status.setText("Drag to draw a new region")
             self.region_status.show()
             self._update_action_states()
 
@@ -798,10 +806,10 @@ class AnnotationPage(QWidget):
             try:
                 self.service.complete_region(region.id)
                 self._refresh_regions()
-                self.region_status.setText("区域已加入训练")
+                self.region_status.setText("Region added to training")
                 self._emit_annotations_changed()
             except (ValueError,KeyError) as error:
-                QMessageBox.warning(self,"区域尚不能完成",str(error))
+                QMessageBox.warning(self,"Cannot finish region",str(error))
 
     def _remove_region(self):
         region = self._active_region()
@@ -813,87 +821,79 @@ class AnnotationPage(QWidget):
             self.reload_annotations()
             self._emit_annotations_changed()
 
-    def set_evaluation_model(self,package):
-        self._evaluation_checkpoint = package / DETECTOR_CHECKPOINT if package else None
-        self._read_evaluation_names()
-        if self._evaluation_package != package:
-            self._evaluation_package = package
-            self._evaluation_results = []
-            self.evaluation_status.setText("待检测" if package else "请训练或加载模型")
-            if self._evaluation_active():
-                self._render_evaluation()
-        self._update_action_states()
-
-    def set_evaluation_checkpoint(self, checkpoint: Path) -> None:
-        self._evaluation_package = checkpoint
+    def set_evaluation_checkpoint(self, checkpoint: Path | None) -> None:
+        if self._evaluation_checkpoint == checkpoint:
+            return
         self._evaluation_checkpoint = checkpoint
-        self._read_evaluation_names()
+        self._evaluation_inference = None
         self._evaluation_results = []
-        self.evaluation_status.setText(f"模型：{checkpoint.name} · 只读推理")
+        self._show_detector_status()
         if self._evaluation_active():
             self._render_evaluation()
         self._update_action_states()
 
-    def _read_evaluation_names(self) -> None:
-        self._evaluation_class_names = {}
+    def _show_detector_status(self):
         if self._evaluation_checkpoint is None:
-            self._evaluation_inference = None
-            return
-        if (self._evaluation_inference is None
-                or self._evaluation_inference.detector.checkpoint_path != self._evaluation_checkpoint):
-            self._evaluation_inference = InferenceService.from_checkpoint(self._evaluation_checkpoint)
-        self._evaluation_class_names = self._evaluation_inference.class_names
+            text = "Load a detector"
+        elif self._evaluation_checkpoint.name == OBB_CHECKPOINT:
+            text = "Oriented boxes · Square images only"
+        else:
+            text = "Ready to detect"
+        self.evaluation_status.setText(text)
+        self.evaluation_status.setToolTip("Use an independent image to assess generalization.")
 
     def _evaluate(self):
-        if self.scan is None or self._evaluation_package is None or self._training_running or self.model_busy:
-            return
-        package, scan, service = self._evaluation_package, self.scan, self.service
-        inference = self._evaluation_inference
-        image = scan.channels[ANALYSIS_CHANNEL].copy()
         checkpoint = self._evaluation_checkpoint
+        if self.scan is None or checkpoint is None or self._training_running or self.model_busy:
+            return
+        scan, service = self.scan, self.service
+        cached = self._evaluation_inference
+        image = scan.channels[ANALYSIS_CHANNEL].copy()
 
         def detect_and_review():
-            detections = inference.predict_detections(
+            if checkpoint.name == OBB_CHECKPOINT:
+                model = cached or load_molecule_geometry(checkpoint)
+                detections = model.predict_observations(image)
+                return model, detections, "Oriented boxes · Image coordinates only"
+
+            model = cached or InferenceService.from_checkpoint(checkpoint)
+            detections = model.predict_detections(
                 image, confidence_threshold=DEFAULT_DETECTION_CONFIDENCE, multi_scale=True
             )
-            review = None
-            if inference.class_names and service is not None:
+            summary = detection_source_label(checkpoint, scan)
+            if model.class_names and service is not None:
                 review = review_detections(
                     detections, service.list_for_scan(scan.id), service.list_regions(scan.id)
                 )
-            return service, scan.id, package, detections, review, detection_source_label(checkpoint, scan)
+                summary += (f"\nCompleted regions {review.regions} · Matched {review.matched}"
+                            f" · Extra {review.unmatched_predictions} · Missed {review.unmatched_annotations}")
+            return model, detections, summary
+
+        def ready(result):
+            self._evaluation_running = False
+            self.evaluation_busy_changed.emit(False)
+            if self.service is service and self.scan is scan and self._evaluation_checkpoint == checkpoint:
+                self._evaluation_inference, self._evaluation_results, summary = result
+                self.evaluation_status.setText(f"Detections {len(self._evaluation_results)} · {summary}")
+                if checkpoint.name != OBB_CHECKPOINT:
+                    self.evaluation_status.setToolTip(
+                        "Matches use the same class and IoU ≥ 0.5 in completed regions. "
+                        "A missing training source does not prove that the image was held out."
+                    )
+                if self._evaluation_active():
+                    self._render_evaluation()
+            self._update_action_states()
 
         self._evaluation_running = True
         self.evaluation_busy_changed.emit(True)
-        self.evaluation_status.setText("检测中…")
+        self.evaluation_status.setText("Detecting…")
         self._update_action_states()
-        run_in_thread(self, detect_and_review, self._evaluation_ready, self._evaluation_failed)
-
-    def _evaluation_ready(self,result):
-        self._evaluation_running = False
-        self.evaluation_busy_changed.emit(self.model_busy)
-        service, scan_id, package, detections, review, source_label = result
-        if self.service is service and self.scan and self.scan.id == scan_id and self._evaluation_package == package:
-            self._evaluation_results = detections
-            status = f"检测到 {len(detections)} 个目标 · {source_label}"
-            if review is not None:
-                status += (f"\n已确认区域 {review.regions} · 匹配 {review.matched}"
-                           f" · 多检 {review.unmatched_predictions} · 漏检 {review.unmatched_annotations}")
-            self.evaluation_status.setText(status)
-            self.evaluation_status.setToolTip(
-                "计数仅比较已完成区域内的人工标注。预测框中心须位于区域内，"
-                "同类别框按得分逐一匹配，交并比至少 0.5。\n"
-                "“未见于训练来源”仅表示未匹配图号、关联帧或像素指纹，"
-                "跨实验泛化需要独立实验验证。"
-            )
-            if self._evaluation_active():
-                self._render_evaluation()
-        self._update_action_states()
+        run_in_thread(self, detect_and_review, ready, self._evaluation_failed)
 
     def _evaluation_failed(self,error):
         self._evaluation_running = False
         self.evaluation_busy_changed.emit(self.model_busy)
-        self.evaluation_status.setText(f"检测失败：{error}")
+        self.evaluation_status.setText(f"Detection failed · {error}")
         self._update_action_states()
 
     def _render_evaluation(self):
@@ -902,12 +902,24 @@ class AnnotationPage(QWidget):
         self.canvas.target_item.clear()
         self.canvas.set_annotation_region(None)
         self.evaluation_list.clear()
-        names = {**self._evaluation_class_names, **{v:k for k,v in self._class_ids_by_name.items()}}
-        for i,d in enumerate(self._evaluation_results):
-            b = d.bbox
-            name = names.get(d.class_id, d.class_id or '未知')
-            self.canvas.add_bbox(f"preview:{i}",(b.x,b.y,b.width,b.height),self._class_color(d.class_id),label=f"{name} {d.confidence:.2f}")
-            self.evaluation_list.addItem(f"类别 {name} · {d.confidence:.2f}")
+        if not self._evaluation_results:
+            return
+        if self._evaluation_checkpoint.name == OBB_CHECKPOINT:
+            for i, observation in enumerate(self._evaluation_results):
+                name = observation.category or observation.morphology or "Molecule"
+                corners = observation.corners
+                x, y = corners.min(axis=0)
+                width, height = corners.max(axis=0) - (x, y)
+                self.canvas.add_bbox(f"preview:{i}", (x, y, width, height), class_color(name), corners=corners)
+                self.evaluation_list.addItem(f"Class {name} · {observation.score:.2f}")
+            return
+        names = {**self._evaluation_inference.class_names, **{v: k for k, v in self._class_ids_by_name.items()}}
+        for i, detection in enumerate(self._evaluation_results):
+            box = detection.bbox
+            name = names.get(detection.class_id, detection.class_id or "Unknown")
+            self.canvas.add_bbox(f"preview:{i}", (box.x, box.y, box.width, box.height),
+                                 self._class_color(detection.class_id), label=f"{name} {detection.confidence:.2f}")
+            self.evaluation_list.addItem(f"Class {name} · {detection.confidence:.2f}")
 
     def _preview_bias_point(self, index: int) -> None:
         self.canvas.target_item.clear()
@@ -918,7 +930,8 @@ class AnnotationPage(QWidget):
             return
         detection = self._evaluation_results[index]
         self.canvas.select_bbox(f"preview:{index}")
-        self._start_point_prediction(detection.class_id, detection.bbox, index)
+        if self._evaluation_checkpoint.name != OBB_CHECKPOINT:
+            self._start_point_prediction(detection.class_id, detection.bbox, index)
 
     def _tab_changed(self):
         self.canvas.set_point_prediction()
@@ -948,7 +961,7 @@ class AnnotationPage(QWidget):
         signature = service.bias_points.signature
         self.canvas.set_point_prediction()
         self._evaluation_running = True
-        self.evaluation_status.setText("计算质心与主轴…")
+        self.evaluation_status.setText("Finding center and axis…")
         self.evaluation_status.setToolTip("")
         self._update_action_states()
         self.evaluation_busy_changed.emit(True)
@@ -968,19 +981,19 @@ class AnnotationPage(QWidget):
                 else:
                     point, evidence = result
                     self.canvas.set_point_geometry(point, evidence)
-                    axis_text = (f"轴向 {evidence['axis_angle_deg']:.1f}°"
-                                 if evidence["axis_reliable"] else "主轴不明确")
+                    axis_text = (f"Axis {evidence['axis_angle_deg']:.1f}°"
+                                 if evidence["axis_reliable"] else "Axis unclear")
                     self.evaluation_status.setText(
-                        f"落点 ({point.u:.1f}, {point.v:.1f}) px · {axis_text}")
+                        f"Site ({point.u:.1f}, {point.v:.1f}) px · {axis_text}")
                     center = evidence["center_px"]
-                    details = (f"黄圈：面积质心 ({center[0]:.2f}, {center[1]:.2f}) px\n"
-                               "蓝线：PCA轴；箭头为正偏移方向\n绿十字：实际施压点")
+                    details = (f"Yellow ring · Centroid ({center[0]:.2f}, {center[1]:.2f}) px\n"
+                               "Blue arrow · Positive PCA direction\nGreen cross · Bias site")
                     warnings = evidence.get("warnings", [])
                     if warnings:
-                        labels = {"weak_principal_axis": "主轴不明确，当前使用质心",
-                                  "foreground_touches_detection_bounds": "阈值区域接触目标框边界",
-                                  "point_outside_threshold_foreground": "落点不在阈值亮前景内"}
-                        details += "\n" + "；".join(labels.get(w, w) for w in warnings)
+                        labels = {"weak_principal_axis": "Axis unclear. Using the centroid.",
+                                  "foreground_touches_detection_bounds": "The bright region touches the box edge.",
+                                  "point_outside_threshold_foreground": "Site outside the thresholded region"}
+                        details += "\n" + " · ".join(labels.get(w, w) for w in warnings)
                     self.evaluation_status.setToolTip(details)
             self._update_action_states()
             self.evaluation_busy_changed.emit(self.model_busy)
@@ -999,7 +1012,7 @@ class AnnotationPage(QWidget):
         if self._training_running or self.model_busy or self.service is None:
             return
         name, accepted = QInputDialog.getText(
-            self, "新增类别", "类别名称（最多 32 个字符）"
+            self, "Add class", "Class name (up to 32 characters)"
         )
         if not accepted or not name.strip():
             return
@@ -1008,10 +1021,10 @@ class AnnotationPage(QWidget):
         except ValueError as error:
             message = str(error)
             if message.startswith("Class already exists"):
-                message = "该类别已经存在。"
+                message = "This class already exists."
             elif "32 characters" in message:
-                message = "类别名称不能超过 32 个字符。"
-            QMessageBox.warning(self, "新增类别", message)
+                message = "Use up to 32 characters."
+            QMessageBox.warning(self, "Add class", message)
             return
         self._selected_class_name = molecule_class.name
         self._load_classes(self.service)
@@ -1031,18 +1044,18 @@ class AnnotationPage(QWidget):
         if usage_count:
             QMessageBox.warning(
                 self,
-                "删除类别",
-                f"类别“{self.selected_class_name}”仍用于 {usage_count} 个标注。"
-                "请先删除这些标注或将它们改为其他类别。",
+                "Delete class",
+                f"Class “{self.selected_class_name}” is used by {usage_count} labels. "
+                "Delete or reassign those labels first.",
             )
             return
         if len(self._class_ids_by_name) <= 1:
-            QMessageBox.warning(self, "删除类别", "至少需要保留一个类别。")
+            QMessageBox.warning(self, "Delete class", "Keep at least one class.")
             return
         answer = QMessageBox.question(
             self,
-            "删除类别",
-            f"确定删除类别“{self.selected_class_name}”吗？",
+            "Delete class",
+            f"Delete class “{self.selected_class_name}”?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1090,13 +1103,13 @@ class AnnotationPage(QWidget):
         self._loss_values = {"detector": [], "classifier": []}
         self.detector_loss_curve.setData([], [])
         self.classifier_loss_curve.setData([], [])
-        self._show_training_progress("正在准备训练…")
+        self._show_training_progress("Preparing training…")
         self.training_curve_button.setChecked(False)
         self.training_curve_button.setEnabled(False)
         self._update_action_states()
 
     def append_training_progress(self, entries: list[dict]) -> None:
-        stage_names = {"detector": "检测训练", "classifier": "分类训练"}
+        stage_names = {"detector": "Detector training", "classifier": "Classifier training"}
         for entry in entries:
             stage = str(entry.get("stage", ""))
             if stage not in self._loss_epochs:
@@ -1126,7 +1139,7 @@ class AnnotationPage(QWidget):
 
     def finish_training_monitor(self, success: bool) -> None:
         self._training_running = False
-        self._show_training_progress("训练完成" if success else "训练失败", failed=not success)
+        self._show_training_progress("Training complete" if success else "Failed", failed=not success)
         if success and self.region_workflow:
             self.sidebar_tabs.setCurrentIndex(1)
         self._update_action_states()
@@ -1153,25 +1166,25 @@ class AnnotationPage(QWidget):
         self._annotation_summary = dict(summary)
         self._training_running = state == "training"
         state_text = self.MODEL_STATE_LABELS.get(state, state)
-        self.model_status.setText(f"模型：{state_text}")
+        self.model_status.setText(f"Model · {state_text}")
         self.model_status.setToolTip(
-            f"已标注扫描 {summary['scans']} 张 · {summary['targets']} 个目标 · "
-            f"{summary['classes']} 个类别"
+            f"Scans {summary['scans']} · Labels {summary['targets']} · Classes {summary['classes']}"
         )
         if state == "ready":
-            self.train_button.setText("重新训练")
+            self.train_button.setText("Retrain")
         elif state == "training":
-            self.train_button.setText("正在训练模型…")
+            self.train_button.setText("Training model…")
         elif state == "stale":
-            self.train_button.setText("重新训练")
+            self.train_button.setText("Retrain")
         else:
-            self.train_button.setText("开始训练")
+            self.train_button.setText("Train model")
         self._update_training_summary()
         self._update_action_states()
 
     def _update_action_states(self) -> None:
         can_train = (
-            self._scan_ready
+            self.training_available
+            and self._scan_ready
             and self.scan is not None
             and has_image_contrast(self.scan.channels[ANALYSIS_CHANNEL])
             and self.service is not None
@@ -1205,7 +1218,7 @@ class AnnotationPage(QWidget):
         self.fit_button.setEnabled(self._scan_ready)
         self.undo_button.setEnabled(can_edit and self._deleted_batch is not None)
         selected = self._selected_items()
-        self.delete_button.setText(f"删除 ({len(selected)})" if selected else "删除")
+        self.delete_button.setText(f"Delete ({len(selected)})" if selected else "Delete")
         self.delete_button.setEnabled(can_edit and bool(selected))
         self._update_shortcuts()
         self.region_selector.setEnabled(can_edit)
@@ -1214,7 +1227,7 @@ class AnnotationPage(QWidget):
         self.remove_region_button.setEnabled(can_edit and region is not None)
         self.evaluate_button.setEnabled(
             self.scan is not None
-            and self._evaluation_package is not None
+            and self._evaluation_checkpoint is not None
             and not self._training_running
             and not self.model_busy
             and not self._training_recovery

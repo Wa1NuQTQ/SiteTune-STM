@@ -13,6 +13,7 @@ from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 # Stable YOLO class order in morphology-aware checkpoints.
 MORPHOLOGIES = ("intact", "damaged")
 DBPE_MOLECULE_CLASSES = ("1", "2")
+OBB_CHECKPOINT = "molecule_obb.pt"
 
 
 @dataclass(frozen=True)
@@ -29,25 +30,25 @@ class RectangleMark:
         for name in ("axis_tip", "edge_point"):
             point = getattr(self, name)
             if not isinstance(point, (list, tuple)) or len(point) != 2:
-                raise ValueError("分子标注点需要两个像素坐标。")
+                raise ValueError("A label point needs two pixel coordinates.")
             object.__setattr__(self, name, tuple(map(float, point)))
         object.__setattr__(self, "x", float(self.x))
         object.__setattr__(self, "y", float(self.y))
         coords = self.x, self.y, *self.axis_tip, *self.edge_point
         if not all(math.isfinite(value) for value in coords) or min(self.x, self.y) < 0:
-            raise ValueError("矩形标注需要有限坐标及图内中心。")
+            raise ValueError("Use finite coordinates and a center inside the image.")
         if self.proposal_index is None and min(coords) < 0:
-            raise ValueError("人工点击坐标不能为负数。")
+            raise ValueError("Click coordinates cannot be negative.")
         if self.morphology is not None and self.morphology not in MORPHOLOGIES:
-            raise ValueError("未知的分子形貌类别。")
+            raise ValueError("Unknown morphology.")
         if self.category is not None and self.category not in DEFAULT_CLASS_NAMES:
-            raise ValueError("分子类别必须为 1 至 10。")
+            raise ValueError("Select a class from 1 to 10.")
         if self.proposal_index is not None and (type(self.proposal_index) is not int or self.proposal_index < 0):
-            raise ValueError("预测框来源编号无效。")
+            raise ValueError("Invalid prediction ID.")
         if self.half_length < 1 or self.half_width < 1:
-            raise ValueError("矩形的半长和垂直半宽均须至少一个像素。")
+            raise ValueError("Half-length and perpendicular half-width must each be at least one pixel.")
         if self.half_width > self.half_length and not math.isclose(self.half_width, self.half_length):
-            raise ValueError("矩形半宽不能超过主轴半长，请重新点击侧边。")
+            raise ValueError("Width exceeds length. Click the side again.")
 
     @classmethod
     def from_points(cls, center, axis_tip, edge_point, *, morphology=None, category=None):
@@ -97,17 +98,17 @@ class RectangleStore:
                 key = record["scan_id"]
                 if (grid_label_path(path.parent, key) != path or type(record["complete"]) is not bool
                         or not isinstance(record["rectangles"], list)):
-                    raise ValueError("格号或标注格式无效")
+                    raise ValueError("Invalid cell ID or label format")
                 marks[key] = [RectangleMark(**mark) for mark in record["rectangles"]]
                 if record["complete"]:
                     completed.add(key)
             except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(f"无法读取矩形标注 {path.name} · {error}") from error
+                raise ValueError(f"Cannot read rectangle labels for {path.name} · {error}") from error
         return marks, completed
 
     def save_grid(self, scan_id: str, marks: list[RectangleMark], *, complete: bool) -> None:
         if not all(isinstance(mark, RectangleMark) for mark in marks) or type(complete) is not bool:
-            raise ValueError("矩形标注或完成状态无效。")
+            raise ValueError("Invalid rectangle or completion state.")
         path = grid_label_path(self.root / "labels", scan_id)
         rectangles = [asdict(mark) for mark in marks]
         for record in rectangles:
@@ -128,10 +129,10 @@ class RectangleStore:
         origin = self.root / "reference" / "origin.json"
         if not origin.exists():
             return None
-        model = origin.with_name("molecule_obb.pt")
+        model = origin.with_name(OBB_CHECKPOINT)
         metadata = json.loads(origin.read_text(encoding="utf-8"))
         if not isinstance(metadata, dict) or sha256(model.read_bytes()).hexdigest() != metadata.get("sha256"):
-            raise ValueError("参考模型与保存的来源指纹不符。")
+            raise ValueError("Reference model fingerprint mismatch.")
         return model
 
     def completed_grids(self):
@@ -174,15 +175,15 @@ class RectangleStore:
         return training, fingerprint
 
     def new_checkpoint(self):
-        return self.root / "runs" / uuid4().hex / "molecule_obb.pt"
+        return self.root / "runs" / uuid4().hex / OBB_CHECKPOINT
 
     def publish(self, checkpoint: Path, fingerprint: str, *, classes=None):
         path = Path(checkpoint)
-        if (path != self.root / "runs" / path.parent.name / "molecule_obb.pt"
+        if (path != self.root / "runs" / path.parent.name / OBB_CHECKPOINT
                 or UUID(path.parent.name).hex != path.parent.name or not path.is_file() or not path.stat().st_size):
-            raise ValueError("YOLO 旋转框权重文件无效。")
+            raise ValueError("Invalid YOLO oriented-box weights.")
         if self.training_snapshot(classes=classes)[1] != fingerprint:
-            raise ValueError("已完成格的标注发生变化，请重新训练。")
+            raise ValueError("Completed labels changed. Retrain the model.")
         record = {"run": path.parent.name, "annotations": fingerprint}
         if classes is not None:
             record["training_classes"] = list(classes)
@@ -201,7 +202,7 @@ class RectangleStore:
                 or origin.get("method") != "prune_classification_outputs"
                 or any(not isinstance(value, str) or len(value) != 64
                        or any(char not in "0123456789abcdef" for char in value) for value in hashes)):
-            raise ValueError("围栏导入模型的来源或文件指纹无效。")
+            raise ValueError("Invalid source or fingerprint for the imported corral model.")
         return hashes[1]
 
     @property
@@ -219,23 +220,23 @@ class RectangleStore:
             run_id = UUID(record["run"]).hex
             fingerprint = record["annotations"]
             if run_id != record["run"] or not isinstance(fingerprint, str):
-                raise ValueError("模型索引格式无效。")
+                raise ValueError("Invalid model index format.")
             classes = record.get("training_classes")
             if classes is not None and (not isinstance(classes, list) or not classes
                                         or any(name not in DEFAULT_CLASS_NAMES for name in classes)):
-                raise ValueError("训练类别无效。")
+                raise ValueError("Invalid training classes.")
         except FileNotFoundError:
             return None
         except (ValueError, AttributeError, KeyError, TypeError) as exc:
-            raise ValueError("YOLO 旋转框模型索引无效。") from exc
+            raise ValueError("Invalid YOLO oriented-box index.") from exc
         imported_hash = self._imported_checkpoint_hash(record)
         # An independent imported model was not trained on the local labels.
         # Keep their activation snapshot for audit, without making edits invalidate it.
         if require_current and imported_hash is None and fingerprint != self.training_snapshot(classes=classes)[1]:
             return None
-        path = self.root / "runs" / run_id / "molecule_obb.pt"
+        path = self.root / "runs" / run_id / OBB_CHECKPOINT
         if not path.is_file() or not path.stat().st_size:
-            raise ValueError("当前会话的 YOLO 旋转框权重缺失。")
+            raise ValueError("Session YOLO weights missing.")
         if imported_hash is not None and sha256(path.read_bytes()).hexdigest() != imported_hash:
-            raise ValueError("围栏导入模型与启用时的文件指纹不符。")
+            raise ValueError("Imported corral weights changed after activation.")
         return path

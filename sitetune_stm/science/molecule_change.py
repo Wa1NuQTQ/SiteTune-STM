@@ -33,7 +33,7 @@ class Footprint:
 def footprint(mask, score):
     mask = np.asarray(mask)
     if mask.ndim != 2 or mask.dtype != bool or not mask.any() or not 0 <= score <= 1:
-        raise ValueError("分子模型返回的实例掩码或分数无效")
+        raise ValueError("Invalid molecule mask or score")
     contours, _ = cv2.findContours(mask.astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     outline = max(contours, key=cv2.contourArea)
     y, x = np.nonzero(mask)
@@ -51,7 +51,7 @@ def predict_instances(model, image):
         obj = footprint(prediction.mask, prediction.score)
         obj.category = category
         if obj.mask.shape != image.shape:
-            raise ValueError("分子掩码未映射回扫描图像素")
+            raise ValueError("Mask is not in scan pixel coordinates")
         if getattr(model, "geometry_kind", None) == "oriented_box":
             # Archive the detector's subpixel geometry. Only the support used to
             # sample and compare the original Z images is rasterized.
@@ -205,11 +205,11 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *, before_val
                      status="uncertain", appearance="unresolved", regions=[])
         if i in excluded_old:
             entry.update(match_state="excluded", status="excluded", appearance="outside_common_field",
-                         reason="共同视野内分子框面积或主轴可见范围不足")
+                         reason="Too little box area or axis visible in the shared field")
         elif match_state == "ambiguous":
-            entry["reason"] = "分子位置配对有歧义"
+            entry["reason"] = "Ambiguous molecule match"
         elif other is None:
-            entry["reason"] = "共同视野内的分子在后图未配对"
+            entry["reason"] = "No match in the after scan"
         else:
             delta = other.center - obj.center
             entry.update(after_center=other.center.tolist(), after_category=other.category,
@@ -217,15 +217,15 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *, before_val
                          movement_nm=float(np.linalg.norm(delta * pixel_size_nm)))
             if (not _visible_along_axis(obj, usable) or not _visible_along_axis(other, usable)
                     or (after_valid is not None and not _visible_along_axis(new_raw[j], after_valid))):
-                entry["reason"] = "异常扫线或无效像素遮挡了分子的一端或中部"
+                entry["reason"] = "Invalid pixels or bad lines obscure the center or an end"
             elif obj.category == other.category:
                 entry.update(status="present", appearance="class_retained",
-                             reason=f"类别保持 {obj.category}")
+                             reason=f"Class {obj.category} retained")
             else:
                 x, y, w, h = cv2.boundingRect(obj.mask.astype("uint8"))
                 regions.append(BoundingBox(x, y, w, h))
                 entry.update(status="class_changed", appearance="class_changed",
-                             reason=f"类别 {obj.category} → {other.category}", regions=[[x, y, w, h]])
+                             reason=f"Class {obj.category} → {other.category}", regions=[[x, y, w, h]])
         report["pairs"].append(entry)
 
     def category_outcome(entries, *, incomplete=False):
@@ -241,16 +241,16 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *, before_val
 
     def summary(entries, state):
         if state is CHANGED:
-            return "有分子类别变化"
+            return "Class change detected"
         if extra:
-            return "共同视野内有未配对的后图分子"
+            return "Unmatched molecule in the after scan"
         if not entries:
-            return "无可见范围足够的分子可供比较"
+            return "No molecule is sufficiently visible for comparison"
         if valid.mean() < .70:
-            return "前后图共同有效视野不足"
+            return "Insufficient valid overlap"
         if state is UNCERTAIN:
             return next(p["reason"] for p in entries if p["status"] == "uncertain")
-        return "可比较的已配对分子类别均相同"
+        return "All comparable pairs retained their class"
 
     evidence["change_regions"] = tuple(regions)
     retry = (bool(extra) or valid.mean() < .70 <= before_valid.mean()
@@ -263,7 +263,7 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *, before_val
             quality["retry_post_scan"] = True
         return ComparisonResult(**evidence, outcome=field, reason=summary(comparable, field),
                                 target_change=UNCERTAIN, outside_change=UNCERTAIN,
-                                target_reason="未指定施压分子", outside_reason="无法划分目标与其他分子")
+                                target_reason="No target specified", outside_reason="Cannot distinguish the target from other molecules")
 
     chosen = entries[target]
     target_state = category_outcome([chosen])
@@ -277,7 +277,7 @@ def compare_molecules(old, new_raw, target, pair, valid, evidence, *, before_val
                     before_class=chosen["before_category"], before_confidence=chosen["before_confidence"],
                     after_class=chosen.get("after_category"), after_confidence=chosen.get("after_confidence"))
     outside_reason = summary(others, outside)
-    reason = f"目标分子：{chosen['reason']}。其他分子：{outside_reason}"
+    reason = f"Target molecule · {chosen['reason']}. Other molecules · {outside_reason}"
     outcome = (CHANGED if CHANGED in (target_state, outside) else
                UNCERTAIN if UNCERTAIN in (target_state, outside) else UNCHANGED)
     return ComparisonResult(**evidence, outcome=outcome, reason=reason,

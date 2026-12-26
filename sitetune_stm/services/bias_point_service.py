@@ -54,10 +54,10 @@ class BiasPointService:
 
     def set_placement_settings(self, *, method: str, offset: float, unit: str) -> None:
         if method not in {"centroid_pca", "learned"}:
-            raise ValueError("不支持的施压点定位方式")
+            raise ValueError("Unsupported site method")
         if unit not in {"nm", "px"}:
-            raise ValueError("偏移单位必须为 nm 或 px")
-        distance = finite_float(offset, "偏移量")
+            raise ValueError("Use nm or px for offset")
+        distance = finite_float(offset, "Offset")
         with self.annotations.database.connect() as connection:
             connection.execute(
                 """INSERT INTO bias_point_settings(session_id,method,offset,unit) VALUES (?,?,?,?)
@@ -129,7 +129,7 @@ class BiasPointService:
             row = connection.execute("SELECT id FROM molecule_classes WHERE name=? OR id=?",
                                      (class_name,class_name)).fetchone()
         if row is None:
-            raise ValueError("所选类别不存在，请重新选择")
+            raise ValueError("Select an existing class")
         class_id = str(row["id"])
         if self.uses_geometry():
             return
@@ -143,7 +143,7 @@ class BiasPointService:
         from sitetune_stm.science.bias_point import validate_point_image, validate_predicted_point
         saved = next((a for a in self.annotations.list_for_scan(annotation.scan_id) if a.id == annotation.id), None)
         if saved != annotation:
-            raise ValueError("目标标注已改变，请重新选择")
+            raise ValueError("Target label changed. Select it again.")
         raw = validate_point_image(image, annotation.bbox)
         validate_predicted_point(point, annotation.bbox, raw.shape)
         box = annotation.bbox
@@ -174,11 +174,11 @@ class BiasPointService:
         saved = next((item for item in self.annotations.list_for_scan(annotation.scan_id)
                       if item.id == annotation.id), None)
         if saved is None or saved != annotation:
-            raise ValueError("目标标注已改变，请重新选择")
+            raise ValueError("Target label changed. Select it again.")
         box = annotation.bbox
         u, v = (point.u - box.x) / box.width, (point.v - box.y) / box.height
         if not 0 <= u <= 1 or not 0 <= v <= 1:
-            raise ValueError("请在目标框内点击施压位置")
+            raise ValueError("Click a bias site inside the box")
         with self.annotations.database.connect() as connection:
             connection.execute(
                 """INSERT INTO bias_points(session_id, class_id, annotation_id, u_fraction, v_fraction, contour_json)
@@ -196,9 +196,9 @@ class BiasPointService:
     def _require_legacy_reference(self, class_id: str) -> dict:
         reference = self.get_for_class(class_id)
         if reference is None:
-            raise ValueError("该类别未设置施压点，请先在标注页点击指定")
+            raise ValueError("Set a site for this class on the labeling page")
         if reference.get("contour_json") is not None:
-            raise ValueError("此类别使用旧轮廓定位，请重新标注并训练施压点")
+            raise ValueError("Legacy contour localization. Relabel and train the site model.")
         return reference
 
     def resolve(self, class_id: str, bbox: BoundingBox, *, image: np.ndarray | None = None,
@@ -213,22 +213,22 @@ class BiasPointService:
             return self.resolve_geometry_with_evidence(class_id, bbox, image=image, scan_config=scan_config)
         if self.uses_learning(class_id):
             if image is None:
-                raise ValueError("学习点位需要当前目标图像")
+                raise ValueError("Site prediction needs the current target image")
             result = self.learning.predict(class_id, image, bbox)
             return result.point, {"class_id": class_id, "basis": "learned_heatmap", **result.evidence}
         reference = self._require_legacy_reference(class_id)
         u, v = float(reference["u_fraction"]), float(reference["v_fraction"])
         if not 0 <= u <= 1 or not 0 <= v <= 1:
-            raise ValueError("施压点定义无效，请重新设置")
+            raise ValueError("Invalid site definition. Set it again.")
         point = PixelPoint(bbox.x + u*bbox.width, bbox.y + v*bbox.height)
         if not (bbox.x <= point.u <= bbox.x+bbox.width and bbox.y <= point.v <= bbox.y+bbox.height):
-            raise PointLocalizationError("迁移后的施压点超出当前目标框，请重新设置参考点")
+            raise PointLocalizationError("Transferred site outside the target box. Reset the reference point.")
         if image is not None:
             pixels = np.asarray(image)
             if pixels.ndim != 2:
-                raise ValueError("施压点定位需要二维图像")
+                raise ValueError("Site localization requires a 2D image")
             if not (0 <= point.u <= pixels.shape[1]-1 and 0 <= point.v <= pixels.shape[0]-1):
-                raise PointLocalizationError("施压点超出当前图像")
+                raise PointLocalizationError("Bias site outside the image")
         evidence = {
             "class_id": class_id, "basis": "detection_bounds",
             "u_fraction": (point.u-bbox.x)/bbox.width,
@@ -244,17 +244,17 @@ class BiasPointService:
         from sitetune_stm.science.centroid_point import locate_centroid_pca
         settings = {**self.placement_settings(), "method": "centroid_pca"}
         if image is None:
-            raise ValueError("质心定位需要当前目标图像")
+            raise ValueError("Centroid localization needs the current target image")
         spacing = (1., 1.)
         if scan_config is not None:
             if np.shape(image) != (scan_config.pixels_y, scan_config.pixels_x):
-                raise ValueError("点位图像与扫描尺寸不一致")
+                raise ValueError("Site image and scan dimensions differ")
             if min(scan_config.pixels_x, scan_config.pixels_y) < 2:
-                raise PointLocalizationError("扫描采样不足，无法定位施压点")
+                raise PointLocalizationError("Insufficient scan sampling for localization")
             spacing = (scan_config.size_x_nm / (scan_config.pixels_x - 1),
                        scan_config.size_y_nm / (scan_config.pixels_y - 1))
         if settings["unit"] == "nm" and settings["offset"] != 0 and scan_config is None:
-            raise PointLocalizationError("当前图片没有尺度标定，请使用 px 偏移或导入有实际尺寸的扫描")
+            raise PointLocalizationError("No calibrated scale. Use px or import a scan with physical dimensions.")
         point, evidence = locate_centroid_pca(
             image, bbox, offset=settings["offset"], spacing=spacing,
             offset_unit="physical" if settings["unit"] == "nm" else "px",

@@ -39,7 +39,7 @@ def align_frames(reference, moving, leveled, source_valid, target_pixels, outsid
     evidence = {}
     source_background = tuple(outside_target & valid for valid in source_valid)
     if min(bg.mean() for bg in source_background) < .25:
-        raise RegistrationRejected("目标外有效背景不足，无法配准", evidence)
+        raise RegistrationRejected("Too little background outside the target for registration", evidence)
     masked = not all(valid.all() for valid in source_valid)
     # Normalize each frame for registration only; intensity comparison below
     # uses a separate background-supported photometric fit.
@@ -63,13 +63,13 @@ def align_frames(reference, moving, leveled, source_valid, target_pixels, outsid
             a, b, background & registration_masks[0],
             moving_valid=registration_masks[1] if masked else None)
     except cv2.error as exc:
-        raise RegistrationRejected("背景无法可靠对齐", evidence) from exc
+        raise RegistrationRejected("Cannot align the background reliably", evidence) from exc
     dx, dy = float(warp[0, 2]), float(warp[1, 2])
     evidence.update(alignment_dx_px=dx, alignment_dy_px=dy, alignment_confidence=float(score),
                     alignment_matrix=tuple(tuple(float(v) for v in row) for row in warp),
                     registration_method=registration_method)
     if score < .75:
-        raise RegistrationRejected(f"背景配准分数不足（{score:.3f} < 0.750）", evidence)
+        raise RegistrationRejected(f"Low alignment score ({score:.3f} < 0.750)", evidence)
     aligned = cv2.warpAffine(b, warp, (a.shape[1], a.shape[0]),
                             flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
     valid = cv2.warpAffine(np.ones(a.shape, np.uint8), warp, (a.shape[1], a.shape[0]),
@@ -78,10 +78,10 @@ def align_frames(reference, moving, leveled, source_valid, target_pixels, outsid
     valid = cv2.erode(valid.astype(np.uint8), np.ones((17, 17), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
     if valid.mean() < .5:
-        raise RegistrationRejected("前后图共同视野不足一半", evidence)
+        raise RegistrationRejected("Less than half the field overlaps", evidence)
     if (np.count_nonzero(valid & target_pixels) < target_area * .98
             or np.count_nonzero(outside_target & valid) < a.size*.2):
-        raise RegistrationRejected("目标或背景超出共同视野", evidence)
+        raise RegistrationRejected("Target or background outside the shared field", evidence)
     visible_outside = int(np.count_nonzero(valid & ~target_pixels))
     aligned_valid = valid, valid
     if masked:
@@ -91,27 +91,27 @@ def align_frames(reference, moving, leveled, source_valid, target_pixels, outsid
         valid = aligned_valid[0] & aligned_valid[1]
     bg = background & valid
     if np.count_nonzero(bg) < a.size*.2:
-        raise RegistrationRejected("对齐后的共同有效背景不足", evidence)
+        raise RegistrationRejected("Too little valid background after alignment", evidence)
     # Median/IQR matching removes uniform brightness changes without fitting
     # away a local molecular change.
     qa, qb = np.percentile(a[bg], (25, 75)), np.percentile(aligned[bg], (25, 75))
     if qb[1]-qb[0] < 1e-6:
-        raise RegistrationRejected("背景对比度不足", evidence)
+        raise RegistrationRejected("Insufficient background contrast", evidence)
     gain = float((qa[1]-qa[0])/(qb[1]-qb[0]))
     if not .5 <= gain <= 2:
-        raise RegistrationRejected("背景对比度变化过大", evidence)
+        raise RegistrationRejected("Background contrast changed too much", evidence)
     corrected = aligned*gain + np.median(a[bg])-np.median(aligned[bg]*gain)
     focus_matched = False
     if not masked:
         a, corrected, focus_matched = _match_background_focus(a, corrected, bg)
     large_translation = abs(dx) > a.shape[1]*.1 or abs(dy) > a.shape[0]*.1
     if large_translation and not _background_confirms_translation(a, corrected, bg, score):
-        raise RegistrationRejected("位移较大，多个背景区域未能一致确认对齐", evidence)
+        raise RegistrationRejected("Large shift not confirmed across background regions", evidence)
     background_delta = corrected[bg] - a[bg]
     center = float(np.median(background_delta))
     noise = float(1.4826*np.median(np.abs(background_delta-center)))
     if noise > .10:
-        raise RegistrationRejected("背景噪声或清晰度变化过大", evidence)
+        raise RegistrationRejected("Background noise or sharpness changed too much", evidence)
 
     return AlignedFrames(a, corrected, bg, valid, aligned_valid, masked, visible_outside,
                          warp, noise, focus_matched, evidence)

@@ -90,7 +90,7 @@ class MoleculeClassifier:
         if self.head_path.is_file():
             backbone_id = self._ensure_head().get("backbone_id", "dinov3-convnext-tiny")
             if backbone_id != self.model_dir.name:
-                raise ValueError("分类头与当前 DINO 骨干不匹配，请使用当前小模型重新训练")
+                raise ValueError("The classifier and DINO backbone differ. Retrain with the current backbone.")
         if not self.model_dir.is_dir():
             raise FileNotFoundError(self.model_dir)
         import torch

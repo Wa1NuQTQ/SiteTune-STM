@@ -18,7 +18,7 @@ def training_views(
     """Return safe 7 nm crops, or all original 20 nm views if crops lose labels."""
     originals = list(examples)
     if not any(marks for _, marks in originals):
-        raise ValueError("请先完成至少一张含分子的围栏局部图标注。")
+        raise ValueError("Finish labeling a corral cell containing molecules first.")
 
     windows_by_frame = [corral_windows(image.shape) for image, _ in originals]
     crops = []
@@ -28,7 +28,7 @@ def training_views(
         seen = set()
         for x, y, side in windows:
             if cancel is not None and cancel.is_set():
-                raise InterruptedError("训练已停止")
+                raise InterruptedError("Training stopped")
             offset = np.array([x, y])
             margin = max(1, side // 8)
             left, top = (margin if x else 0), (margin if y else 0)

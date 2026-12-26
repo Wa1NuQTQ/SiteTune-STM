@@ -1,5 +1,4 @@
-"""使用内置纹理与频谱模型识别 20 × 20 nm STM 高度图中的双针尖重影。"""
-
+"""Screen 20 × 20 nm STM height maps for double-tip artifacts."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import pickle
 import zipfile
 from collections.abc import Iterator
 from functools import cache
@@ -16,10 +16,17 @@ from pathlib import Path, PurePosixPath
 import cv2
 import numpy as np
 
+from sitetune_stm.domain.scan import TIP_PROFILES
 from sitetune_stm.science.leveling import subtract_plane
 
-DEFAULT_WEIGHTS = Path(__file__).resolve().parents[2] / "assets" / "double_tip.npz"
-DOUBLE_TIP_METHOD = "dbpe-texture-fft-ridge-v1"
+ASSETS = Path(__file__).resolve().parents[2] / "assets"
+DOUBLE_TIP_METHOD = "dinov3-convnext-dual-view-v1"
+# The two networks have identical shapes. Verify their identity before using
+# predictions for an instrument decision, even if the files have been renamed.
+PROFILE_DIGESTS = {
+    "relaxed": "e9f38db9f0e322ddc198419b85bd2bb8bd764dc77e6cee562ff74188c7c2c07a",
+    "strict": "0ebd630c37ecef8f2166da2b1b2218a5d405a0966177c91552c7e4958ec67b93",
+}
 MAX_FRAME_BYTES = 48 * 1024 * 1024
 MIN_ANALYSIS_SIDE = 96
 
@@ -36,27 +43,29 @@ def model_input(z: np.ndarray) -> np.ndarray:
     z = np.asarray(z)
     if (z.ndim != 2 or min(z.shape) < MIN_ANALYSIS_SIDE
             or z.dtype.kind != "f" or not np.isfinite(z).all()):
-        raise ValueError(f"需要短边至少 {MIN_ANALYSIS_SIDE} 像素的有效浮点 Z 图")
+        raise ValueError(f"Expected a finite floating-point Z image of at least {MIN_ANALYSIS_SIDE} pixels per axis")
     if z.shape == (512, 512):
         return z
     method = cv2.INTER_AREA if max(z.shape) > 512 else cv2.INTER_LINEAR
     return cv2.resize(z.astype(np.float32, copy=False), (512, 512), interpolation=method)
 
 
-def texture_features(z: np.ndarray) -> np.ndarray:
-    """从原始 Z 高度图提取 131 个空间统计量和 104 个径向频谱统计量。"""
-    z = model_input(z)
-    corrected = subtract_plane(z).astype("f")
+def _normalized_view(z: np.ndarray) -> np.ndarray:
+    corrected = subtract_plane(model_input(z)).astype("f")
     low, high = np.percentile(corrected, (1, 99))
     if not np.isfinite(corrected).all() or high <= low:
-        raise ValueError("Z 图没有足够的有效对比度")
-    image = np.clip(np.round((corrected - low) * 255 / (high - low)), 0, 255).astype("uint8")
+        raise ValueError("No usable Z contrast after leveling")
+    return np.clip(np.round((corrected - low) * 255 / (high - low)), 0, 255).astype("uint8")
 
-    # 在统一尺寸下统计亮度、梯度和不同尺度的局部高度差。
+
+def texture_features(z: np.ndarray) -> np.ndarray:
+    """Legacy descriptor for exported ridge models and offline comparisons."""
+    image = _normalized_view(z)
+    # Measure intensity, gradients and local height differences at several scales.
     small = cv2.resize(image, (128, 128), interpolation=cv2.INTER_AREA)
     contrast = small.std()
     if contrast <= 0:
-        raise ValueError("没有可用的图像纹理")
+        raise ValueError("No usable texture")
     normalized = (small.astype("f") - small.mean()) / contrast
     values = [np.percentile(normalized, np.arange(5, 100, 5))]
     for sigma in (1, 3, 6, 9, 13, 16, 20, 25):
@@ -69,11 +78,11 @@ def texture_features(z: np.ndarray) -> np.ndarray:
             np.array([smooth.std(), delta.std()]),
         ])
 
-    # 加窗后按空间频率半径统计幅度，减少对组装朝向的依赖。
+    # Radial aggregation reduces sensitivity to lattice orientation.
     win = np.hanning(512)
     low, high = np.percentile(image, (1, 99))
     if high <= low:
-        raise ValueError("无法估计频谱对比度")
+        raise ValueError("Cannot estimate spectral contrast")
     scaled = (image.astype("f") - low) / (high - low)
     signal = (scaled - scaled.mean()) * np.sqrt(win[:, None] * win[None, :])
     log_amplitude = np.log(1.e-6 + np.abs(np.fft.fftshift(np.fft.fft2(signal))))
@@ -82,16 +91,16 @@ def texture_features(z: np.ndarray) -> np.ndarray:
     count = np.maximum(1, np.bincount(radius))
     mean = np.bincount(radius, weights=log_amplitude.ravel()) / count
     variance = np.bincount(radius, weights=(log_amplitude**2).ravel()) / count - mean**2
-    # 训练与推理都使用同一段频率，4–55 周期/视野。
+    # Keep the training band of 4–55 cycles per field.
     band = slice(4, 56)
     values.extend([mean[band], np.sqrt(np.maximum(0, variance[band]))])
     return np.concatenate(values)
 
 
-class DoubleTipModel:
+class TextureModel:
     """DBPE classifier for 20 × 20 nm Z scans."""
 
-    def __init__(self, path: Path = DEFAULT_WEIGHTS):
+    def __init__(self, path: Path):
         weights = Path(path).read_bytes()
         self.sha256 = hashlib.sha256(weights).hexdigest()
         with np.load(io.BytesIO(weights), allow_pickle=False) as data:
@@ -101,44 +110,66 @@ class DoubleTipModel:
             self.bias = float(data["bias"])
             self.cutoff = float(data["cutoff"])
         if any(a.shape != (235,) for a in (self.center, self.spread, self.weight)):
-            raise ValueError("纹理模型特征维数不符")
+            raise ValueError("Unexpected texture feature dimensions")
         params = np.r_[self.center, self.spread, self.weight, self.bias, self.cutoff]
         if not np.isfinite(params).all() or np.any(self.spread <= 0) or not 0 < self.cutoff < 1:
-            raise ValueError("纹理权重或标准化参数无效")
+            raise ValueError("Invalid texture weights or normalization")
 
     def score(self, z: np.ndarray) -> float:
         values = np.clip((texture_features(z) - self.center) / self.spread, -6, 6)
         score = float(values @ self.weight + self.bias)
         if not np.isfinite(score):
-            raise ValueError("双针尖模型得分无效")
+            raise ValueError("Invalid double-tip score")
         return score
 
 
+class DoubleTipModel:
+    """Fine-tuned neural model for one labeling protocol, loaded from local files."""
+
+    cutoff = .5
+
+    def __init__(self, path: Path, *, expected_hash: str | None = None):
+        from sitetune_stm.ai.tip_network import TipNetwork
+
+        with path.open("rb") as stream:
+            self.sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+            if expected_hash is not None and self.sha256 != expected_hash:
+                raise ValueError("This checkpoint does not match the selected profile")
+            stream.seek(0)
+            self.network = TipNetwork(ASSETS / "models/dinov3-convnext-tiny", stream)
+
+    def score(self, z: np.ndarray) -> float:
+        return self.network.score(_normalized_view(z))
+
+
 @cache
-def bundled_double_tip() -> DoubleTipModel:
-    """Keep weights fixed for the process. A load failure is not a device fault."""
+def bundled_double_tip(profile: str = TIP_PROFILES[0]) -> DoubleTipModel:
+    """Never switch models implicitly during an acquisition."""
+    if profile not in TIP_PROFILES:
+        raise ValueError(f"Unknown double-tip model: {profile}")
+    path = ASSETS / f"double_tip_{profile}.pt"
     try:
-        return DoubleTipModel(DEFAULT_WEIGHTS)
-    except (OSError, EOFError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as exc:
-        raise ValueError(f"无法加载双针尖模型 {DEFAULT_WEIGHTS.name}，请检查权重文件。{exc}") from exc
+        return DoubleTipModel(path, expected_hash=PROFILE_DIGESTS[profile])
+    except (OSError, EOFError, ValueError, TypeError, KeyError, RuntimeError, ImportError, pickle.UnpicklingError) as exc:
+        raise ValueError(f"Cannot load {path.name}: {exc}") from exc
 
 
 def load_z(raw: bytes, metadata: bytes | None, assume_20nm: bool = False) -> np.ndarray:
     if metadata is not None:
         cfg = json.loads(metadata.decode("utf-8-sig"))["config"]
         if not is_double_tip_field(float(cfg["size_x"]), float(cfg["size_y"])):
-            raise ValueError("仅对 20 × 20 nm 的扫描判读双针尖重影")
+            raise ValueError("Double-tip detection requires a 20 × 20 nm scan")
     elif not assume_20nm:
-        raise ValueError("缺少同名 JSON，确认视野为 20 nm 后可用 --assume-20nm")
+        raise ValueError("Missing matching JSON. Use --assume-20nm only for verified 20 nm scans.")
     stream = io.BytesIO(raw)
     with zipfile.ZipFile(stream) as archive:
         if sum(item.file_size for item in archive.infolist()) > MAX_FRAME_BYTES:
-            raise ValueError("单个 NPZ 解压后过大")
+            raise ValueError("Uncompressed NPZ exceeds the frame size limit")
     stream.seek(0)
     with np.load(stream, allow_pickle=False) as data:
         names = data["channel_names"].tolist()
         if not isinstance(names, list) or names.count("Z") != 1:
-            raise ValueError("需要一个明确的 Z 通道")
+            raise ValueError("Expected exactly one Z channel")
         return data[f"channel_{names.index('Z'):03d}"]
 
 
@@ -146,11 +177,11 @@ def scan_files(path: Path) -> Iterator[tuple[str, bytes, bytes | None]]:
     if path.suffix.lower() == ".npz":
         meta = path.with_suffix(".json")
         if path.stat().st_size > MAX_FRAME_BYTES or (meta.exists() and meta.stat().st_size > MAX_FRAME_BYTES):
-            raise ValueError("文件超过单帧大小限制")
+            raise ValueError("File exceeds the frame size limit")
         yield path.stem, path.read_bytes(), meta.read_bytes() if meta.exists() else None
         return
     if path.suffix.lower() != ".zip":
-        raise ValueError("请输入 NPZ 文件或包含它们的 ZIP")
+        raise ValueError("Provide an NPZ file or a ZIP containing NPZ files")
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
         for info in archive.infolist():
@@ -159,42 +190,49 @@ def scan_files(path: Path) -> Iterator[tuple[str, bytes, bytes | None]]:
             item = PurePosixPath(info.filename)
             meta = item.with_suffix(".json").as_posix()
             if info.file_size > MAX_FRAME_BYTES or (meta in names and archive.getinfo(meta).file_size > MAX_FRAME_BYTES):
-                raise ValueError(f"{item.name} 超过单帧大小限制")
+                raise ValueError(f"{item.name} exceeds the frame size limit")
             yield item.stem, archive.read(info), archive.read(meta) if meta in names else None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="原始 NPZ 或 ZIP")
-    parser.add_argument("-o", type=Path, required=True, help="新建结果 CSV，不覆盖已有文件")
-    parser.add_argument("--assume-20nm", action="store_true", help="无同名 JSON 时确认该批数据为 20 nm 视野")
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="改用自行训练的纹理模型")
+    parser.add_argument("input", type=Path, help="Raw NPZ or ZIP")
+    parser.add_argument("-o", type=Path, required=True, help="New output CSV. Existing files are preserved.")
+    parser.add_argument("--assume-20nm", action="store_true", help="Confirm a 20 nm field when matching JSON files are missing")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--profile", choices=TIP_PROFILES, default=TIP_PROFILES[0])
+    choice.add_argument("--weights", type=Path, help="Local DINOv3 .pt or legacy texture .npz weights")
     args = parser.parse_args()
     if args.o.suffix.lower() != ".csv" or args.o.exists():
-        parser.error("请使用尚不存在的 .csv 结果路径")
+        parser.error("Choose a new .csv path")
     cv2.setNumThreads(1)
-    model = DoubleTipModel(args.weights)
-    fields = ["图号", "纹理判断", "纹理得分", "状态"]
+    if args.weights is None:
+        model = bundled_double_tip(args.profile)
+    elif args.weights.suffix.lower() == ".npz":
+        model = TextureModel(args.weights)
+    else:
+        model = DoubleTipModel(args.weights)
+    fields = ["scan_id", "prediction", "score", "status"]
     result = []
     errors = 0
     for name, raw, meta in scan_files(args.input):
-        row = {"图号": "'" + name if name.startswith(("=", "+", "-", "@", "\t", "\r")) else name}
+        row = {"scan_id": "'" + name if name.startswith(("=", "+", "-", "@", "\t", "\r")) else name}
         try:
             score = model.score(load_z(raw, meta, args.assume_20nm))
-            row["纹理判断"] = "疑似双针尖" if score > model.cutoff else "未提示重影"
-            row["纹理得分"] = f"{score:.6f}"
-            row["状态"] = "已判读"
+            row["prediction"] = "double_tip" if score > model.cutoff else "normal"
+            row["score"] = f"{score:.6f}"
+            row["status"] = "scored"
         except (ValueError, KeyError, TypeError, zipfile.BadZipFile, OSError) as exc:
-            row["状态"] = f"跳过，{exc}"
+            row["status"] = f"skipped, {exc}"
             errors += 1
         result.append(row)
     if not result:
-        parser.error("输入中找不到 NPZ")
+        parser.error("No NPZ files found")
     with args.o.open("x", encoding="utf-8-sig", newline="") as fp:
         writer = csv.DictWriter(fp, fieldnames=fields)
         writer.writeheader()
         writer.writerows(result)
-    print(f"已判读 {len(result)-errors} 张，跳过 {errors} 张。结果保存在 {args.o}")
+    print(f"Scored {len(result)-errors}, skipped {errors}. Saved to {args.o}")
     return 1 if errors else 0
 
 

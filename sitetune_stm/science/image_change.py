@@ -4,12 +4,6 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from sitetune_stm.science.registration import (
-    register_background as register_background,
-    scan_band_disagreement as scan_band_disagreement,
-    transform_box as transform_box,
-)
-
 
 COMPARISON_METHOD = "plane-affine-regional-ssim-v17"
 ARM_COMPARISON_METHOD = "plane-affine-ssim-site-contrast-v18"

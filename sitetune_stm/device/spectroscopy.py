@@ -82,11 +82,11 @@ def iv_snapshots_match(expected: dict, actual: dict) -> bool:
 def require_idle_linear_iv(snapshot: dict) -> None:
     native = snapshot["spectroscopy"]
     if native["status"] != 0 or snapshot["device"].get("scan_status") not in (None, False, 0):
-        raise ValueError("请先确认扫描和原生谱测均空闲；当前未应用参数")
+        raise ValueError("Confirm scan and spectroscopy are idle. Settings not applied.")
     if native["sweep_mode"].lower() != "linear":
-        raise ValueError("仅支持 Linear 模式；请在 Nanonis 核实后切换")
+        raise ValueError("Only Linear mode is supported. Verify and select it in Nanonis.")
     if native.get("digital_sync", 0) != 0:
-        raise ValueError("原生同步输出已启用；请先现场核实，当前未应用参数")
+        raise ValueError("Native sync output is on. Verify on the instrument. Settings not applied.")
 
 
 def native_setting_writes(config: NativeIVConfig | IVSweepConfig, snapshot: dict, module):
@@ -127,7 +127,7 @@ def native_setting_writes(config: NativeIVConfig | IVSweepConfig, snapshot: dict
         current_indexes = [index for index, name in enumerate(names)
                            if name.strip().lower() == "current (a)"]
         if len(current_indexes) != 1:
-            raise ValueError("无法唯一识别 Nanonis 的 Current (A)；当前未应用参数")
+            raise ValueError("Cannot identify a unique Current (A) signal. Settings not applied.")
         if native["channels"][0] != current_indexes:
             operations.append(("BiasSpectr.ChsSet", {"channel_indexes": current_indexes},
                                lambda: module.ChsSet(current_indexes)))
@@ -136,30 +136,30 @@ def native_setting_writes(config: NativeIVConfig | IVSweepConfig, snapshot: dict
 
 def validate_native_settings(config: NativeIVConfig | IVSweepConfig, snapshot: dict) -> None:
     if snapshot.get("complete") is not True:
-        raise ValueError("原生设置读取不完整，未启动：" + str(snapshot.get("errors", {})))
+        raise ValueError("Incomplete native settings. Sweep not started · " + str(snapshot.get("errors", {})))
     native = snapshot["spectroscopy"]
     if snapshot["device"].get("scan_status") not in (None, False, 0):
-        raise ValueError("扫描仍在运行；请现场确认停止扫描后重新读取，当前未启动谱测")
+        raise ValueError("Scan still active. Verify it has stopped and read again. Sweep not started.")
     if native["status"] != 0:
-        raise ValueError("原生 Bias Spectroscopy 已在运行")
+        raise ValueError("Native Bias Spectroscopy is already running")
     if native["sweep_mode"].lower() != "linear":
-        raise ValueError("I–V 扫描仅支持原生 Linear 模式，MLS 必须先在原生界面单独核对")
+        raise ValueError("I–V requires Linear mode. Verify MLS separately in Nanonis.")
     if isinstance(config, NativeIVConfig):
         config.validate_readback(native)
     else:
         props = native["props"]
         if props["num_sweeps"] != 1 or props["back_sweep"] != 0:
-            raise ValueError("请先在原生界面核对一次正向谱测（Num Sweeps=1，Backward Sweep 关闭）")
+            raise ValueError("Verify one forward sweep in Nanonis (Num Sweeps = 1, Backward Sweep off).")
         if props["num_points"] != len(config.voltages):
-            raise ValueError("原生点数与本次 I–V 扫描的电压范围和步长不一致，请在原生界面设置并重新读取")
+            raise ValueError("Native point count differs from the requested range and step. Update in Nanonis and read again.")
         for key, voltage in (("start_value", config.v_min), ("end_value", config.v_max)):
             if not math.isclose(finite_float(native["limits"][key], key), voltage, rel_tol=1e-6, abs_tol=1e-6):
-                raise ValueError("原生电压范围与本次 I–V 设置不一致，请在原生界面设置并重新读取")
+                raise ValueError("Native voltage range differs. Update in Nanonis and read again.")
         advanced = native["advanced"]
         if advanced["z_controller_hold"] != 1 or advanced["reset_bias"] != 1:
-            raise ValueError("请现场核对原生 Advanced：Z Controller Hold 和 Reset Bias 须开启，再重新读取")
+            raise ValueError("Under Advanced, enable Z Controller Hold and Reset Bias, then read again.")
     if native.get("digital_sync", 0) != 0:
-        raise ValueError("原生同步输出已启用；请先现场核实，当前未启动谱测")
+        raise ValueError("Native sync output is on. Verify on the instrument. Sweep not started.")
     channels = native["channels"]
     if (len(channels) == 2 and isinstance(channels[0], (list, tuple))
             and isinstance(channels[1], (list, tuple))):
@@ -169,7 +169,7 @@ def validate_native_settings(config: NativeIVConfig | IVSweepConfig, snapshot: d
         slots = snapshot["device"].get("input_slots", ())
         names = [slot["name"] for slot in slots if slot["slot"] in channels]
     if sum(normalize_channel_name(name) in CURRENT_CHANNEL_NAMES for name in names) != 1:
-        raise ValueError("请先在原生谱测中选择唯一的 Current (A) 通道；不使用 Current 100 或其他信号代替")
+        raise ValueError("Select one native Current (A) channel. Current 100 and other signals are unsupported.")
 
 
 def native_iv_points(config: NativeIVConfig | IVSweepConfig, result: dict, *, stopped: bool = False) -> tuple[IVPoint, ...]:
@@ -178,24 +178,24 @@ def native_iv_points(config: NativeIVConfig | IVSweepConfig, result: dict, *, st
     def channel(aliases):
         matches = [name for name in data if normalize_channel_name(name) in aliases]
         if len(matches) != 1:
-            raise ValueError(f"必须有唯一的原生电压/电流通道；实际通道：{tuple(data)}")
+            raise ValueError(f"Expected unique native voltage and current channels. Received {tuple(data)}")
         array = np.asarray(data[matches[0]], dtype=float)
         if array.ndim != 1:
-            raise ValueError("原生谱测数据维度不正确或包含非有限值")
+            raise ValueError("Unexpected spectroscopy dimensions or nonfinite samples")
         return array
     voltage = channel(BIAS_CHANNEL_NAMES)
     current = channel(CURRENT_CHANNEL_NAMES)
     if len(voltage) != len(current) or len(voltage) > len(config.voltages):
-        raise ValueError("原生电压与电流数据长度不匹配")
+        raise ValueError("Native voltage and current lengths differ")
     if not np.isfinite(voltage).all() or not np.allclose(voltage, config.voltages[:len(voltage)], rtol=1e-5, atol=1e-6):
-        raise ValueError("原生返回电压轴与确认的线性范围/步长不一致")
+        raise ValueError("Returned voltage axis differs from the confirmed linear range or step")
     # Acknowledged early stops can pad unmeasured current positions with NaN.
     # Keep only a contiguous measured prefix; never fill from live samples.
     if stopped and np.isnan(current).any():
         first_missing = int(np.flatnonzero(np.isnan(current))[0])
         if not np.isnan(current[first_missing:]).all():
-            raise ValueError("原生电流数据不连续")
+            raise ValueError("Native current data are discontinuous")
         voltage, current = voltage[:first_missing], current[:first_missing]
     if not np.isfinite(current).all():
-        raise ValueError("原生谱测数据维度不正确或包含非有限值")
+        raise ValueError("Unexpected spectroscopy dimensions or nonfinite samples")
     return tuple(IVPoint(float(v), (float(i),)) for v, i in zip(voltage, current, strict=True))

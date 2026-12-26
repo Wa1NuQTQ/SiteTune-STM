@@ -139,11 +139,11 @@ class SampleMapService:
         if case_label:
             return str(case_label)
         number = f"{row['number']:04d}" if row["number"] is not None else row["id"][:8]
-        label = f"操纵 {number}"
+        label = f"Run {number}"
         try:
             stamp = datetime.fromisoformat(row["created_at"]).astimezone()
         except (TypeError, ValueError, OverflowError):
-            self.warnings.append(f"{label} 的记录时间无效")
+            self.warnings.append(f"Invalid timestamp for {label}")
             return label
         return f"{label} · {stamp:%m-%d %H:%M}"
 
@@ -172,12 +172,12 @@ class SampleMapService:
             try:
                 measurement = json.loads(row["evidence_json"] or "{}").get("measurement") or {}
                 if not isinstance(measurement, dict):
-                    raise ValueError("measurement 必须为对象")
+                    raise ValueError("Expected a measurement object")
                 pos = measurement.get("position_index")
                 if pos is not None and (type(pos) is not int or pos < 0):
-                    raise ValueError("位置序号无效")
+                    raise ValueError("Invalid position number")
             except (ValueError, TypeError, AttributeError) as error:
-                self.warnings.append(f"测量 {row['id'][:8]} 的元数据无法读取 · {error}")
+                self.warnings.append(f"Cannot read metadata for {row['id'][:8]} · {error}")
                 continue
             xy = measurement.get("tip_xy_readback_m")
             point = None
@@ -229,29 +229,29 @@ class SampleMapService:
                 path = self.scans.store.path_for(scan_id)
                 attrs = zarr.open_group(str(path), mode="r").attrs.asdict()
                 if attrs["scan_id"] != scan_id or ScanConfig.from_dict(attrs["config"]) != config:
-                    raise ValueError("原图标识或几何与扫描记录不符")
+                    raise ValueError("Source ID or geometry differs from scan record")
                 context = attrs.get("grid_context") or {}
                 prep = attrs.get("preparation") or {}
                 if not isinstance(context, dict) or not isinstance(prep, dict):
-                    raise ValueError("扫描元数据无效")
+                    raise ValueError("Invalid scan metadata")
                 if context.get("corral_stage"):
                     continue
                 if context.get("sample_map_kind") == "local" and not context.get("tile_id"):
-                    raise ValueError("局部扫描缺少格号")
+                    raise ValueError("Missing cell ID for local scan")
                 display_center = context.get("map_display_center_nm")
                 if display_center is not None:
                     if (context.get("device_source") != "offline-replay"
                             or not isinstance(display_center, (list, tuple)) or len(display_center) != 2
                             or not all(type(v) in (int, float) and math.isfinite(v) for v in display_center)):
-                        raise ValueError("离线拼图显示坐标无效")
+                        raise ValueError("Invalid offline mosaic coordinates")
                     display_center = tuple(display_center)
                 source_id = prep.get("sample_map_source_scan_id")
                 if source_id is not None and not isinstance(source_id, str):
-                    raise ValueError("来源扫描编号无效")
+                    raise ValueError("Invalid source scan ID")
                 plans = {str(t["tile_id"]): ScanConfig.from_dict(t["config"])
                          for t in prep.get("survey_tiles", ())}
             except (OSError, ValueError, TypeError, KeyError, zarr.errors.MetadataError) as error:
-                self.warnings.append(f"扫描 {scan_id[:8]} 的原图或元数据无法读取 · {error}")
+                self.warnings.append(f"Cannot read scan {scan_id[:8]} or its metadata · {error}")
                 continue
             is_acquired = prep.get("adopted") is True and context.get("device_source") == "nanonis"
             frame = MapFrame(scan_id, config, at, role, "before", scan_id, display_center_nm=display_center,
@@ -268,7 +268,7 @@ class SampleMapService:
             if (map_id and (role is ScanRole.INITIAL and kind in {"overview", "local"}
                             or role is ScanRole.APPLICATION and kind == "local")):
                 key = f"map:{map_id}"
-                label = context.get("display_group") or f"样本地图 · {at_label}"
+                label = context.get("display_group") or f"Sample map · {at_label}"
                 if kind == "overview":
                     frame = replace(frame, kind="overview", tile_scan_id=None)
                     planned[key].update(plans)
@@ -285,7 +285,7 @@ class SampleMapService:
                 anchor = anchor_for[source_id]
             elif role is ScanRole.INITIAL:
                 # Old initial scans have no common acquisition / motor-position identity.
-                key, label = f"initial:{scan_id}", f"初扫 · {at_label}"
+                key, label = f"initial:{scan_id}", f"Survey · {at_label}"
                 frame = replace(frame, kind="initial")
             else:
                 batch = context.get("batch_id") or (records[0].batch if records else None)
@@ -294,12 +294,12 @@ class SampleMapService:
                     position = records[0].position + 1
                 if batch and position is not None:
                     key = f"batch:{batch}:{position}"
-                    label = f"操纵 · {at_label} · 位置 {position}"
+                    label = f"Run {at_label} · Position {position}"
                     cell = context.get("cell_number")
                     if cell is not None:
                         anchor = tile_keys.setdefault((key, str(cell)), scan_id)
                 else:
-                    key, label = f"frame:{scan_id}", f"操纵前图 · {at_label}"
+                    key, label = f"frame:{scan_id}", f"Before scan · {at_label}"
             anchor_for[scan_id] = anchor
             groups[key].append(scan_id)
             labels.setdefault(key, label)

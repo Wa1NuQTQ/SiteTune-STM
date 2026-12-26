@@ -218,7 +218,7 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
 
     a, b = np.asarray(before_z), np.asarray(after_z)
     if a.ndim != 2 or b.shape != a.shape or min(a.shape) < 48:
-        return reject("input_shape", "漂移配准需要尺寸相同且至少 48×48 的前后图")
+        return reject("input_shape", "Registration requires equal images of at least 48 × 48 pixels")
     region = None
     if region_outline is not None:
         region = np.asarray(region_outline, dtype=np.float64)
@@ -226,23 +226,23 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
                 not np.isfinite(region).all() or (region < 0).any() or
                 (region > (a.shape[1]-1, a.shape[0]-1)).any() or
                 cv2.contourArea(region.astype(np.float32)) < 1):
-            return reject("input_region", "原始围栏边界无效或超出扫描视野")
+            return reject("input_region", "Invalid original boundary or boundary outside scan")
         evidence["method"] = "fence-translation-background-advisory-v2"
     ma, mb = np.isfinite(a), np.isfinite(b)
     for support, requested in ((ma, before_valid), (mb, after_valid)):
         if requested is not None:
             if np.shape(requested) != a.shape:
-                return reject("input_shape", "Z 图的有效像素掩码尺寸不一致")
+                return reject("input_shape", "Validity mask does not match Z image size")
             support &= np.asarray(requested, dtype=bool)
     if excluded_before is not None:
         if np.shape(excluded_before) != a.shape:
-            return reject("input_shape", "操纵目标掩码与前图尺寸不一致")
+            return reject("input_shape", "Target mask does not match the before image")
         ma &= ~np.asarray(excluded_before, dtype=bool)
     if min(ma.mean(), mb.mean()) < .25:
-        return reject("background_insufficient", "目标和坏扫线以外的有效背景不足")
+        return reject("background_insufficient", "Insufficient background outside the target and bad lines")
     a, b = _normalized(a, ma), _normalized(b, mb)
     if a is None or b is None:
-        return reject("low_texture", "有效背景缺乏可用于配准的高度变化")
+        return reject("low_texture", "Background has too little height variation for alignment")
 
     # Search all translations with meaningful overlap, including alternatives
     # one or more lattice periods away; no preference for a small shift.
@@ -250,7 +250,7 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
     scale = min(1., 384/max(a.shape))
     size = (round(width*scale), round(height*scale))
     if min(size) < 32:
-        return reject("input_shape", "图像短边可用于二维位移匹配的采样点不足")
+        return reject("input_shape", "Too few samples across the shorter axis to resolve 2D motion")
     ca, cb, cma, cmb = [cv2.resize(v.astype(np.float32), size, interpolation=cv2.INTER_AREA)
                         for v in (a, b, ma, mb)]
     proposals = _correlation_candidates(ca, cb, reference_valid=cma >= .99, moving_valid=cmb >= .99)
@@ -279,8 +279,8 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
                 np.linalg.norm(np.subtract(entry["shift_px"], item["shift_px"])) < 1.5 for item in candidates):
             candidates.append(entry)
     if not candidates:
-        return reject("matching_failed", "未找到覆盖完整围栏的可靠平移候选" if region is not None else
-                      "目标外缺少能一致确认平移的分散背景图块")
+        return reject("matching_failed", "No reliable translation covering the full corral" if region is not None else
+                      "Insufficient distributed background support for the shift")
     candidates.sort(key=lambda item: -item["score"])
     best = candidates[0]
     evidence["candidates"] = [{k: item[k] for k in ("shift_px", "score", "overlap_fraction")}
@@ -297,17 +297,17 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
                 if comparison["winner"] is not None:
                     wins[i if comparison["winner"] == 0 else j] += 1
         if max(wins) != len(contenders)-1:
-            return reject("ambiguous_translation", "重复分子结构给出多个可行位移，背景不足以区分")
+            return reject("ambiguous_translation", "Periodic structures yield several plausible shifts")
         best = contenders[wins.index(max(wins))]
     evidence.update({k: v for k, v in best.items() if k != "shift_px"})
     if region is None and best["overlap_fraction"] < MIN_OVERLAP_FRACTION:
-        return reject("insufficient_overlap", "漂移后前后图的共同视野不足一半")
+        return reject("insufficient_overlap", "Less than half of the field overlaps after drift")
     unmatched = {tuple(tile) for tile in best["unmatched_textured_blocks"]}
     # A displaced scan band can fall outside all local searches in that
     # band. The surviving blocks alone would then underestimate the error.
     adjacent_failures = any((r+1, c) in unmatched or (r, c+1) in unmatched for r, c in unmatched)
     if region is None and (adjacent_failures or best["residual_p90_px"] > 1.25):
-        return reject("nonuniform_motion", "不同背景图块的位移不一致，单一平移不足以定位原位")
+        return reject("nonuniform_motion", "Background patches disagree. A single translation cannot recover the site.")
     if region is not None:
         evidence["background_warnings"] = {
             "few_agreeing_blocks": best["agreeing_blocks"] < 5,
@@ -318,5 +318,5 @@ def register_corral_translation(before_z, after_z, *, before_valid=None, after_v
         }
     return {**evidence, "verified": True, "shift_px": best["shift_px"], "reason_code": "verified",
             "uncertainty_px": max(.5, .3 + best["residual_p90_px"]),
-            "reason": "平移定位完整围栏，圈外图块分布及局部偏差仅作提示" if region is not None else
-                      "目标外分散背景一致确认前后帧的整体平移"}
+            "reason": "Full corral located by translation. Patch distribution and local errors are advisory." if region is not None else
+                      "Distributed background patches confirm the shift"}

@@ -468,22 +468,22 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
     finite subregion. analysis_region_px then identifies the measured square;
     overlap_fraction refers to that square, not to fabricated full-frame data.
     """
-    tolerance_px = finite_float(tolerance_px,"允许位移")
+    tolerance_px = finite_float(tolerance_px,"Drift limit")
     if tolerance_px < 0:
-        raise ValueError("允许位移不能小于零")
+        raise ValueError("Drift limit must be nonnegative")
     def uncertain(reason, **evidence):
         return ScanStability("uncertain",reason=reason,tolerance_px=tolerance_px,**evidence)
     a,b = np.asarray(previous),np.asarray(current)
     if a.ndim != 2 or a.shape != b.shape or min(a.shape) < 48:
-        return uncertain("需要尺寸一致、至少 48×48 的同视野图像", reason_code="input_shape")
+        return uncertain("Use same-field images with matching dimensions of at least 48 × 48 pixels", reason_code="input_shape")
     if any(not np.issubdtype(v.dtype,np.number) or not np.isrealobj(v) for v in (a,b)):
-        return uncertain("图像包含无效像素或非实数数据", reason_code="invalid_pixels")
+        return uncertain("Nonfinite or nonreal image data", reason_code="invalid_pixels")
     if not (np.isfinite(a).all() and np.isfinite(b).all()):
         if not allow_nonfinite:
-            return uncertain("图像包含无效像素或非实数数据", reason_code="invalid_pixels")
+            return uncertain("Nonfinite or nonreal image data", reason_code="invalid_pixels")
         x, y, side = _measured_square(np.isfinite(a) & np.isfinite(b))
         if side < 48:
-            return uncertain("共同实测区域不足以计算二维漂移", reason_code="matching_failed")
+            return uncertain("Too little measured overlap for 2D drift", reason_code="matching_failed")
         # Pixel spacing and axes are unchanged. Only this measured subregion
         # supplies motion/overlap evidence; the archived images keep every NaN.
         result = compare_scan_stability(a[y:y+side,x:x+side], b[y:y+side,x:x+side], tolerance_px,
@@ -495,22 +495,22 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
     if quality_issues:
         details = []
         for issue in quality_issues:
-            frame = "前一帧" if issue["frame"] == "previous" else "当前帧"
-            rows = "、".join(f"{start+1}–{end}" for start, end in issue["row_ranges_px"])
-            details.append(f"{frame}第 {rows} 行存在成片条纹/高频噪声（约 {issue['affected_fraction']:.0%} 高度）")
-        return ScanStability("quality_error", reason="图像质量异常："+"；".join(details)+"，未可靠测得漂移",
+            frame = "Previous frame" if issue["frame"] == "previous" else "Current frame"
+            rows = ", ".join(f"{start+1}–{end}" for start, end in issue["row_ranges_px"])
+            details.append(f"{frame} · Streaks or high-frequency noise near row {rows} (height {issue['affected_fraction']:.0%})")
+        return ScanStability("quality_error", reason="Image quality issue · "+" · ".join(details)+" · Drift unverified",
                              tolerance_px=tolerance_px, reason_code="scanline_noise_band",
                              quality_issues=quality_issues)
     identical = np.array_equal(a,b)
     a,b = _prepare(a),_prepare(b)
     if a is None or b is None:
-        return uncertain("图像缺少可匹配的结构", reason_code="low_texture")
+        return uncertain("No matchable structure", reason_code="low_texture")
     for image in (a,b):
         gy,gx = np.gradient(image)
         energy = np.array([[np.mean(gx*gx),np.mean(gx*gy)],[np.mean(gx*gy),np.mean(gy*gy)]])
         eigenvalues = np.linalg.eigvalsh(energy)
         if eigenvalues[0] < eigenvalues[1]*.003:
-            return uncertain("仅有单向条纹，无法测量二维位移", reason_code="one_dimensional_structure")
+            return uncertain("One-dimensional stripes cannot resolve 2D motion", reason_code="one_dimensional_structure")
     ratio = min(1.,MAX_CORRELATION_SIDE/max(a.shape))
     small_shape = (max(1,round(a.shape[1]*ratio)),max(1,round(a.shape[0]*ratio)))
     ca,cb = (cv2.resize(image,small_shape,interpolation=cv2.INTER_AREA) for image in (a,b))
@@ -553,7 +553,7 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
         if score >= .5:
             verified.append((median,matches,score,overlap,all_matches))
     if not verified:
-        return uncertain("可靠图块匹配不足，未能确认位移或共同视野；请核对视野、尺度与图像质量",
+        return uncertain("Too few reliable patch matches. Check field, scale and image quality.",
                          reason_code="matching_failed")
     verified.sort(key=lambda item:-item[2])
     top_score = verified[0][2]
@@ -574,7 +574,7 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
                     wins[i if evidence["winner"] == 0 else j] += 1
         winners = [i for i, count in enumerate(wins) if count == len(contenders)-1]
         if len(winners) != 1:
-            return uncertain("周期结构存在多个同样合理的位移，无法唯一定位",
+            return uncertain("Periodic structure gives multiple plausible shifts",
                              score=top_score, overlap_fraction=verified[0][3],
                              ambiguity_evidence=tuple(ambiguity_evidence), reason_code="ambiguous_translation")
         selected = contenders[winners[0]]
@@ -583,7 +583,7 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
     median,matches,score,overlap,all_matches = selected
     dx,dy = map(float,median)
     if overlap < MIN_OVERLAP_FRACTION:
-        return uncertain(f"已核验匹配的共同视野约 {overlap:.0%}，不足 50%；不据此判定位移是否合格",
+        return uncertain(f"Verified overlap {overlap:.0%} is below 50%. Drift inconclusive.",
                          dx_px=dx, dy_px=dy, score=score, overlap_fraction=overlap, local_matches=matches,
                          ambiguity_evidence=tuple(ambiguity_evidence), reason_code="insufficient_overlap")
     motion = math.hypot(dx,dy)
@@ -602,13 +602,13 @@ def compare_scan_stability(previous: np.ndarray, current: np.ndarray,
         state, code = "drift", "motion_and_deformation_exceeded" if deformed else "motion_exceeded"
     elif deformed:
         state, code = "deformation", "deformation_exceeded"
-    reason = "整体漂移超限" if drift else "整体漂移在允许范围内"
+    reason = "Drift exceeds limit" if drift else "Drift within limit"
     if deformed:
-        reason += "；局部形变超限"
+        reason += " · Local distortion exceeds limit"
     elif deformation_state == "isolated_difference":
-        reason += "；仅有孤立局部差异"
+        reason += " · Isolated local differences"
     else:
-        reason += "；局部形变在允许范围内"
+        reason += " · Local distortion within limit"
     return ScanStability(state,dx,dy,float(score),reason,tolerance_px,motion,overlap,measured,
         ambiguity_evidence=tuple(ambiguity_evidence),
         reason_code=code,

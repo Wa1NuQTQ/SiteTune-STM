@@ -18,7 +18,9 @@ import numpy as np
 
 from sitetune_stm.ai.molecule_masks import MaskInstance, normalized_image
 from sitetune_stm.data.molecule_masks import EllipseMark
-from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, MORPHOLOGIES, RectangleMark, training_selection
+from sitetune_stm.data.molecule_rectangles import (
+    DBPE_MOLECULE_CLASSES, OBB_CHECKPOINT, MORPHOLOGIES, RectangleMark, training_selection,
+)
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
 from sitetune_stm.domain.pose import PosePrediction
 from sitetune_stm.domain.scan import MAP_PIXELS
@@ -39,29 +41,29 @@ _IMPORT_LOCK = RLock()
 
 def _check_stop(stop):
     if stop.is_set():
-        raise InterruptedError("训练已停止。")
+        raise InterruptedError("Training stopped.")
 
 
 def _corners(mark, side):
     if not (0 <= mark.x < side and 0 <= mark.y < side):
-        raise ValueError("分子中心超出原图。")
+        raise ValueError("Molecule center outside the image.")
     if isinstance(mark, RectangleMark):
         if mark.proposal_index is not None:
             # A detected edge molecule can extend beyond the image on either axis.
             # Keep its measured box; the dataset transform pads clipped molecules.
             if max(mark.half_length, mark.half_width) > math.sqrt(2) * side:
-                raise ValueError("边缘预测框超出本帧允许的几何范围。")
+                raise ValueError("Predicted edge box exceeds the geometry limit.")
         elif any(value >= side for value in (*mark.axis_tip, *mark.edge_point)):
-            raise ValueError("矩形的主轴端点或侧边点超出原图。")
+            raise ValueError("The axis endpoint or side is outside the image.")
         return np.asarray(mark.corners, dtype=np.float64)
     if isinstance(mark, EllipseMark) and max(mark.radius_x, mark.radius_y) <= math.sqrt(2)*side:
         return cv.boxPoints(((mark.x, mark.y), (2*mark.radius_x, 2*mark.radius_y), mark.angle_deg)).astype(np.float64)
-    raise ValueError("训练需要三点矩形或与原图尺寸相符的历史椭圆。")
+    raise ValueError("Use three-point rectangles or legacy ellipses matching the scan size.")
 
 
 def _image(z, padding, *, negative=False, inference=False):
     if np.ndim(z) != 2 or z.shape[0] != z.shape[1] or z.shape[0] < 16:
-        raise ValueError("YOLO 分子识别需要方形局部 Z 图。")
+        raise ValueError("YOLO requires a square local Z scan.")
     view, valid = normalized_image(subtract_plane(z), allow_flat=negative, check_signal=inference)
     # A single affine transform preserves the original pixel coordinates, including
     # clipped molecules at the edge. Outside the scan is constant unknown background.
@@ -75,14 +77,14 @@ def _image(z, padding, *, negative=False, inference=False):
 
 def _write_dataset(examples, root, stop, on_status, *, classes):
     if not examples or not any(marks for _, marks in examples):
-        raise ValueError("请至少完成一格含有分子的矩形标注。")
+        raise ValueError("Finish labeling a cell with at least one molecule.")
     polygons = []
     class_ids = {name: i for i, name in enumerate(classes)}
     padding = 2
     for z, marks in examples:
         _check_stop(stop)
         if np.ndim(z) != 2 or z.shape[0] != z.shape[1] or z.shape[0] < 16:
-            raise ValueError("YOLO 训练需要与标注对应的方形局部 Z 图。")
+            raise ValueError("YOLO requires a square Z scan matching the labels.")
         side = z.shape[0]
         corners = np.array([_corners(m, side) for m in marks]).reshape(-1, 4, 2)
         if corners.size:
@@ -94,11 +96,11 @@ def _write_dataset(examples, root, stop, on_status, *, classes):
     labels.mkdir()
     for index, ((z, marks), corners) in enumerate(zip(examples, polygons, strict=True)):
         _check_stop(stop)
-        on_status(f"准备 YOLO 训练图像 {index + 1}/{len(examples)}")
+        on_status(f"Preparing YOLO images · {index + 1}/{len(examples)}")
         gray, valid, scale, offset = _image(z, padding, negative=not marks)
         for mark in marks:
             if not valid[min(round(mark.y), len(z)-1), min(round(mark.x), len(z)-1)]:
-                raise ValueError(f"第 {index+1} 格的分子中心没有有效 Z 像素。")
+                raise ValueError(f"Invalid Z at a molecule center in cell {index+1}.")
         points = corners * scale + offset
         # A numbered class can encode orientation, so retain the acquired scan axes.
         rows = [f"{class_ids[mark.category]} " + " ".join(f"{v/_INPUT:.8f}" for v in quad.ravel())
@@ -106,7 +108,7 @@ def _write_dataset(examples, root, stop, on_status, *, classes):
         name = f"grid-{index}"
         ok, png = cv.imencode(".png", gray)
         if not ok:
-            raise OSError("无法写出 YOLO 训练图像。")
+            raise OSError("Cannot write a YOLO training image.")
         (images / f"{name}.png").write_bytes(png.tobytes())
         (labels / f"{name}.txt").write_text("\n".join(rows), encoding="ascii")
     return padding
@@ -203,7 +205,7 @@ class MoleculeOBBModel:
         try:
             self._model = _open_local_yolo(path.resolve())
         except (AttributeError, KeyError, TypeError, EOFError, RuntimeError, UnpicklingError) as error:
-            raise ValueError("无法解析分子 YOLO 定向框模型文件。") from error
+            raise ValueError("Cannot parse the YOLO oriented-box checkpoint.") from error
         meta = self._model.ckpt.get("sitetune_obb", {})
         model_format = meta.get("format")
         corral_full_frame = meta.get("corral_full_frame", False)
@@ -214,7 +216,7 @@ class MoleculeOBBModel:
                 or type(meta.get("padding")) is not int
                 or not 0 <= meta["padding"] <= 2*_INPUT
                 or type(corral_full_frame) is not bool):
-            raise ValueError("文件不是与本版本兼容的 SiteTune 分子 YOLO 定向框模型。")
+            raise ValueError("This YOLO checkpoint is incompatible with SiteTune-STM.")
         self.categories = tuple(classes) if model_format == _CATEGORY_FORMAT else ()
         self.padding = meta["padding"]
         self.corral_full_frame = corral_full_frame
@@ -266,7 +268,7 @@ class MoleculeOBBModel:
     def predict_poses(self, z):
         # Archives include 256 px scans. predict_observations maps back to native pixels.
         if np.shape(z) not in ((256, 256), (MAP_PIXELS, MAP_PIXELS)):
-            raise ValueError("分子定位需要 256 × 256 或 512 × 512 的局部 Z 图。")
+            raise ValueError("Positioning requires a 256 × 256 or 512 × 512 local Z scan.")
         poses = []
         for obs in self.predict_observations(z):
             corners = obs.corners
@@ -294,16 +296,16 @@ def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_u
               corral_full_frame=False, training_classes=DBPE_MOLECULE_CLASSES):
     _check_stop(stop)
     if type(min_updates) is not int or min_updates < 1:
-        raise ValueError("YOLO 训练的优化步数必须是正整数。")
+        raise ValueError("YOLO training steps must be a positive integer.")
     weights = Path(weights).resolve()
     if not weights.is_file():
-        raise FileNotFoundError(f"缺少本地 YOLO26n-OBB 权重 · {weights}")
+        raise FileNotFoundError(f"Local YOLO26n-OBB weights missing · {weights}")
     examples = list(examples)
     grids = {i: marks for i, (_, marks) in enumerate(examples)}
     selected, classes = training_selection(grids, classes=training_classes)
     if not classes:
-        raise ValueError("请先完成至少一帧含已分类分子的标注。")
-    on_status(f"训练分子类别 · {len(classes)} 类 · 使用 {len(selected)}/{len(grids)} 个完成格")
+        raise ValueError("Finish a frame with at least one classified molecule.")
+    on_status(f"{len(classes)} classes · Using {len(selected)}/{len(grids)} complete cells")
     examples = [(examples[i][0], marks) for i, marks in selected.items()]
     with TemporaryDirectory(prefix="sitetune-obb-") as tmp:
         root = Path(tmp)
@@ -318,7 +320,7 @@ def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_u
         env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).resolve().parents[2]), env.get("PYTHONPATH", "")))
         command = worker_command("train_obb", str(root))
         _, total = _training_schedule(len(examples), min_updates)
-        on_status(f"正在启动 YOLO26n-OBB · {total} 次优化更新")
+        on_status(f"Starting YOLO26n-OBB · {total} updates")
         log = root / "training.log"
         progress = root / "progress.jsonl"
         progress.touch()
@@ -336,8 +338,8 @@ def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_u
                             events.seek(position)
                             break
                         event = json.loads(line)
-                        on_status(f"YOLO 更新 {event['step']}/{event['steps']} · 第 {event['epoch']}/{event['epochs']} 轮"
-                                  f" · 损失 {event['loss']:.3f}")
+                        on_status(f"YOLO update {event['step']}/{event['steps']} · Epoch {event['epoch']}/{event['epochs']}"
+                                  f" · Loss {event['loss']:.3f}")
                         if on_loss is not None:
                             on_loss(event["step"], event["loss"])
                     if code is not None:
@@ -351,13 +353,13 @@ def train_obb(examples, output, stop, on_status, *, weights, on_loss=None, min_u
             with log.open("rb") as stream:
                 stream.seek(max(0, log.stat().st_size - 4000))
                 reason = stream.read().decode("utf-8", errors="replace").strip().splitlines()
-            raise RuntimeError(f"YOLO 训练失败 · {reason[-1] if reason else code}")
+            raise RuntimeError(f"YOLO training failed · {reason[-1] if reason else code}")
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as tmp_model:
             staging = Path(tmp_model.name)
         try:
-            shutil.copyfile(root/"molecule_obb.pt", staging)
+            shutil.copyfile(root / OBB_CHECKPOINT, staging)
             _check_stop(stop)
             staging.replace(output)
         finally:

@@ -78,7 +78,7 @@ def fit_head(views: list[dict], indices: list[int], *, epochs: int, device: str,
     rng = np.random.default_rng(20261030)
     selected = [v for v in views if v["training"] and v["sample_index"] in indices]
     if not selected:
-        raise ValueError("没有点位训练样本")
+        raise ValueError("No site examples")
     yy,xx = torch.meshgrid(torch.arange(POINT_HEATMAP_SIZE,device=device),
                            torch.arange(POINT_HEATMAP_SIZE,device=device),indexing="ij")
     for epoch in range(epochs):
@@ -95,7 +95,7 @@ def fit_head(views: list[dict], indices: list[int], *, epochs: int, device: str,
             mask = torch.stack([v["mask"] for v in batch]).to(device)
             loss = (((prediction-target).square()*(1+target*80))*mask).sum()/mask.sum()
             if not torch.isfinite(loss):
-                raise ValueError("点位训练损失不是有限值")
+                raise ValueError("Nonfinite site training loss")
             loss.backward(); optimizer.step()
             losses.append(float(loss.detach().cpu()))
         append_progress(progress_path,{"stage":"points","phase":phase,"epoch":epoch+1,
@@ -146,12 +146,12 @@ def train_points(manifest_path: Path, backbone_dir: Path, output: Path, *,
     import torch
 
     if not 1 <= epochs <= 2000:
-        raise ValueError("点位训练轮数必须为 1～2000")
+        raise ValueError("Site training requires 1 to 2,000 epochs")
     torch.set_num_threads(min(4,torch.get_num_threads()))
     payload = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     samples = payload["samples"]
     if len(samples) < MIN_POINT_SAMPLES or len({s["class_id"] for s in samples}) != 1:
-        raise ValueError(f"当前类别至少需要 {MIN_POINT_SAMPLES} 个独立分子的人工点")
+        raise ValueError(f"Label at least {MIN_POINT_SAMPLES} distinct molecules in this class")
     started = time.perf_counter()
     identity = backbone_fingerprint(backbone_dir)
     device = "cuda" if torch.cuda.is_available() else "cpu"

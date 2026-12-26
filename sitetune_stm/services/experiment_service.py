@@ -50,10 +50,8 @@ from sitetune_stm.services.inference_service import InferenceService
 from sitetune_stm.device.controller import NanonisService
 from sitetune_stm.device.spectroscopy import validate_native_settings
 from sitetune_stm.services.iv_sweep_service import IVSweepService
-from sitetune_stm.services.scan_service import (
-    ScanService, StableScanFailure, apply_imaging_workpoint,
-    TIP_PROBLEM_LABELS, validate_tip_scan_resolution,
-)
+from sitetune_stm.services.frame_quality import TIP_PROBLEM_LABELS, validate_tip_scan_resolution
+from sitetune_stm.services.scan_service import ScanService, StableScanFailure, apply_imaging_workpoint
 from sitetune_stm.services.tip_recovery_service import TipRecoveryService
 from sitetune_stm.services.bias_point_service import BiasPointService
 from sitetune_stm.science.bias_point import PointLocalizationError
@@ -126,6 +124,16 @@ def _live_iv_stream(record: IVSweepRecord, publish: LivePointsReady | None):
         expired.set()
 
 
+def _finish_cell(cell: dict, result: IVBatchResult) -> None:
+    cell["iv_ids"] = [record.id for record in result.records]
+    if result.cancelled:
+        reason = result.records[-1].error if result.records else None
+        raise ExperimentCancelled(reason or "Cell stopped")
+    if any(record.status is not IVSweepStatus.COMPLETE for record in result.records):
+        raise RuntimeError("Cell run incomplete")
+    cell["status"] = "review_required" if result.review_required else "completed"
+
+
 class ExperimentService:
     """Manipulate once on a stable pre-bias image, then review within the shared frame budget."""
 
@@ -143,7 +151,7 @@ class ExperimentService:
     def validate_tip_lift_plan(workpoints, config) -> None:
         if workpoints is not None and workpoints.tip_lift_m is not None:
             if not isinstance(config, NativeIVConfig) or config.z_offset_m != 0:
-                raise ValueError("使用工作点 Tip Lift 时，原生 I–V 的 Z 偏移必须为 0，避免重复改变高度")
+                raise ValueError("Set native I–V Z offset to 0 when using tip lift to avoid applying a second height change")
 
     def __init__(
         self,
@@ -167,7 +175,7 @@ class ExperimentService:
             )
         dependencies = {
             "scan_service": scan_service,
-            "定位模型": pose_model if pose_model is not None else inference_service,
+            "Positioning model": pose_model if pose_model is not None else inference_service,
             "nanonis_service": nanonis_service,
             "comparison_service": comparison_service,
             "iv_sweeps": iv_sweeps,
@@ -224,7 +232,7 @@ class ExperimentService:
     def _validate_comparison_model(self) -> None:
         comparison = self.comparison_service
         if (comparison.compares_molecules and not comparison.supports_class_comparison):
-            raise ValueError("I–V 复核模型必须同时支持 1、2 类分子，未开始实验")
+            raise ValueError("Run not started. The I–V review model must detect classes 1 and 2.")
 
     def prepare_iv_batch(
         self,
@@ -252,7 +260,7 @@ class ExperimentService:
             raise ValueError("A target class is required")
         target_count = integer_at_least(target_count, "Target molecule count", 1)
         if target_count != 1:
-            raise ValueError("每张 7×7 nm 图只允许操纵一次，目标数量必须为 1")
+            raise ValueError("Select exactly one target per 7 × 7 nm field")
         self._validate_comparison_model()
         self._require_full_frame(confirmed_config.config)
         if map_target is not None:
@@ -264,13 +272,13 @@ class ExperimentService:
         if map_source_scan_id is not None:
             source = self.scan_service.repository.get(map_source_scan_id)
             if grid_context is not None or not self._is_map_source(source, confirmed_config.config):
-                raise ValueError("选定地图格与本次扫描不匹配，请重新选格")
+                raise ValueError("Selected cell and scan differ. Select the cell again.")
         if native_config is not None and not native_config.stop_on_jump:
-            raise ValueError("自动操纵必须开启电流突变立即停止")
+            raise ValueError("Enable stop on current jump for automated runs")
         self.validate_tip_lift_plan(workpoints, native_config)
         self.tip_recovery_service.assert_ready()
         if tip_recovery is not None and type(tip_recovery) is not CleanRecipe:
-            raise ValueError("清针需要本次确认的裸金配方")
+            raise ValueError("Confirm the bare gold recipe for this run")
         if not self._position_sequence_running:
             self._tip_recovery_used = False
             self.scan_settings = ScanSettings(tolerance_px=stability_tolerance_px)
@@ -288,14 +296,14 @@ class ExperimentService:
         try:
             if self.pose_model is None:
                 if self.bias_points is None or not self.bias_points.has_definitions():
-                    raise ValueError("请先在标注页设置施压点")
+                    raise ValueError("Set a site on the labeling page first")
                 self.bias_points.require_ready(target_class)
             elif map_target is None and not region_cell:
-                raise ValueError("中心主轴模型需要先在样本地图选择目标格")
+                raise ValueError("Select a map cell before using the center and axis model")
             if confirm_operation is None:
-                raise PermissionError("真机实验需要本次队列的操作授权回调")
+                raise PermissionError("Provide authorization for this instrument queue")
             if native_config is None:
-                raise PermissionError("请先提供原生 I–V 配置以只读核对，尚未开始扫描")
+                raise PermissionError("Supply native I–V settings for read-only checks. Scan not started.")
             self._phase_workpoints = self._resolve_workpoints(workpoints)
             self._prepare_native_iv(native_config)
             scan_workpoint = self._use_workpoint("scan")
@@ -319,14 +327,14 @@ class ExperimentService:
                 coarse_scan.preparation["tip_recovery"] = recovery
                 self.scan_service.repository.update_preparation(coarse_scan)
             self._last_application_scan = coarse_scan
-            validate_grid_frame(confirmed_config.config, coarse_scan.config, label="操纵")
+            validate_grid_frame(confirmed_config.config, coarse_scan.config, label="Manipulation")
             if map_source_scan_id is not None:
                 coarse_scan.preparation = {**(coarse_scan.preparation or {}),
                                            "sample_map_source_scan_id": map_source_scan_id}
                 self.scan_service.repository.update_preparation(coarse_scan)
             self._coarse_workpoint = coarse_scan.workpoint or scan_workpoint
             self._check_stop()
-            self._notify(progress, ExperimentStage.WIDE_RECOGNITION, "在施压前图上识别与定位")
+            self._notify(progress, ExperimentStage.WIDE_RECOGNITION, "Detecting and positioning on the pre-scan")
             signature = self.bias_points.signature if self.bias_points else None
             _publish_stage(stage_ready, "detection_start", scan=coarse_scan, target_class=target_class)
             if map_target is not None:
@@ -337,7 +345,7 @@ class ExperimentService:
             else:
                 selected = self._select_point_target(coarse_scan, target_class, progress, **stage_options)
             if self.bias_points is not None and self.bias_points.signature != signature:
-                raise ValueError("施压点已修改，请重新识别目标并确认计划")
+                raise ValueError("Bias site changed. Detect again and verify the plan.")
             self._point_signature = signature
 
             prepared = PreparedIVBatch(coarse_scan, target_class, (selected,) if selected else ())
@@ -355,7 +363,7 @@ class ExperimentService:
         center = (config.center_x, config.center_y)
         state = self.nanonis_service.read_workpoint()
         if not state["z_feedback"] or state["z_status"] != 2:
-            raise ValueError("九宫格开始前需要反馈为 On，尚未移动 XY 或扫描")
+            raise ValueError("Grid requires feedback On. No move or scan started.")
         center_readback = grid_context.get("center_xy_readback_m")
         if center_readback is None and center == (0.0, 0.0):
             center_readback = grid_context.get("origin_xy_readback_m")
@@ -364,7 +372,7 @@ class ExperimentService:
                 "position_number": grid_context.get("position_number", 1), "snapshot": state})
             fresh = self.nanonis_service.read_workpoint()
             if not fresh["z_feedback"] or fresh["z_status"] != 2:
-                raise ValueError("确认后反馈已离开 On，未移动 XY")
+                raise ValueError("Feedback changed after confirmation. XY not moved.")
             self.state = ExperimentState.MOVING
             xy = self.nanonis_service.move_tip(*center, operator_confirmed=True)
         else:
@@ -372,7 +380,7 @@ class ExperimentService:
         if xy is None or len(xy) != 2 or any(
                 not math.isfinite(value) or abs(value - expected) > 2e-11
                 for value, expected in zip(xy, center)):
-            raise ValueError("九宫格中心 XY 读回不一致，未启动九宫格扫描")
+            raise ValueError("Grid center XY readback mismatch. Scan not started.")
         grid_context["center_xy_readback_m"] = list(xy)
         if center == (0.0, 0.0):
             grid_context["origin_xy_readback_m"] = list(xy)
@@ -395,7 +403,8 @@ class ExperimentService:
                 if placement is None:
                     continue
                 _, box, _ = placement
-                molecule = Molecule(box, prediction.score, "pose", "分子", prediction.score, None)
+                class_name = getattr(prediction, "category", None) or "Molecule"
+                molecule = Molecule(box, prediction.score, "pose", class_name, prediction.score, None)
                 target = MapTarget(scan.id, config, prediction.x, prediction.y,
                                    prediction.angle_deg, prediction.score, box,
                                    obb_corners_px=corners)
@@ -416,8 +425,18 @@ class ExperimentService:
                 candidates.append((target, molecule))
         return candidates
 
-    def map_targets(self, scan: Scan, target_class: str = "分子") -> tuple[MapTarget, ...]:
+    def map_targets(self, scan: Scan, target_class: str = "Molecule") -> tuple[MapTarget, ...]:
         return tuple(target for target, _ in self._map_candidates(scan, target_class))
+
+    def preview_cells(self, scans, category):
+        """Keep valid predictions if an individual archived frame is unreadable."""
+        targets, failures = {}, []
+        for scan in scans:
+            try:
+                targets[scan.id] = self.map_targets(scan, category)
+            except (ValueError, RuntimeError, OSError) as exc:
+                failures.append(f"{scan.id[:8]} · {exc}")
+        return targets, failures
 
     def _detect_map_targets(self, scan, category, stage_ready):
         candidates = self._map_candidates(scan, category)
@@ -461,7 +480,7 @@ class ExperimentService:
             self._check_stop()
             prediction, molecule = candidates[index]
             placed = self._map_placement(scan, prediction, offset_nm)
-            reason = None if placed is not None else "施压偏移点超出本格范围"
+            reason = None if placed is not None else "Bias site outside the cell"
             checked.append(dict(rank=rank, index=index, bbox=asdict(molecule.bbox),
                                 detection_confidence=prediction.score, reason=reason))
             if placed is None:
@@ -474,7 +493,7 @@ class ExperimentService:
                                     map_placement=(point, evidence))
         outcome = "all_rejected" if checked else "no_targets"
         self._save_point_selection(scan, category, checked, outcome)
-        reason = "本格候选均未通过施压点核对" if checked else "本格未识别到目标分子"
+        reason = "No candidate passed the site check" if checked else "No target detected in this cell"
         scan.preparation = {**(scan.preparation or {}), "map_skip_reason": reason}
         self.scan_service.repository.update_preparation(scan)
         _publish_stage(stage_ready, "selection", scan=scan, target_class=category,
@@ -489,13 +508,13 @@ class ExperimentService:
             resolved = self._map_placement(scan, prediction, offset_nm, sign=sign,
                 context={**(source.grid_context or {}), "sample_map_source_scan_id": source.id})
             if resolved is None:
-                reason = "所选端的偏移点超出新前图"
+                reason = "Offset site outside the new pre-scan"
             else:
                 point, arm_box, evidence = resolved
                 box = molecule.bbox
                 if (self.pose_model is None and not
                     (box.x <= point.u <= box.x + box.width and box.y <= point.v <= box.y + box.height)):
-                    reason = "所选端的偏移点超出识别分子框"
+                    reason = "Offset site outside the detected box"
                 else:
                     i = next(i for i, (p, _) in enumerate(candidates) if p is prediction)
                     molecule = replace(molecule, bbox=arm_box)
@@ -535,7 +554,7 @@ class ExperimentService:
                                  "detection_confidence": molecule.detection_confidence,
                                  "reason": str(error)})
                 self._notify(progress, ExperimentStage.WIDE_RECOGNITION,
-                             f"候选 {rank} 点位未通过")
+                             f"Candidate {rank} failed site check")
                 report_selection("checking", rejected)
                 continue
             self._check_stop()
@@ -551,9 +570,9 @@ class ExperimentService:
         self._save_point_selection(scan, target_class, rejected, outcome)
         report_selection(outcome, rejected)
         if rejected:
-            limit_note = "（已达本帧检查上限）" if len(rejected) == self.MAX_POINT_CANDIDATES else ""
+            limit_note = " (frame limit reached)" if len(rejected) == self.MAX_POINT_CANDIDATES else ""
             error = PointLocalizationError(
-                f"{len(rejected)} 个同类候选均未通过点位核对{limit_note}。详情已归档。"
+                f"{len(rejected)} candidates failed the site check{limit_note}. Details saved."
             )
             error.rejected_candidates = tuple(rejected)
             raise error
@@ -590,14 +609,14 @@ class ExperimentService:
         if not isinstance(config, (IVSweepConfig, NativeIVConfig)):
             raise TypeError("config must be IVSweepConfig or NativeIVConfig")
         if not config.stop_on_jump:
-            raise ValueError("自动操纵必须开启电流突变立即停止")
+            raise ValueError("Enable stop on current jump for automated runs")
         if len(prepared.targets) > 1:
-            raise ValueError("每张 7×7 nm 图只允许操纵一次，请重新准备单目标计划")
+            raise ValueError("One attempt per 7 × 7 nm scan. Prepare a single target.")
         self._validate_comparison_model()
         if operator_confirmed is not True:
             raise PermissionError("The I–V batch plan is not confirmed")
         if confirm_operation is None:
-            raise PermissionError("真机队列需要本次运行的操作授权回调")
+            raise PermissionError("Authorize the instrument queue for this run")
         if self.state is not ExperimentState.PREPARED:
             raise RuntimeError("A prepared experiment is required before running the queue")
         if prepared is not self.prepared_iv_batch:
@@ -630,7 +649,7 @@ class ExperimentService:
                 self.iv_sweeps.save(record)
                 self._check_stop()
                 self._check_points()
-                self._notify(progress, ExperimentStage.MOVEMENT, "目标 1/1")
+                self._notify(progress, ExperimentStage.MOVEMENT, "Target 1/1")
                 self.state = ExperimentState.MOVING
                 record = self._move_to_target(before, record, stage_ready)
                 self._check_stop()
@@ -654,7 +673,7 @@ class ExperimentService:
                 self._check_stop()
                 if use_tip_lift:
                     record = self._restore_iv_height(record)
-                self._notify(progress, ExperimentStage.RESCAN, "目标 1/1")
+                self._notify(progress, ExperimentStage.RESCAN, "Target 1/1")
                 self.state = ExperimentState.RESCANNING
                 record, rescan_workpoint = self._record_workpoint(record, "rescan")
                 record = self._review_post_scans(
@@ -666,9 +685,9 @@ class ExperimentService:
                     record_ready(record)
 
                 needs_review = record.needs_review
-                detail = "目标 1/1"
+                detail = "Target 1/1"
                 if needs_review:
-                    detail = "本格已完成，已记入待复核 · " + "；".join(record.review_reasons)
+                    detail = "Cell complete · Queued for review · " + " · ".join(record.review_reasons)
                 self._notify(progress, ExperimentStage.RESULT, detail)
                 if needs_review and not self._position_sequence_running:
                     self.state = ExperimentState.REVIEW_REQUIRED
@@ -718,7 +737,7 @@ class ExperimentService:
             point_placement=placement,
         )
         self.pending = pending
-        self._notify(progress, ExperimentStage.POINT, "目标 1/1")
+        self._notify(progress, ExperimentStage.POINT, "Target 1/1")
         if target_ready is not None:
             target_ready(pending)
 
@@ -814,9 +833,9 @@ class ExperimentService:
             context = (source.grid_context or {}) if source else {}
             key = (context.get("map_acquisition_id"), context.get("tile_id"))
             if not self._is_map_source(source, planned.config) or not all(key):
-                raise ValueError("操作计划包含非本设备实扫的地图格")
+                raise ValueError("Plan contains cells not acquired on this instrument")
             if key in keys or key in consumed or planned.scan_id in consumed_sources:
-                raise ValueError("计划包含重复、已施压或执行状态未确认的格")
+                raise ValueError("Duplicate, previously measured or unverified cell in the plan")
             keys.add(key)
             acquired_ids.add(key[0])
             frame = planned.config
@@ -826,7 +845,7 @@ class ExperimentService:
                               center_x_m=frame.center_x, center_y_m=frame.center_y,
                               size_x_m=frame.size_x, size_y_m=frame.size_y, status="pending"))
         if len(acquired_ids) != 1:
-            raise ValueError("地图队列中的格须来自同一坐标组")
+            raise ValueError("All queued cells must share a coordinate frame")
         return cells
 
     def run_region_experiment(self, region, target_class, config, *, offset_nm, operator_confirmed,
@@ -836,29 +855,29 @@ class ExperimentService:
                               tip_recovery=None, cell_started=None, scan_settings=None):
         """Scan one region, then acquire local fields selected from its molecular assembly."""
         if operator_confirmed is not True:
-            raise PermissionError("请先确认本次区域扫描和 I–V 实验参数")
+            raise PermissionError("Confirm the region and I–V settings first")
         if self._position_sequence_running or self.state not in self.RESTARTABLE_STATES:
-            raise RuntimeError("已有实验正在运行")
+            raise RuntimeError("An experiment is already running")
         self._validate_comparison_model()
         if not isinstance(region, ScanConfig) or min(region.size_x, region.size_y) < GRID_SIDE_M:
-            raise ValueError("实验区域宽高至少为 7 nm")
+            raise ValueError("The experiment area must be at least 7 nm on each axis")
         self.scan_service._validate_analysis_config(region)
-        validate_tip_scan_resolution(region)
         if (region.pixels_x, region.pixels_y) != (MAP_PIXELS, MAP_PIXELS):
-            raise ValueError("区域概览与局部扫描采用 512 × 512 像素")
+            raise ValueError("Overview and local scans require 512 × 512 pixels")
         if not isinstance(target_class, str) or not target_class.strip():
-            raise ValueError("请选择目标类别")
+            raise ValueError("Select a target class")
         if not isinstance(config, NativeIVConfig) or not config.stop_on_jump:
-            raise ValueError("自动实验需要启用突变停止的原生 I–V 参数")
+            raise ValueError("Use native I–V with stop on jump enabled")
         if confirm_operation is None:
-            raise PermissionError("本次区域实验需要操作授权")
-        offset_nm = finite_float(offset_nm, "施压偏移")
+            raise PermissionError("Authorize this region run")
+        offset_nm = finite_float(offset_nm, "Site offset")
         self.scan_settings = scan_settings or ScanSettings(tolerance_px=stability_tolerance_px)
+        validate_tip_scan_resolution(region, self.scan_settings.tip_profile)
         tolerance = self.scan_settings.tolerance_px
         self.scan_settings.validate_timeout(self.nanonis_service.connection.scan_timeout_ms)
         self.validate_tip_lift_plan(workpoints, config)
         if tip_recovery is not None and type(tip_recovery) is not CleanRecipe:
-            raise ValueError("请先确认裸金清针配方")
+            raise ValueError("Confirm the bare gold cleaning recipe")
         batch_id, map_id = uuid4().hex, uuid4().hex
         started_at = datetime.now(timezone.utc).isoformat()
         context = dict(batch_id=batch_id, position_number=1, map_acquisition_id=map_id,
@@ -886,13 +905,13 @@ class ExperimentService:
             self.tip_recovery_service.assert_ready()
             self._prepare_native_iv(config)
             scan_workpoint = self._use_workpoint("scan")
-            self._notify(progress, ExperimentStage.WIDE_SCAN, "区域概览")
+            self._notify(progress, ExperimentStage.WIDE_SCAN, "Region overview")
             overview = self._acquire_scan(region, ScanRole.INITIAL, scan_workpoint,
                 grid_context={**context, "sample_map_kind": "overview"},
                 progress=progress, stage_ready=stage_ready)
             self._check_stop()
-            validate_grid_frame(region, overview.config, label="区域概览")
-            self._notify(progress, ExperimentStage.WIDE_SCAN, "正在从稳定概览中识别分子组装区域")
+            validate_grid_frame(region, overview.config, label="Region overview")
+            self._notify(progress, ExperimentStage.WIDE_SCAN, "Locating assemblies on the stable overview")
             tiles = survey_tiles(overview, centered=True)
             if tip_recovery:
                 self._gold_overview = self.scan_service.covering_overview(region) or overview
@@ -915,7 +934,7 @@ class ExperimentService:
             self._check_stop()
             if not tiles:
                 self._notify(progress, ExperimentStage.RESULT,
-                             "概览已保存 · 未找到组装覆盖充分的 7 × 7 nm 局部格，本轮结束")
+                             "Overview saved · No 7 × 7 nm cell meets coverage criteria. Run ended.")
             self.state = ExperimentState.IDLE
             for index, ((key, frame), cell) in enumerate(zip(tiles, cells, strict=True)):
                 self._last_application_scan = None
@@ -935,7 +954,7 @@ class ExperimentService:
                 scan = prepared.coarse_scan
                 cell.update(scan_id=scan.id, attempt_scan_ids=(scan.preparation or {}).get("frame_ids", [scan.id]))
                 if not prepared.targets:
-                    reason = (scan.preparation or {}).get("map_skip_reason") or "本格未定位到可操纵目标"
+                    reason = (scan.preparation or {}).get("map_skip_reason") or "No eligible target in this cell"
                     cell.update(status="no_targets", error=reason, iv_ids=[])
                     journal(scan)
                     _publish_stage(stage_ready, "map_skip", reason=reason)
@@ -949,12 +968,7 @@ class ExperimentService:
                     live_points_ready=live_points_ready, record_ready=record_ready,
                     confirm_operation=confirm_operation, batch_id=batch_id, target_order_offset=index)
                 records.extend(result.records)
-                cell["iv_ids"] = [record.id for record in result.records]
-                if result.cancelled:
-                    raise ExperimentCancelled("本格已停止")
-                if any(record.status is not IVSweepStatus.COMPLETE for record in result.records):
-                    raise RuntimeError("本格实验未完整结束")
-                cell["status"] = "review_required" if result.review_required else "completed"
+                _finish_cell(cell, result)
                 journal()
                 if result.pause_reason:
                     self.state = ExperimentState.REVIEW_REQUIRED
@@ -983,11 +997,11 @@ class ExperimentService:
                     cell["iv_ids"] = [record.id for record in self.iv_sweeps.list(batch_id)
                                       if record.target_order == cell["cell_number"] - 1]
                 except Exception as record_error:
-                    error.add_note(f"失败操纵的记录编号读取失败：{record_error}")
+                    error.add_note(f"Cannot retrieve the failed run ID · {record_error}")
             try:
                 journal()
             except Exception as archive_error:
-                error.add_note(f"实验结束状态归档失败：{archive_error}")
+                error.add_note(f"Cannot archive the final state · {archive_error}")
             raise
         finally:
             self._position_sequence_running = False
@@ -1002,15 +1016,15 @@ class ExperimentService:
         """Use the same supervised acquisition and spectroscopy path for every selected map tile."""
         targets = tuple(targets)
         if not targets or operator_confirmed is not True:
-            raise ValueError("请先选择地图格并确认本次实验")
+            raise ValueError("Select map cells and confirm the run")
         if self._position_sequence_running or self.state not in self.RESTARTABLE_STATES:
-            raise RuntimeError("已有实验正在运行")
+            raise RuntimeError("An experiment is already running")
         self._validate_comparison_model()
-        offset_nm = finite_float(offset_nm, "施压偏移")
+        offset_nm = finite_float(offset_nm, "Site offset")
         if not isinstance(config, NativeIVConfig) or not config.stop_on_jump:
-            raise ValueError("自动实验需要启用突变停止的原生 I–V 参数")
+            raise ValueError("Use native I–V with stop on jump enabled")
         if confirm_operation is None:
-            raise PermissionError("本次地图队列需要操作授权")
+            raise PermissionError("Authorize this map queue")
         batch_id = uuid4().hex
         started_at = datetime.now(timezone.utc).isoformat()
         cells = self._plan_map_cells(targets)
@@ -1022,10 +1036,10 @@ class ExperimentService:
         self._gold_overview = None
         if tip_recovery:
             if type(tip_recovery) is not CleanRecipe:
-                raise ValueError("请先确认裸金清针配方")
+                raise ValueError("Confirm the bare gold cleaning recipe")
             self._gold_overview = self.scan_service.covering_overview(targets[0].config)
             if self._gold_overview is None or any(self.scan_service.covering_overview(t.config) is None for t in targets):
-                raise ValueError("请在本次连接下重扫覆盖全部作业格的概览")
+                raise ValueError("Acquire an overview covering all cells in this connection")
         self._stop_requested.clear()
         self._position_sequence_running = True
         self._tip_recovery_used = False
@@ -1072,7 +1086,7 @@ class ExperimentService:
                 cell["scan_id"] = prepared.coarse_scan.id
                 if not prepared.targets:
                     info = prepared.coarse_scan.preparation or {}
-                    skip_cell(planned, index, cell, info.get("map_skip_reason") or "新前图未定位到原目标",
+                    skip_cell(planned, index, cell, info.get("map_skip_reason") or "Original target not found in the new pre-scan",
                               info.get("frame_ids", (prepared.coarse_scan.id,)),
                               prepared.coarse_scan.id if info.get("adopted") else None)
                     continue
@@ -1084,12 +1098,7 @@ class ExperimentService:
                     live_points_ready=live_points_ready, record_ready=record_ready,
                     confirm_operation=confirm_operation, batch_id=batch_id, target_order_offset=index)
                 records.extend(result.records)
-                cell["iv_ids"] = [r.id for r in result.records]
-                if result.cancelled:
-                    raise ExperimentCancelled("本格已停止")
-                if any(r.status is not IVSweepStatus.COMPLETE for r in result.records):
-                    raise RuntimeError("本格实验未完整结束")
-                cell["status"] = "review_required" if result.review_required else "completed"
+                _finish_cell(cell, result)
                 journal()
                 if result.pause_reason:
                     self.state = ExperimentState.REVIEW_REQUIRED
@@ -1127,12 +1136,12 @@ class ExperimentService:
         self._check_stop()
         initial = self.nanonis_service.read_workpoint()
         if not initial["z_feedback"] or initial["z_status"] != 2:
-            raise ValueError("分阶段工作点需要 Z 反馈为 On；请先确认稳定工作点，再开始操纵")
+            raise ValueError("Verify a stable setpoint with Z feedback On before manipulation")
         try:
             Workpoint(initial["bias_v"], initial["setpoint_a"])
         except ValueError as error:
-            raise ValueError(f"启动读回工作点无效：{initial['bias_v']:g} V / "
-                             f"{initial['setpoint_a'] * 1e12:g} pA；{error}") from error
+            raise ValueError(f"Invalid initial readback {initial['bias_v']:g} V / "
+                             f"{initial['setpoint_a'] * 1e12:g} pA · {error}") from error
         return workpoints.resolve(initial)
 
     def _use_workpoint(self, phase):
@@ -1155,9 +1164,9 @@ class ExperimentService:
     def _settle_before_iv(self, record, phase, progress):
         self._check_stop()
         self._check_points()
-        label = {"after_move": "施压点到位", "after_workpoint": "I–V 前工作点已设置",
-                 "after_tip_lift": "反馈已关闭，Tip Lift 已应用"}[phase]
-        self._notify(progress, ExperimentStage.MOVEMENT, f"{label} · 等待 3 s")
+        label = {"after_move": "At bias site", "after_workpoint": "Pre-sweep setpoint applied",
+                 "after_tip_lift": "Feedback off · Tip lift applied"}[phase]
+        self._notify(progress, ExperimentStage.MOVEMENT, f"{label} · Waiting {self.IV_PREPARATION_SETTLE_S:g} s")
         waits = list(((record.stage_workpoints or {}).get("iv_preparation") or {}).get("waits", ()))
         wait = {"phase": phase, "requested_s": self.IV_PREPARATION_SETTLE_S,
                 "started_at_utc": datetime.now(timezone.utc).isoformat()}
@@ -1216,7 +1225,7 @@ class ExperimentService:
     def _confirm_iv_height(self, record, progress):
         self._check_stop()
         self._check_points()
-        self._notify(progress, ExperimentStage.MOVEMENT, "等待已结束 · 核对 Tip Lift 后稳定 Z")
+        self._notify(progress, ExperimentStage.MOVEMENT, "Settled · Checking Z after tip lift")
         evidence = record.stage_workpoints["iv_preparation"]["tip_lift"]
         try:
             settled = self.nanonis_service.read_settled_iv_tip_lift(
@@ -1268,17 +1277,17 @@ class ExperimentService:
                 self._check_stop()
                 state = self.nanonis_service.read_workpoint()
                 if not state["z_feedback"] or state["z_status"] != 2:
-                    raise ValueError("扫描前反馈未读回为 On，未启动扫描")
+                    raise ValueError("Feedback On unconfirmed. Scan not started.")
             if workpoint is not None:
                 self._check_stop()
                 readback = self.nanonis_service.read_workpoint()
                 if (not Workpoint(**workpoint["requested"]).matches(readback)
                         or not readback["z_feedback"] or readback["z_status"] != 2):
-                    raise ValueError("确认扫描后工作点已改变，未启动扫描")
+                    raise ValueError("Setpoint changed after confirmation. Scan not started.")
                 workpoint.update(scan_start_readback=readback,
                                  scan_start_readback_at_utc=datetime.now(timezone.utc).isoformat())
-            detail = f"施压前扫描 · 第 {number} 帧" if preparation else f"复扫 · 第 {number} 帧"
-            self._notify(progress, stage, f"恢复后基准扫描 · 第 {number} 帧" if recovery_baseline else detail)
+            detail = f"Pre-scan · Frame {number}" if preparation else f"Rescan · Frame {number}"
+            self._notify(progress, stage, f"New baseline · Frame {number}" if recovery_baseline else detail)
             if stage_ready is not None:
                 frame_previews[number] = {"frame_id": uuid4().hex, "frame_number": number,
                     "direction": payload["scan_direction"], "grid_context": grid_context}
@@ -1306,7 +1315,7 @@ class ExperimentService:
                       **({"grid_context": deepcopy(grid_context)} if grid_context is not None else {})}
             return self.scan_service.acquire_stable(
                 config, settings.tolerance_px, role=role, before_frame=before_frame,
-                frame_duration_s=frame_duration_s, max_frames=settings.max_frames,
+                frame_duration_s=frame_duration_s, max_frames=settings.max_frames, tip_profile=settings.tip_profile,
                 check_tip_problems=role is ScanRole.APPLICATION,
                 streak_reference=reference,
                 on_frame=on_frame, on_preview=on_preview if stage_ready else None,
@@ -1320,17 +1329,17 @@ class ExperimentService:
         stability = scan.stability or {}
         if (stability.get("adopted") is not True or stability.get("state") != "stable"
                 or not stability.get("previous_scan_id")):
-            raise ValueError("施压前图缺少相邻帧稳定证据，未移动针尖")
+            raise ValueError("No stable pair for the pre-scan. Tip not moved.")
         saved = scan.workpoint or {}
         expected = saved.get("scan_start_readback", saved)
         if not expected.get("z_feedback"):
-            raise ValueError("采用帧缺少反馈开启的采集证据，未移动针尖")
+            raise ValueError("Feedback On unverified during acquisition. Tip not moved.")
         target = Workpoint(expected.get("bias_v"), expected.get("setpoint_a"))
         if not target.resolved:
-            raise ValueError("采用帧缺少扫描工作点读回，未移动针尖")
+            raise ValueError("Setpoint readback missing. Tip not moved.")
         parameters = self.nanonis_service.read_scan_parameters()
         if parameters["scanning"]:
-            raise ValueError("Nanonis 正在扫描，未移动针尖")
+            raise ValueError("Nanonis is scanning. Tip not moved.")
         x, y, width, height, angle = parameters["frame"]
         _, _, pixels_x, pixels_y = parameters["buffer"]
         config = scan.config
@@ -1339,35 +1348,34 @@ class ExperimentService:
                 or any(not math.isclose(actual, planned, rel_tol=1e-6, abs_tol=1e-12)
                        for actual, planned in zip((x, y, width, height),
                            (config.center_x, config.center_y, config.size_x, config.size_y), strict=True))):
-            raise ValueError("采用帧的视野或采样设置已改变，未移动针尖")
+            raise ValueError("Scan geometry or sampling changed. Tip not moved.")
         state = self.nanonis_service.read_workpoint()
         if not state["z_feedback"] or state["z_status"] != 2 or not target.matches(state):
-            raise ValueError("采用帧的工作点或反馈状态已改变，未移动针尖")
+            raise ValueError("Setpoint or feedback changed. Tip not moved.")
         return {"readback_at_utc": datetime.now(timezone.utc).isoformat(),
                 "frame": parameters["frame"], "pixels": [pixels_x, pixels_y],
                 "scanning": False, "workpoint": state}
 
     @staticmethod
     def _require_full_frame(config) -> None:
-        validate_tip_scan_resolution(config)
         if (config.pixels_x, config.pixels_y) != (MAP_PIXELS, MAP_PIXELS):
-            raise ValueError("I–V 实验需要 512 × 512 的实扫图，旧图仅供离线查看和标注。")
+            raise ValueError("I–V requires acquired 512 × 512 scans. Older scans remain available for viewing and labeling.")
         if any(not math.isclose(size, GRID_SIDE_M, rel_tol=1e-6, abs_tol=1e-15)
                for size in (config.size_x, config.size_y)):
-            raise ValueError("操纵前扫描与复核扫描固定为 7×7 nm，请更新扫描范围")
+            raise ValueError("Use 7 × 7 nm for both pre-scans and review scans")
 
     def _check_points(self) -> None:
         if self.pose_model is not None and self.bias_points is None:
             return
         if self.bias_points is None or self._point_signature != self.bias_points.signature:
-            raise ValueError("施压点已修改，请重新识别目标并确认计划")
+            raise ValueError("Bias site changed. Detect again and verify the plan.")
 
     def _approve(self, action: str, payload: dict) -> bool:
         self._check_stop()
         if self._confirm_operation is None:
-            raise PermissionError(f"真机 {action} 尚未获得授权")
+            raise PermissionError(f"Instrument action {action} is not authorized")
         if self._confirm_operation(action, payload) is not True:
-            raise ExperimentCancelled(f"本次运行未授权 {action}，已取消")
+            raise ExperimentCancelled(f"{action} not authorized. Run canceled.")
         self._check_stop()
         return True
 
@@ -1416,13 +1424,13 @@ class ExperimentService:
                            and math.isclose(measured, commanded, rel_tol=0,
                                             abs_tol=NanonisService.TIP_XY_READBACK_TOLERANCE_M)
                            for measured, commanded in zip(xy, (record.physical_x, record.physical_y), strict=True))):
-            raise ValueError("谱测前的针尖 XY 读回与本次落点不一致，未启动 I–V")
+            raise ValueError("Tip XY differs from the planned site. Sweep not started.")
         tip_lift = ((record.stage_workpoints or {}).get("iv_preparation") or {}).get("tip_lift")
         use_tip_lift = self._phase_workpoints is not None and self._phase_workpoints.tip_lift_m is not None
         if use_tip_lift:
             settled = (tip_lift or {}).get("settled")
             if not settled:
-                raise ValueError("Tip Lift 等待后尚未确认稳定 Z，未启动操纵")
+                raise ValueError("Z stability after tip lift is unverified. Run not started.")
             state = snapshot["device"]
             reference_z = settled["readback"]["z_m"]
             tolerance = NanonisService.IV_FROZEN_Z_TOLERANCE_M
@@ -1432,24 +1440,24 @@ class ExperimentService:
                 "tip_lift_readback_m": state["tip_lift_m"],
                 "z_feedback": state.get("z_feedback"), "z_status": state.get("z_status")})
             if state.get("z_status") != 1 or state.get("z_feedback") is not False:
-                raise ValueError("I–V 前反馈未保持 Off，未启动操纵")
+                raise ValueError("Feedback did not stay Off. Run not started.")
             if not math.isclose(state["tip_lift_m"], self._phase_workpoints.tip_lift_m, rel_tol=1e-6, abs_tol=1e-15):
-                raise ValueError("I–V 前 Tip Lift 设置读回已改变，未启动操纵")
+                raise ValueError("Tip lift readback changed. Run not started.")
             if not math.isclose(state["z_m"], reference_z, rel_tol=0, abs_tol=tolerance):
-                raise ValueError(f"I–V 前冻结 Z 变化 {(state['z_m'] - reference_z) * 1e12:+.3f} pm"
-                                 f"（允许 {tolerance * 1e12:g} pm），未启动操纵")
+                raise ValueError(f"Z shifted {(state['z_m'] - reference_z) * 1e12:+.3f} pm before the sweep"
+                                 f" (limit {tolerance * 1e12:g} pm). Run not started.")
             snapshot["frozen_z_reference_m"] = reference_z
         if self._phase_workpoints is not None and (
                 not self._phase_workpoints.manipulation.matches(snapshot["device"])
                 or snapshot["device"]["z_feedback"] is not (not use_tip_lift)):
-            raise ValueError("操纵工作点与谱测快照不一致，未启动 I–V")
+            raise ValueError("Manipulation setpoint differs from the spectroscopy snapshot. Sweep not started.")
         self._approve("native_start", {"snapshot": snapshot, "config": config})
         self._check_points()
         # Persist an unresolved execution checkpoint before calling Start.
         # A process exit during acquisition must not look like "never started".
         record = replace(record, iv_status=IVSweepStatus.RUNNING, start_attempted=None)
         self.iv_sweeps.save(record)
-        self._notify(progress, ExperimentStage.IV_SWEEP, "原生 I–V 采集中")
+        self._notify(progress, ExperimentStage.IV_SWEEP, "Acquiring native I–V")
         with _live_iv_stream(record, live_points_ready) as publish_point:
             result = IVSweepService(self.nanonis_service).run(
                 config, operator_confirmed=True, operator_settings_reviewed=True,
@@ -1485,9 +1493,13 @@ class ExperimentService:
         if point_ready is not None:
             point_ready(record)
         if result.cancelled and not target_finished:
-            raise ExperimentCancelled(result.error or "I–V 未启动，队列已取消")
+            message = "Sweep not started. Queue canceled."
+            if result.started:
+                message = ("I–V stopped by the operator." if result.stop_reason == "operator_cancel"
+                           else "Native sweep ended early. Queue stopped.")
+            raise ExperimentCancelled(result.error or message)
         if not target_finished:
-            raise RuntimeError(result.error or "I–V 失败，请核查设备状态")
+            raise RuntimeError(result.error or "I–V failed. Check the instrument.")
         return record
 
     def _review_post_scans(self, before, target_bbox, record, workpoint, progress,
@@ -1500,7 +1512,7 @@ class ExperimentService:
             workpoint = {"phase": "rescan", "requested": asdict(requested),
                          "before": readback, "after": readback}
         self._notify(progress, ExperimentStage.RESCAN,
-                     f"I–V 已结束 · 等待 {self.POST_IV_SETTLE_S:g} s 后开始复扫")
+                     f"Sweep complete · Rescanning in {self.POST_IV_SETTLE_S:g} s")
         wait_started = datetime.now(timezone.utc).isoformat()
         interrupted = self._stop_requested.wait(self.POST_IV_SETTLE_S)
         record = replace(record, stage_workpoints={**(record.stage_workpoints or {}),
@@ -1538,10 +1550,10 @@ class ExperimentService:
             recover = bool(problem and self._can_recover_tip())
             exhausted = retry and not problem and number == self.scan_settings.max_frames
             if frame_quality:
-                reason = f"{frame_quality['reason']}，本帧不用于变化判断"
+                reason = f"{frame_quality['reason']} · Frame excluded from comparison"
                 quality = {**quality, "retry_post_scan": not problem and not exhausted}
                 if recover:
-                    reason = f"{TIP_PROBLEM_LABELS[problem]}，清针后重新建立基准，本次结果待复核"
+                    reason = f"{TIP_PROBLEM_LABELS[problem]} · Acquire a new baseline after cleaning. Review this result."
                     quality["tip_recovery_required"] = True
                 elif problem:
                     reason = quality["pause_reason"] = self._pause_reason(problem)
@@ -1550,7 +1562,7 @@ class ExperimentService:
                     target_reason=reason, outside_reason=reason, change_regions=(), scan_quality=quality)
             if exhausted:
                 comparison = replace(comparison,
-                    reason=f"{comparison.reason}，复扫已达 {number} 帧，待人工复核",
+                    reason=f"{comparison.reason} · Rescan limit of {number} reached. Review required.",
                     scan_quality={**quality, "retry_post_scan": False, "post_scan_limit_reached": True})
             finished = not retry or exhausted or (problem is not None and not recover)
             attempt = {**record.post_scan_attempts[-1], "reason": comparison.reason,
@@ -1580,8 +1592,8 @@ class ExperimentService:
         return record
 
     def _pause_reason(self, problem: str) -> str:
-        reason = "本轮已清针一次" if self._tip_recovery_used else "自动清针未开启"
-        return f"{TIP_PROBLEM_LABELS[problem]}，{reason}"
+        reason = "Already cleaned once this cycle" if self._tip_recovery_used else "Automatic cleaning off"
+        return f"{TIP_PROBLEM_LABELS[problem]} · {reason}"
 
     def _can_recover_tip(self) -> bool:
         return self._tip_recovery_plan is not None and not self._tip_recovery_used
@@ -1589,12 +1601,12 @@ class ExperimentService:
     def _recover_tip(self, pair, progress, **trigger) -> dict:
         self._check_stop()
         if not self._can_recover_tip():
-            raise RuntimeError("本轮未配置裸金清针或已清针一次")
+            raise RuntimeError("Bare gold cleaning disabled or already used this cycle")
         problem = pair[-1].stability["tip_problem"]
         self._tip_recovery_used = True
         self.pending = self.prepared_iv_batch = None
         self.state = ExperimentState.RESCANNING
-        self._notify(progress, ExperimentStage.RESCAN, f"{TIP_PROBLEM_LABELS[problem]} · 核对裸金点")
+        self._notify(progress, ExperimentStage.RESCAN, f"{TIP_PROBLEM_LABELS[problem]} · Checking bare gold site")
         try:
             return self.tip_recovery_service.recover(
                 self._tip_recovery_plan, pair, self._gold_overview, protected=self._protected_fields,

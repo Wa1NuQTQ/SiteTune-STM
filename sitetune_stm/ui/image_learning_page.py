@@ -11,7 +11,8 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPu
 from sitetune_stm.config import AppConfig
 from sitetune_stm.domain.model import ModelState
 from sitetune_stm.services.image_learning_workspace import ImageLearningWorkspace
-from sitetune_stm.services.model_package import DETECTOR_CHECKPOINT
+from sitetune_stm.data.molecule_rectangles import OBB_CHECKPOINT
+from sitetune_stm.services.model_package import DETECTOR_CHECKPOINT, has_dino_backbone
 from sitetune_stm.ui.pages.annotation import AnnotationPage
 from sitetune_stm.ui.background import has_background_calls, run_in_thread
 
@@ -40,27 +41,27 @@ class ImageLearningPage(QWidget):
         toolbar = QHBoxLayout(toolbar_widget)
         toolbar.setContentsMargins(8, 4, 8, 4)
         toolbar.setSpacing(6)
-        self.workspace_button = QPushButton("工作区…")
-        self.workspace_button.setToolTip("打开独立图像工作区；与正式实验数据分开保存")
+        self.workspace_button = QPushButton("Workspace…")
+        self.workspace_button.setToolTip("Open an image workspace separate from live experiments")
         self.workspace_button.clicked.connect(self._choose_workspace)
         toolbar.addWidget(self.workspace_button)
-        self.import_button = QPushButton("导入图片")
+        self.import_button = QPushButton("Import images")
         self.import_button.clicked.connect(self._choose_images)
         toolbar.addWidget(self.import_button)
-        self.folder_button = QPushButton("导入文件夹")
-        self.folder_button.setToolTip("读取文件夹顶层的图片，按文件名排序")
+        self.folder_button = QPushButton("Import folder")
+        self.folder_button.setToolTip("Import files from this folder in name order")
         self.folder_button.clicked.connect(self._choose_image_folder)
         toolbar.addWidget(self.folder_button)
-        self.model_button = QPushButton("加载模型")
+        self.model_button = QPushButton("Load model")
         self.model_button.clicked.connect(self._choose_model)
         toolbar.addWidget(self.model_button)
-        self.workspace_label = QLabel("未打开工作区")
+        self.workspace_label = QLabel("No workspace open")
         self.workspace_label.setTextFormat(Qt.TextFormat.PlainText)
         toolbar.addWidget(self.workspace_label, 1)
         root.addWidget(toolbar_widget)
         self.editor = AnnotationPage(region_workflow=True)
         self.editor.layout().setContentsMargins(0, 0, 0, 0)
-        self.editor.sidebar_tabs.addTab(self.editor.evaluation_widget, "推理")
+        self.editor.sidebar_tabs.addTab(self.editor.evaluation_widget, "Detect")
         self.editor.sidebar_tabs.currentChanged.connect(self._stage_changed)
         root.addWidget(self.editor, 1)
         self.editor.training_requested.connect(self._start_training)
@@ -92,33 +93,35 @@ class ImageLearningPage(QWidget):
             return
         workspace = ImageLearningWorkspace(path, self.project_root, self.config)
         self.workspace = workspace
+        training = workspace.training
+        self.editor.training_available = training.yolo_checkpoint.is_file() and has_dino_backbone(training.dino_model_dir)
         self._explicit_model = False
         self._restored_training_id = None
         self.editor.clear_training_monitor()
         self.editor.clear_session(workspace.annotations)
-        self.editor.set_evaluation_model(None)
+        self.editor.set_evaluation_checkpoint(None)
         self._reload_images()
         self._restore_model_selection()
         name = workspace.path.name
-        self.workspace_label.setText(f"工作区：{name[:25] + '…' if len(name) > 28 else name}")
+        self.workspace_label.setText(f"Workspace · {name[:25] + '…' if len(name) > 28 else name}")
         self.workspace_label.setToolTip(str(workspace.path))
         self._refresh_status()
 
     def _choose_workspace(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择独立图像工作区")
+        path = QFileDialog.getExistingDirectory(self, "Select an offline workspace")
         if path:
             try:
                 self.open_workspace(Path(path))
             except Exception as error:
-                QMessageBox.warning(self, "打开工作区失败", str(error))
+                QMessageBox.warning(self, "Cannot open workspace", str(error))
 
     def _choose_images(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "读取测试图片", "", "图像 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.npy)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open images", "", "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.npy)")
         if paths:
             self.import_images([Path(path) for path in paths])
 
     def _choose_image_folder(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
+        path = QFileDialog.getExistingDirectory(self, "Select image folder")
         if path:
             self.import_folder(Path(path))
 
@@ -130,10 +133,10 @@ class ImageLearningPage(QWidget):
                 key=lambda item: item.name.casefold(),
             )
         except OSError as error:
-            QMessageBox.warning(self, "读取文件夹失败", str(error))
+            QMessageBox.warning(self, "Cannot open folder", str(error))
             return
         if not files:
-            QMessageBox.information(self, "读取图片文件夹", "文件夹顶层没有支持的图片。")
+            QMessageBox.information(self, "Import image folder", "No supported images in this folder.")
             return
         self.import_images(files)
 
@@ -150,7 +153,7 @@ class ImageLearningPage(QWidget):
         self._reload_images(selected)
         self._refresh_status()
         if errors:
-            QMessageBox.warning(self, "部分图片未导入", "\n".join(errors))
+            QMessageBox.warning(self, "Some images were skipped", "\n".join(errors))
 
     def _reload_images(self, selected_id=None) -> None:
         self.editor.set_scans(self.workspace.scans.list(), self.workspace.annotations, selected_id)
@@ -160,20 +163,20 @@ class ImageLearningPage(QWidget):
             selector.setItemText(index, names.get(selector.itemData(index), selector.itemText(index)))
 
     def _choose_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择 YOLO 检测模型", "", "YOLO 权重 (*.pt)")
+        path, _ = QFileDialog.getOpenFileName(self, "Select a YOLO detector", "", "YOLO weights (*.pt)")
         if path:
             try:
                 self.select_inference_model(Path(path))
                 self.editor.sidebar_tabs.setCurrentIndex(2)
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "选择推理模型失败", str(error))
+                QMessageBox.warning(self, "Cannot select detector", str(error))
 
     def select_inference_model(self, checkpoint: Path, *, persist: bool = True) -> None:
         if self.workspace is None or self._training or self._evaluating or self._external_busy or self._recovered_training:
             return
         checkpoint = Path(checkpoint).resolve()
         if not checkpoint.is_file():
-            raise ValueError(f"找不到推理权重：{checkpoint}")
+            raise ValueError(f"Weights not found at {checkpoint}")
         if persist:
             stored = str(checkpoint.relative_to(self.workspace.path)) if checkpoint.is_relative_to(self.workspace.path) else str(checkpoint)
             preference = self.workspace.path / "inference_model.json"
@@ -191,14 +194,14 @@ class ImageLearningPage(QWidget):
         try:
             payload = json.loads(preference.read_text(encoding="utf-8"))
             if not isinstance(payload, dict) or not isinstance(payload.get("checkpoint"), str):
-                raise ValueError("推理模型选择记录格式不正确")
+                raise ValueError("Invalid model selection file")
             self.select_inference_model(self.workspace.path / payload["checkpoint"], persist=False)
         except (OSError, ValueError):
             logging.getLogger(__name__).exception("Could not restore inference model: %s", preference)
 
     def _update_model_button(self) -> None:
         checkpoint = self.editor._evaluation_checkpoint
-        title = "加载模型"
+        title = "Load model"
         if checkpoint is not None:
             title = checkpoint.stem
             arguments = checkpoint.parent / "run" / "args.yaml"
@@ -210,9 +213,9 @@ class ImageLearningPage(QWidget):
                         title = "YOLO" + match.group(1)[4:].lower()
                 except OSError:
                     logging.getLogger(__name__).exception("Could not read model name: %s", arguments)
-            title = f"检测模型：{title}" if len(title) <= 20 else "已加载检测模型"
+            title = f"Detector · {title}" if len(title) <= 20 else "Detector loaded"
         self.model_button.setText(title)
-        self.model_button.setToolTip(str(checkpoint) if checkpoint else "选择已训练的 YOLO 权重")
+        self.model_button.setToolTip(str(checkpoint) if checkpoint else "Select trained YOLO weights")
 
     def _refresh_status(self, *_args) -> None:
         if self.workspace is None:
@@ -223,6 +226,7 @@ class ImageLearningPage(QWidget):
         displayed_state = "training" if self._training or self._recovered_training else status.state.value
         self.editor.set_model_status(self.workspace.annotations.summary(), displayed_state)
         latest = status.latest_attempt
+        self.editor.sidebar_tabs.setTabVisible(1, self.editor.training_available or latest is not None)
         if (not self._training and latest is not None and latest.package_path is not None
                 and latest.state in {ModelState.READY, ModelState.FAILED}
                 and latest.id != self._restored_training_id):
@@ -237,9 +241,11 @@ class ImageLearningPage(QWidget):
                 self.editor.sidebar_tabs.setCurrentIndex(current_tab)
             except OSError:
                 logging.getLogger(__name__).exception("Could not restore training history: %s", latest.package_path)
-        model = self.workspace.training.evaluation_model()
-        if model is not None and not self._explicit_model:
-            self.editor.set_evaluation_model(model.package_path)
+        if not self._explicit_model:
+            model = self.workspace.training.evaluation_model()
+            checkpoint = (model.package_path / DETECTOR_CHECKPOINT if model
+                          else self.project_root / "assets" / OBB_CHECKPOINT)
+            self.editor.set_evaluation_checkpoint(checkpoint if checkpoint.is_file() else None)
         self._update_model_button()
         self._update_controls()
         self._emit_busy()
@@ -267,14 +273,14 @@ class ImageLearningPage(QWidget):
                 logging.getLogger(__name__).exception("Could not remember completed inference model: %s", record.package_path)
         self.editor.finish_training_monitor(success)
         if not success:
-            QMessageBox.warning(self, "测试训练失败", f"请查看日志：{record.package_path / 'training.log'}")
+            QMessageBox.warning(self, "Offline training failed", f"See the log at {record.package_path / 'training.log'}")
 
     def _training_failed(self, error) -> None:
         self._training = False
         self._emit_busy()
         self.editor.finish_training_monitor(False)
         self._refresh_status()
-        QMessageBox.warning(self, "测试训练失败", str(error))
+        QMessageBox.warning(self, "Offline training failed", str(error))
 
     def _evaluation_busy(self, busy: bool) -> None:
         self._evaluating = busy
@@ -303,7 +309,7 @@ class ImageLearningPage(QWidget):
 
     def closeEvent(self, event) -> None:
         if has_background_calls(self):
-            QMessageBox.warning(self, "图像测试", "训练或推理尚未结束，请等待完成后关闭。")
+            QMessageBox.warning(self, "Image workspace", "Wait for training or detection to finish before closing.")
             event.ignore()
         else:
             event.accept()

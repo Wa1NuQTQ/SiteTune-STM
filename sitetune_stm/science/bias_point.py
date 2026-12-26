@@ -47,10 +47,10 @@ def validate_point_image(image: np.ndarray, bbox: BoundingBox) -> np.ndarray:
     raw = np.asarray(image)
     if (raw.ndim != 2 or not raw.size or not np.isrealobj(raw)
             or not np.issubdtype(raw.dtype, np.number) or not np.isfinite(raw).all()):
-        raise ValueError("点位定位需要二维有限灰度图")
+        raise ValueError("Site prediction requires a finite 2D grayscale image")
     if (bbox.x < 0 or bbox.y < 0 or bbox.x+bbox.width > raw.shape[1]
             or bbox.y+bbox.height > raw.shape[0] or min(bbox.width, bbox.height) < 3):
-        raise PointLocalizationError("点位目标框过小或超出图像")
+        raise PointLocalizationError("Target box too small or outside the image")
     return raw
 
 
@@ -63,13 +63,13 @@ def validate_point_contrast(rgb: np.ndarray, bbox: BoundingBox) -> None:
     x0, y0 = max(0, int(bbox.x)), max(0, int(bbox.y))
     target = rgb[y0:math.ceil(bbox.y+bbox.height), x0:math.ceil(bbox.x+bbox.width)]
     if not target.size or float(target.std()) < 1:
-        raise PointLocalizationError("目标图像缺少对比度，未生成施压点")
+        raise PointLocalizationError("Insufficient target contrast for site detection")
 
 
 def point_crop(bbox: BoundingBox, scale: float = 1., dx: float = 0., dy: float = 0.) -> PointCrop:
     scale = finite_float(scale, "Point crop scale")
     if not .5 <= scale <= 2:
-        raise ValueError("点位裁片缩放超出范围")
+        raise ValueError("Invalid crop scale")
     side = max(4, math.ceil(max(bbox.width, bbox.height)*POINT_CONTEXT_RATIO*scale))
     return PointCrop(math.floor(bbox.x+bbox.width/2+dx*bbox.width-side/2),
                      math.floor(bbox.y+bbox.height/2+dy*bbox.height-side/2), side)
@@ -108,7 +108,7 @@ def decode_point_heatmap(heatmap: np.ndarray, crop: PointCrop, *,
     scores = np.asarray(heatmap, dtype=np.float32)
     if (scores.shape != (POINT_HEATMAP_SIZE,POINT_HEATMAP_SIZE)
             or not np.isfinite(scores).all() or scores.min() < 0 or scores.max() > 1):
-        raise ValueError("点位模型返回无效热图")
+        raise ValueError("Invalid site heatmap")
     v, u = np.unravel_index(int(scores.argmax()), scores.shape)
     peak = float(scores[v,u])
     yy, xx = np.indices(scores.shape)
@@ -116,14 +116,14 @@ def decode_point_heatmap(heatmap: np.ndarray, crop: PointCrop, *,
     second = float(scores[outside].max()) if outside.any() else 0.
     # These are image-quality gates, not calibrated physical accuracy bounds.
     if check_quality and peak < .35:
-        raise PointLocalizationError(f"施压点预测置信度不足（热图峰值 {peak:.4f} < 0.35），请补充或修正点标注")
+        raise PointLocalizationError(f"Low site confidence (peak {peak:.4f} < 0.35). Add or correct site labels.")
     if check_quality and second > peak*.85:
-        raise PointLocalizationError("施压点热图存在多个相近峰值，请核对目标朝向和点标注")
+        raise PointLocalizationError("Multiple similar peaks. Check orientation and site labels.")
     x0,x1,y0,y1 = max(0,u-2),min(scores.shape[1],u+3),max(0,v-2),min(scores.shape[0],v+3)
     weights = np.maximum(scores[y0:y1,x0:x1]-float(np.median(scores)),0)
     if weights.sum() <= 0:
         if check_quality:
-            raise PointLocalizationError("点位热图没有有效峰值")
+            raise PointLocalizationError("No valid site peak")
         return crop.decode(float(u),float(v)), {"peak":peak,"second_peak_ratio":1.}
     local_y,local_x = np.indices(weights.shape)
     pu = x0+float((weights*local_x).sum()/weights.sum())
@@ -135,9 +135,9 @@ def decode_point_views(heatmaps: Sequence[np.ndarray], crops: Sequence[PointCrop
                        shape: tuple[int, int], *, consensus: bool = False) -> tuple[PixelPoint, dict]:
     """Apply the same per-crop and consensus checks in training evaluation and operation."""
     if len(heatmaps) != len(POINT_INFERENCE_SCALES):
-        raise ValueError("点位模型返回的裁片数量不正确")
+        raise ValueError("Unexpected number of crops returned")
     if len(crops) != len(heatmaps):
-        raise ValueError("点位模型返回的裁片数量不正确")
+        raise ValueError("Unexpected number of crops returned")
     if consensus:
         return _decode_consensus_views(heatmaps, crops, bbox, shape)
     decoded = [decode_point_heatmap(scores, crop) for scores, crop in zip(heatmaps, crops, strict=True)]
@@ -145,7 +145,7 @@ def decode_point_views(heatmaps: Sequence[np.ndarray], crops: Sequence[PointCrop
     center = np.median(coordinates, axis=0)
     spread = float(np.linalg.norm(coordinates-center, axis=1).max())
     if spread > max(2., min(bbox.width, bbox.height)*.08):
-        raise PointLocalizationError("改变裁片范围后点位不稳定，请补充该类点标注")
+        raise PointLocalizationError("Unstable site across crops. Add examples for this class.")
     point = PixelPoint(float(center[0]), float(center[1]))
     validate_predicted_point(point, bbox, shape)
     return point, {"crop_jitter_spread_px": spread, **decoded[0][1]}
@@ -166,13 +166,13 @@ def _decode_consensus_views(heatmaps, crops, bbox, shape):
         else:
             decoded.append((index, point, quality))
     if len(decoded) < 2:
-        raise PointLocalizationError("施压点缺少两个可靠裁片的共同支持；" +
-                                     "；".join(item["reason"] for item in rejected))
+        raise PointLocalizationError("Fewer than two reliable crops agree. " +
+                                     " · ".join(item["reason"] for item in rejected))
     coordinates = np.array([[point.u, point.v] for _, point, _ in decoded])
     center = np.median(coordinates, axis=0)
     spread = float(np.linalg.norm(coordinates-center, axis=1).max())
     if spread > max(2., min(bbox.width, bbox.height)*.08):
-        raise PointLocalizationError("可靠裁片预测的施压点不一致，请核对目标朝向和点标注")
+        raise PointLocalizationError("Site predictions disagree. Check orientation and labels.")
     point = PixelPoint(float(center[0]), float(center[1]))
     validate_predicted_point(point, bbox, shape)
     return point, {"crop_jitter_spread_px": spread, "supporting_views": len(decoded),
@@ -186,4 +186,4 @@ def validate_predicted_point(point: PixelPoint, bbox: BoundingBox, shape: tuple[
     if not (0 <= point.u <= shape[1]-1 and 0 <= point.v <= shape[0]-1
             and bbox.x <= point.u <= bbox.x+bbox.width
             and bbox.y <= point.v <= bbox.y+bbox.height):
-        raise PointLocalizationError("预测施压点超出当前分子框或图像，请核对目标并补充标注")
+        raise PointLocalizationError("Predicted site outside the box or image. Check the target and add labels.")

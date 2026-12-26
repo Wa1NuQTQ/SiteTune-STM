@@ -18,14 +18,14 @@ class IVParameters(QGroupBox):
     changed = Signal()
 
     def __init__(self, *, device_test: bool = False) -> None:
-        super().__init__("I–V 参数")
+        super().__init__("I–V sweep")
         self._prefix = "test" if device_test else "manipulation"
         self._fields: dict[str, tuple[QDoubleSpinBox, QComboBox]] = {}
         form = QFormLayout(self)
         defaults = NativeIVConfig()
 
         voltage_limit = 10 if device_test else 100
-        for name, label in (("v_min", "起始电压"), ("v_max", "结束电压")):
+        for name, label in (("v_min", "Start voltage"), ("v_max", "End voltage")):
             field = CompactDoubleSpinBox()
             field.setDecimals(8)
             field.setRange(-voltage_limit, voltage_limit)
@@ -39,15 +39,15 @@ class IVParameters(QGroupBox):
         self._points.valueChanged.connect(self.changed)
         if device_test:
             self._points.setSizePolicy(QSizePolicy.Policy.Ignored, self._points.sizePolicy().verticalPolicy())
-        form.addRow("点数", self._points)
+        form.addRow("Samples", self._points)
 
         for name, label, native_label in (
-            ("z_averaging_time", "Z 平均时间", "Z Averaging"),
-            ("initial_settling_time", "起始等待", "Initial Settling"),
-            ("settling_time", "逐点等待", "Settling"),
-            ("integration_time", "积分时间", "Integration"),
-            ("end_settling_time", "结束等待", "End Settling"),
-            ("z_control_time", "Z 控制时间", "Z Control"),
+            ("z_averaging_time", "Z averaging", "Z Averaging"),
+            ("initial_settling_time", "Initial delay", "Initial Settling"),
+            ("settling_time", "Step delay", "Settling"),
+            ("integration_time", "Integration", "Integration"),
+            ("end_settling_time", "End delay", "End Settling"),
+            ("z_control_time", "Z control time", "Z Control"),
         ):
             field = CompactDoubleSpinBox()
             field.setDecimals(3)
@@ -62,26 +62,26 @@ class IVParameters(QGroupBox):
             offset.setRange(-1_000_000, 1_000_000)
             offset.setValue(defaults.z_offset_m * 1e9)
             offset.setToolTip("Nanonis · Z Offset")
-            self._add_unit_row(form, "z_offset_m", "Z 偏移", offset, (("nm", 1e9), ("pm", 1e12)), "nm")
+            self._add_unit_row(form, "z_offset_m", "Z offset", offset, (("nm", 1e9), ("pm", 1e12)), "nm")
 
         self._jump_threshold = CompactDoubleSpinBox()
         self._jump_threshold.setObjectName(f"{self._prefix}_iv_jump_threshold_percent")
-        self._jump_threshold.setAccessibleName("停止变化阈值")
+        self._jump_threshold.setAccessibleName("Jump threshold")
         self._jump_threshold.setDecimals(3)
         self._jump_threshold.setRange(0, 100)
         self._jump_threshold.setSingleStep(1)
         self._jump_threshold.setSuffix(" %")
         self._jump_threshold.setValue(defaults.jump_min_start_relative * 100)
         self._jump_threshold.setToolTip(
-            "相对本轮起始电流 |I₀| 的变化幅度；上升或下降均检查。"
-            "同时保留噪声和趋势判据，0 也不关闭这些判据。")
+            "Rise or drop relative to the starting current magnitude |I₀|. "
+            "Noise and trend checks remain active at zero.")
         self._jump_threshold.valueChanged.connect(self.changed)
-        form.addRow("停止变化阈值", self._jump_threshold)
+        form.addRow("Jump threshold", self._jump_threshold)
 
         self._stop_on_jump: QCheckBox | None = None
-        jump_help = "按设定的起始电流幅度阈值以及近期趋势和噪声判断电流上升或下降，触发后请求停止。"
+        jump_help = "Request Stop for a current jump that passes the baseline, trend and noise checks."
         if device_test:
-            self._stop_on_jump = QCheckBox("电流突变时停止")
+            self._stop_on_jump = QCheckBox("Stop on current jump")
             self._stop_on_jump.setObjectName("test_iv_stop_on_jump")
             self._stop_on_jump.setChecked(True)
             self._stop_on_jump.setToolTip(jump_help)

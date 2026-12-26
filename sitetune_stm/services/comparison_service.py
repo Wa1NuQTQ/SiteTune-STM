@@ -7,7 +7,6 @@ from typing import Protocol
 import cv2
 import numpy as np
 
-from sitetune_stm.ai.double_tip import DOUBLE_TIP_METHOD, bundled_double_tip, is_double_tip_field
 from sitetune_stm.ai.preprocessing import has_image_contrast
 from sitetune_stm.services.model_package import supports_dbpe_comparison
 from sitetune_stm.domain.annotation import BoundingBox
@@ -18,23 +17,19 @@ from sitetune_stm.domain.values import finite_float
 from sitetune_stm.domain.workpoint import compare_imaging_workpoints
 from sitetune_stm.science.coordinates import crop_bbox, bbox_pixel_bounds
 from sitetune_stm.science.change_regions import (
-    MIN_OUTSIDE_QUADRANT_COVERAGE as MIN_OUTSIDE_QUADRANT_COVERAGE,
-    MIN_OUTSIDE_RECHECK_COVERAGE as MIN_OUTSIDE_RECHECK_COVERAGE,
     _artifact_regions, _change_components, _corroborated_regions, _recheck_outside_coverage,
     _scanline_residual, _site_attribution, _target_region_boxes,
 )
 from sitetune_stm.science.leveling import subtract_plane
 from sitetune_stm.science import molecule_change
-from sitetune_stm.science.registration import (
-    RegistrationRejected, align_frames, register_background as register_background,
-)
+from sitetune_stm.science.registration import RegistrationRejected, align_frames, scan_band_disagreement, transform_box
 from sitetune_stm.science.image_change import (
     ARM_COMPARISON_METHOD, COMPARISON_METHOD, DIFFERENCE_THRESHOLD, STRUCTURE_THRESHOLD,
-    background_tone_check, scan_band_disagreement, site_contrast_change, structural_difference, transform_box,
+    background_tone_check, site_contrast_change, structural_difference,
 )
 from sitetune_stm.science.scan_stability import SEVERE_SCANLINE_FRACTION, scanline_artifact_mask
 from sitetune_stm.science.target_appearance import review_target_appearance, target_shape_agreement
-from sitetune_stm.services.scan_service import inspect_frame_quality
+from sitetune_stm.services.frame_quality import review_frame_quality
 
 
 MIN_TARGET_COVERAGE = .70
@@ -73,7 +68,7 @@ class ComparisonService:
         self.classifier = classifier
         self.molecule_model = molecule_model
         self.molecule_model_source = molecule_model_source
-        self.molecular_field_nm = finite_float(molecular_field_nm, "分子比较视野")
+        self.molecular_field_nm = finite_float(molecular_field_nm, "Comparison field")
         self.require_molecule_masks = require_molecule_masks
         self.target_match_distance = finite_float(target_match_distance, "target_match_distance")
         self.unchanged_similarity_threshold = finite_float(unchanged_similarity_threshold, "unchanged_similarity_threshold")
@@ -119,24 +114,24 @@ class ComparisonService:
         epochs = tuple((scan.workpoint or {}).get("tip_epoch") or "" for scan in (before, after))
         if epochs[0] != epochs[1]:
             evidence.setdefault("scan_quality", {}).update(reason_code="tip_intervention", retry_post_scan=False)
-            return _uncertain(evidence, "前后图之间进行了针尖处理，须人工复核并重新建立基准")
+            return _uncertain(evidence, "Tip treatment between scans. Review and acquire a new baseline.")
         workpoint_reason = _imaging_workpoint_issue(before.workpoint, after.workpoint, conditions)
         if workpoint_reason:
             return _uncertain(evidence, workpoint_reason)
         if reference.ndim != 2 or moving.ndim != 2 or min(*reference.shape, *moving.shape) < 32:
-            return _uncertain(evidence, "图像不是二维或尺寸过小")
+            return _uncertain(evidence, "Image too small or not two-dimensional")
         if reference.shape != moving.shape:
-            return _uncertain(evidence, f"前后图像素尺寸不同（{reference.shape[1]}×{reference.shape[0]} 与 "
-                             f"{moving.shape[1]}×{moving.shape[0]}），无法确认共同视野")
+            return _uncertain(evidence, f"Different dimensions ({reference.shape[1]} × {reference.shape[0]} vs. "
+                             f"{moving.shape[1]} × {moving.shape[0]}). Overlap unverified.")
         if not np.isfinite(reference).all():
-            return _uncertain(evidence, "前图含无效像素")
+            return _uncertain(evidence, "Invalid pixels in the before scan")
         if not np.isfinite(moving).all():
-            return _uncertain(evidence, "后图含无效像素", retry_post=True if molecular else None)
+            return _uncertain(evidence, "Invalid pixels in the after scan", retry_post=True if molecular else None)
         if not molecular and target is None:
-            return _uncertain(evidence, "缺少目标框")
+            return _uncertain(evidence, "No target box")
         if not molecular and (target.x < 0 or target.y < 0 or target.x + target.width > reference.shape[1]
                               or target.y + target.height > reference.shape[0]):
-            return _uncertain(evidence, "目标框超出图像")
+            return _uncertain(evidence, "Target box outside image")
         frames = _prepare_frames(before, after, reference, moving, channel, valid_masks, evidence)
         if isinstance(frames, ComparisonResult):
             return frames
@@ -149,26 +144,26 @@ class ComparisonService:
         """Register the two fields to identify corresponding molecules, then compare their classes."""
         reference, moving = frames.raw
         if any(frames.rescan) or any(frames.severe):
-            return _uncertain(evidence, "扫描存在需补扫的图像异常", retry_post=frames.can_retry_after)
+            return _uncertain(evidence, "Image artifact requires a rescan", retry_post=frames.can_retry_after)
         if self.molecule_model is None:
             evidence.setdefault("scan_quality", {}).update(reason_code="missing_molecule_model", retry_post_scan=False)
-            return _uncertain(evidence, "本会话缺少用于比较分子变化的模型")
+            return _uncertain(evidence, "No molecular comparison model for this session")
         if not self.supports_class_comparison:
             evidence.setdefault("scan_quality", {}).update(reason_code="missing_molecule_classes", retry_post_scan=False)
-            return _uncertain(evidence, "当前模型不能同时识别 1 类和 2 类分子")
+            return _uncertain(evidence, "Model must detect both class 1 and class 2")
         sizes = [(s.config.size_x_nm, s.config.size_y_nm) for s in (before, after)]
         side_nm = self.molecular_field_nm
         if any(abs(side-side_nm) > .10001 for size in sizes for side in size):
-            return _uncertain(evidence, f"分子变化比较需要 {side_nm:g} × {side_nm:g} nm 局部图")
+            return _uncertain(evidence, f"Comparison needs {side_nm:g} × {side_nm:g} nm scans")
         if not np.allclose(*sizes, rtol=1e-4, atol=.002):
-            return _uncertain(evidence, "前后图物理视野不同，无法按同一尺度比较分子")
+            return _uncertain(evidence, "Different physical fields. Cannot compare at a common scale.")
         for cfg in (before.config, after.config):
             pitch_ratio = (cfg.size_x_nm/(cfg.pixels_x-1)) / (cfg.size_y_nm/(cfg.pixels_y-1))
             if not .98 <= pitch_ratio <= 1.02:
-                return _uncertain(evidence, "分子位置配对需要等距采样")
+                return _uncertain(evidence, "Matching requires equal sampling intervals")
         field_only = target is None and target_center is None
         if target_center is None and not field_only:
-            return _uncertain(evidence, "缺少施压前选定的分子中心")
+            return _uncertain(evidence, "Pre-scan target center missing")
         model_id = evidence["scan_quality"]["comparison_model"]["model_id"]
         report = {"before": [], "after": [], "target_before": None, "target_after": None,
                   "model_id": model_id, "pairs": []}
@@ -181,7 +176,7 @@ class ComparisonService:
             from sitetune_stm.ai.molecule_masks import MoleculeImageQualityError
         except ImportError as error:
             quality.update(reason_code="molecule_inference", retry_post_scan=False)
-            return _uncertain(evidence, f"无法加载分子识别组件：{error}")
+            return _uncertain(evidence, f"Cannot load detector · {error}")
         try:
             quality["comparison_model"]["inference_started"] = True
             old_instances = molecule_change.predict_instances(self.molecule_model, reference)
@@ -190,16 +185,16 @@ class ComparisonService:
             report["target_before"] = instance_index
             if instance_index is None and not field_only:
                 quality.update(reason_code="molecule_target", retry_post_scan=False)
-                return _uncertain(evidence, "施压前中心未能唯一对应一个分子")
+                return _uncertain(evidence, "No unique molecule at the selected center")
             frame = "after"
             new_instances = molecule_change.predict_instances(self.molecule_model, moving)
             report["after"] = [obj.evidence() for obj in new_instances]
         except MoleculeImageQualityError as error:
             quality.update(reason_code=f"molecule_image_{frame}", retry_post_scan=frame == "after")
-            return _uncertain(evidence, f"{'后图' if frame == 'after' else '前图'}无法可靠识别分子：{error}")
+            return _uncertain(evidence, f"{'After' if frame == 'after' else 'Before'} detection unreliable · {error}")
         except (OSError, RuntimeError, ImportError, TypeError, ValueError, cv2.error) as error:
             quality.update(reason_code="molecule_inference", retry_post_scan=False)
-            return _uncertain(evidence, f"分子识别失败：{error}")
+            return _uncertain(evidence, f"Detection failed · {error}")
         if field_only:
             mask = np.zeros(reference.shape, np.uint8)
             target_rows = (0, mask.shape[0])
@@ -224,13 +219,13 @@ class ComparisonService:
         mask = np.zeros(shape, np.uint8)
         bounds = bbox_pixel_bounds(target, shape)
         if bounds is None:
-            return _uncertain(evidence, "目标区域为空")
+            return _uncertain(evidence, "Empty target area")
         x0, y0, x1, y1 = bounds
         mask[y0:y1, x0:x1] = 1
         if target_mask is not None:
             arm = np.asarray(target_mask)
             if arm.shape != mask.shape or arm.dtype != np.bool_ or not arm.any() or (arm & (mask == 0)).any():
-                return _uncertain(evidence, "目标臂范围与扫描像素不匹配")
+                return _uncertain(evidence, "Target arm and scan pixel dimensions differ")
             mask = arm.astype(np.uint8)
         target_pixels = mask > 0
         target_area = int(mask.sum())
@@ -287,7 +282,7 @@ class ComparisonService:
         target_regions, outside_regions, strong, boundary, scanline_candidates = components(
             changed, difference, weak_labels)
         if strong.sum() > structural_valid.sum()*.45:
-            return _uncertain(evidence, "大范围差异，无法区分结构变化与成像变化", retry_post=frames.can_retry_after)
+            return _uncertain(evidence, "Widespread differences. Structural and imaging changes cannot be separated.", retry_post=frames.can_retry_after)
         contrast_sensitive = []
         outside_check = None
         if outside_regions:
@@ -337,24 +332,24 @@ class ComparisonService:
         target_changed, other_changed = bool(target_regions), bool(outside_regions)
         target_delta = absolute_delta[structural_valid & target_pixels]
         strong_target_delta = target_support >= minimum_area and np.percentile(target_delta, 90) > DIFFERENCE_THRESHOLD
-        target_reason = "目标有效像素不足" if target_coverage < MIN_TARGET_COVERAGE and not partial_positive else None
-        outside_reason = "目标外有效像素不足" if not other_changed and outside_coverage < MIN_OUTSIDE_COVERAGE else None
+        target_reason = "Too few valid target pixels" if target_coverage < MIN_TARGET_COVERAGE and not partial_positive else None
+        outside_reason = "Too few valid pixels outside target" if not other_changed and outside_coverage < MIN_OUTSIDE_COVERAGE else None
         if boundary:
             quality["boundary_regions_px"] = boundary
         if scanline_candidates:
             quality["scanline_adjacent_regions_px"] = scanline_candidates
         if scanline_candidates and not other_changed:
-            outside_reason = "目标外候选与多条异常扫线重叠"
+            outside_reason = "Outside candidate overlaps several bad lines"
         elif boundary and not other_changed:
-            outside_reason = "框边差异归属不明确"
+            outside_reason = "Uncertain boundary attribution"
         elif contrast_sensitive and not other_changed:
-            outside_reason = "框外差异对背景亮度校正敏感"
+            outside_reason = "Outside difference depends on background normalization"
         outside_band = None
         if band is None and other_changed and not (target_changed or strong_target_delta):
             outside_band = scan_band_disagreement(a, corrected, bg, (0, a.shape[0]))
             if outside_band is not None:
                 quality.update(reason_code="scan_band_alignment", band_alignment=outside_band)
-                outside_reason = "目标外存在扫描带横向错位"
+                outside_reason = "Lateral band shift outside target"
         changed_other_pixels = int(np.count_nonzero(strong & ~target_pixels))
         evidence.update(target_change_fraction=target_pixels_changed/max(1, target_support),
                         other_change_fraction=changed_other_pixels/max(1, outside_support))
@@ -369,7 +364,7 @@ class ComparisonService:
                 if shape is not None:
                     quality["target_shape_agreement"] = shape
                 if shape is None or not shape["agrees"]:
-                    target_reason = "目标亮度差异明显，结构变化证据不足"
+                    target_reason = "Target brightness changed without sufficient structural evidence"
                     if outside_check is not None and other_changed:
                         core = cv2.distanceTransform(mask, cv2.DIST_L2, 5) >= .12*min(x1-x0, y1-y0)
                         supported = (changed > 0) & core
@@ -386,7 +381,7 @@ class ComparisonService:
                                 "both_fits_fraction": float(agreed.sum()/core.sum()),
                             }
         separated_by_tone = False
-        if (outside_reason == "框外差异对背景亮度校正敏感" and outside_check is not None
+        if (outside_reason == "Outside difference depends on background normalization" and outside_check is not None
                 and target_changed and target_reason is None):
             agreed = np.minimum(difference, outside_check)
             corroborated = cv2.morphologyEx(((agreed > DIFFERENCE_THRESHOLD) & structural_valid).astype(np.uint8),
@@ -404,7 +399,7 @@ class ComparisonService:
                 outside_reason = None
                 quality["tone_scanline_residuals_px"] = contrast_sensitive
         if target_reason is None and not target_changed and similarity is not None and similarity < self.changed_similarity_threshold:
-            target_reason = "图像差异与 AI 特征不一致"
+            target_reason = "Image and model features disagree"
         if target_reason is None and outside_reason is None and target_changed and other_changed and not separated_by_tone:
             merged_target, independent, _, _, _ = components(
                 changed, difference, weak_labels, outside_check=outside_check,
@@ -418,13 +413,13 @@ class ComparisonService:
                 if not partial_positive:
                     target_regions = merged_target
                 if not other_changed and outside_coverage < MIN_OUTSIDE_COVERAGE:
-                    outside_reason = "目标外有效像素不足"
+                    outside_reason = "Too few valid pixels outside target"
 
         if (partial_positive and frames.after_scanline_fraction >= .02 and outside_regions
                 and all(b.width >= 4*b.height and b.height <= .12*min(x1-x0, y1-y0)
                         for b in outside_regions)):
-            target_reason = target_reason or "刮帧附近的目标证据需复核"
-            outside_reason = outside_reason or "目标外差异呈扫描线形状"
+            target_reason = target_reason or "Review target evidence near streaks"
+            outside_reason = outside_reason or "Outside difference follows scan lines"
             quality["reason_code"] = "scanline_like_change"
 
         if (target_mask is None and target_site is not None and target_changed and not other_changed
@@ -444,7 +439,7 @@ class ComparisonService:
                         outside_regions, target_regions = target_regions, []
                         target_changed, other_changed = False, True
 
-        if (outside_reason == "目标外有效像素不足"
+        if (outside_reason == "Too few valid pixels outside target"
                 and not (outside_regions or boundary or scanline_candidates or contrast_sensitive)):
             recovered, coverage_evidence = _recheck_outside_coverage(
                 a, corrected, valid, target_pixels, visible_outside, component_inputs,
@@ -454,19 +449,19 @@ class ComparisonService:
                 outside_reason = None
 
         if band is not None and partial_positive and outside_reason and (boundary or contrast_sensitive):
-            target_reason = target_reason or "排除错位扫带后，框边变化归属仍不明确"
+            target_reason = target_reason or "Boundary change remains ambiguous after excluding shifted bands"
 
         if severe_before or severe_after:
             # Retain independently visible positive evidence. Damage to the
             # before frame cannot be repaired by repeating the after scan.
             if severe_before or not other_changed or noise > MAX_SEVERE_SCAN_BACKGROUND_NOISE:
-                outside_reason = outside_reason or "图像严重刮帧，目标外证据需复核"
+                outside_reason = outside_reason or "Severe streaking. Review areas outside the target."
             if not target_changed:
-                target_reason = target_reason or "图像严重刮帧，目标证据不足"
+                target_reason = target_reason or "Severe streaking. Insufficient target evidence."
 
         # A compact tip site may sit inside a larger connected change classified
         # as outside. Resolve this specific ambiguity on the measured site itself.
-        if (target_reason == "目标亮度差异明显，结构变化证据不足"
+        if (target_reason == "Target brightness changed without sufficient structural evidence"
                 and target_mask is not None and target_site is not None and channel == ANALYSIS_CHANNEL
                 and not (band or outside_band or severe_before or severe_after or before_requires_rescan or after_requires_rescan)
                 and (before.config.size_x, before.config.size_y) == (after.config.size_x, after.config.size_y)
@@ -496,12 +491,12 @@ class ComparisonService:
             # replace the validated outcome or prevent a requested rescan.
             provisional = {}
             measured = structural_valid
-            if (target_changed and target_reason == "目标有效像素不足"
+            if (target_changed and target_reason == "Too few valid target pixels"
                     and not (band is not None and (boundary or contrast_sensitive))
                     and np.count_nonzero(measured & target_pixels) >= target_area*MIN_PROVISIONAL_TARGET_COVERAGE
                     and np.count_nonzero(strong & measured & target_pixels) >= target_area*MIN_PARTIAL_TARGET_CHANGE):
                 provisional["target"] = ImageChangeOutcome.CHANGED.value
-            if (outside_reason == "目标外有效像素不足"
+            if (outside_reason == "Too few valid pixels outside target"
                     and not (outside_regions or boundary or scanline_candidates or contrast_sensitive)
                     and np.count_nonzero(measured & ~target_pixels)
                     >= max(1, visible_outside)*MIN_PROVISIONAL_OUTSIDE_COVERAGE
@@ -511,26 +506,26 @@ class ComparisonService:
                 quality["provisional_changes"] = provisional
             quality["retry_post_scan"] = frames.can_retry_after
             outcome = ImageChangeOutcome.UNCERTAIN
-            reason = "；".join(dict.fromkeys(item for item in (target_reason, outside_reason) if item))
+            reason = " · ".join(dict.fromkeys(item for item in (target_reason, outside_reason) if item))
         elif target_changed or other_changed:
-            reason = {(True, False): "目标区域变化", (False, True): "目标外区域变化",
-                      (True, True): "目标及周围区域变化"}[target_changed, other_changed]
+            reason = {(True, False): "Target changed", (False, True): "Outside target changed",
+                      (True, True): "Target and surroundings changed"}[target_changed, other_changed]
             outcome = ImageChangeOutcome.CHANGED
         else:
-            reason = "未见明显变化"
+            reason = "No visible change"
             outcome = ImageChangeOutcome.UNCHANGED
         if self.classifier is None:
-            reason += "（图像比较）"
+            reason += " (image comparison)"
         if contrast_sensitive:
-            reason += "；部分框外候选缺少一致证据"
+            reason += " · Inconsistent evidence outside target"
         if pair.focus_matched:
-            reason += "；已匹配背景清晰度，细微变化仍需复核"
+            reason += " · Background sharpness matched. Review subtle changes."
         if not evidence["target_detected"]:
-            reason += "；未检出目标，已比较原位置图像"
+            reason += " · Target undetected. Original site compared."
         if scanlines_masked:
-            reason += "；已排除异常扫线"
+            reason += " · Bad lines excluded"
         elif masked:
-            reason += "；仅比较有效像素，排除区域不作判断"
+            reason += " · Valid pixels only"
         return ComparisonResult(**evidence, outcome=outcome, reason=reason,
                                 target_change=target_change, outside_change=outside_change,
                                 target_reason=target_reason, outside_reason=outside_reason)
@@ -621,26 +616,14 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
     source_valid = (np.ones(reference.shape, bool), np.ones(reference.shape, bool))
     if valid_masks is not None:
         if len(valid_masks) != 2:
-            raise ValueError("需要分别指定前后图的有效像素")
+            raise ValueError("Provide separate validity masks for both scans")
         source_valid = tuple(np.asarray(value) for value in valid_masks)
         if any(value.shape != reference.shape or value.dtype != np.bool_ for value in source_valid):
-            raise ValueError("有效像素必须为与图像同尺寸的布尔矩阵")
-    # Old records include both cached positives and unversioned clean
-    # decisions. Reassess the pixels in memory when their method differs.
-    inspections = []
-    for scan, image, valid in zip((before, after), (reference, moving), source_valid, strict=True):
-        metadata = scan.preparation or {}
-        cached = channel == ANALYSIS_CHANNEL and valid_masks is None and "frame_quality" in metadata
-        if cached and is_double_tip_field(scan.config.size_x, scan.config.size_y):
-            cached = (metadata.get("tip_check_method") == DOUBLE_TIP_METHOD
-                      and (metadata.get("double_tip") or {}).get("model_sha256") == bundled_double_tip().sha256)
-        elif cached:
-            # Recheck old all-field decisions without carrying a ghost flag into a 7 nm comparison.
-            cached = "tip_check_method" in metadata and metadata["tip_check_method"] is None
-        if cached:
-            inspections.append(metadata)
-        else:
-            inspections.append(inspect_frame_quality(image, scan.config, valid if valid_masks is not None else None))
+            raise ValueError("Use boolean masks matching the images")
+    inspections = [
+        review_frame_quality(scan, image, channel, valid if valid_masks is not None else None)
+        for scan, image, valid in zip((before, after), (reference, moving), source_valid, strict=True)
+    ]
     frame_quality = [inspection["frame_quality"] or {} for inspection in inspections]
     before_rescan, after_rescan = (quality.get("scanline_rescan") for quality in frame_quality)
     before_requires_rescan = before_rescan is not None
@@ -662,8 +645,8 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
             evidence.setdefault("scan_quality", {}).update(
                 reason_code=quality["reason_code"], before_multi_tip=frame_quality[0].get("multi_tip"),
                 after_multi_tip=frame_quality[1].get("multi_tip"))
-            label = "施压前图" if index == 0 else "复扫图"
-            return _uncertain(evidence, f"{label}，{quality['reason']}",
+            label = "Before scan" if index == 0 else "Rescan"
+            return _uncertain(evidence, f"{label} · {quality['reason']}",
                               retry_post=index == 1 and not before_requires_rescan)
     # The scan gate already rejected a streak relative to the pre-action frame.
     # Do not let a model prediction on that image appear in the experiment history.
@@ -673,9 +656,9 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
                 reason_code="reference_streaks", streaks=quality["corral_streaks"])
             return _uncertain(evidence, quality["reason"], retry_post=index == 1)
     if not has_image_contrast(reference):
-        return _uncertain(evidence, "前图缺少对比度")
+        return _uncertain(evidence, "No contrast in before scan")
     if not has_image_contrast(moving):
-        return _uncertain(evidence, "后图缺少对比度", retry_post=not before_requires_rescan)
+        return _uncertain(evidence, "No contrast in after scan", retry_post=not before_requires_rescan)
     # This leveling pass is for detecting line artifacts on native axes.
     # When masking is needed, refit the plane using measured pixels only.
     leveled = tuple(subtract_plane(image) for image in (reference, moving))
@@ -713,7 +696,7 @@ def _prepare_frames(before, after, reference, moving, channel, valid_masks, evid
 
 def _imaging_workpoint_issue(before: dict | None, after: dict | None, conditions: dict) -> str | None:
     # A completed frame may still be rejected if its workpoint changed within acquisition.
-    for name, label, metadata in (("before", "前图", before), ("after", "复扫图", after)):
+    for name, label, metadata in (("before", "Before", before), ("after", "Rescan", after)):
         if not isinstance(metadata, dict) or not any(
                 key in metadata for key in ("scan_end_readback", "scan_end_readback_error")):
             continue
@@ -726,17 +709,17 @@ def _imaging_workpoint_issue(before: dict | None, after: dict | None, conditions
         checked.update(start_z_status=start_status, end_z_status=end_status, readback_error=error)
         conditions.setdefault("within_scan", {})[name] = checked
         if error or checked["status"] == "unrecorded" or start_status is None or end_status is None:
-            return f"{label}采集结束读回不完整，无法确认帧内工作点"
+            return f"{label} end readback incomplete. Setpoints unverified."
         if checked["status"] != "matched" or start_status != 2 or end_status != 2:
-            return f"{label}采集期间工作点或反馈状态改变"
+            return f"{label} setpoints or feedback changed during acquisition"
 
     # A setpoint change between complete frames provides context for review.
-    labels = {"bias_v": "偏压", "z_feedback": "Z 反馈状态"}
+    labels = {"bias_v": "Bias", "z_feedback": "Z feedback"}
     blocking = [labels[key] for key in conditions["differences"] if key in labels]
     if blocking:
-        return f"前后图{'、'.join(blocking)}读回不同"
+        return f"Different {', '.join(blocking)} readbacks"
     if any(conditions[key].get("z_feedback") is False for key in ("before", "after")):
-        return "前图或复扫图的 Z 反馈未开启"
+        return "Z feedback was off in at least one scan"
     if "setpoint_a" in conditions["differences"]:
         conditions["setpoint_difference_recorded_only"] = True
     return None

@@ -33,14 +33,14 @@ class CorralStore:
                           "AND json_extract(plan_json, '$.source_id')=? LIMIT 1",
                           (self.session_id, source_id)).fetchone()
         if used:
-            raise ValueError("这张组装区图已用于围栏操作，请重新扫描组装区后规划。")
+            raise ValueError("This assembly scan has already been used. Rescan before planning.")
 
     @staticmethod
     def _require_idle(db):
         active = db.execute("SELECT id, session_id FROM corral_runs WHERE state IN ('running','hardware_uncertain') "
                             "ORDER BY created_at LIMIT 1").fetchone()
         if active:
-            raise RuntimeError(f"围栏任务 {active['id'][:8]} 尚未结束，请在所属会话的围栏记录核对仪器状态。")
+            raise RuntimeError(f"Corral run {active['id'][:8]} is still open. Check the instrument in the original session under Run history.")
 
     def assert_idle(self):
         with self.database.connect() as db:
@@ -50,7 +50,7 @@ class CorralStore:
         with self.database.connect() as db:
             reset = db.execute("SELECT checked_at FROM corral_coordinate_reset WHERE id=1").fetchone()
         if reset and scanned_at <= datetime.fromisoformat(reset[0]):
-            raise ValueError("仪器状态已经人工核对，请重扫概览。")
+            raise ValueError("Instrument state verified. Acquire a new overview.")
 
     def used_clean_sites(self, coordinate_id: str) -> tuple[tuple[float, float], ...]:
         # Retain previously issued coordinates on reconnect within the same session.
@@ -77,11 +77,11 @@ class CorralStore:
             db.execute("BEGIN IMMEDIATE")
             self._require_idle(db)
             if db.execute("SELECT 1 FROM tip_recovery_events WHERE state IN ('pending','executing','unknown') LIMIT 1").fetchone():
-                raise RuntimeError("针尖处理尚未核实，已阻止构筑")
+                raise RuntimeError("Resolve the previous tip operation before starting construction")
             source = db.execute("SELECT json_extract(plan_json, '$.source_id') FROM corral_runs "
                                 "WHERE id=? AND session_id=? AND state='planned'", (run_id, self.session_id)).fetchone()
             if source is None:
-                raise ValueError("只能开始本会话中尚未执行的围栏计划。")
+                raise ValueError("Only unexecuted plans from this session can start.")
             self._require_new_source(db, source[0])
             db.execute("UPDATE corral_runs SET state='running' WHERE id=?", (run_id,))
             start = {"at": _now(), "stage": "start", "pid": proc.pid, "process_created": proc.create_time()}
@@ -89,22 +89,22 @@ class CorralStore:
 
     def acknowledge(self, run_id: str, *, operator_confirmed: bool):
         if operator_confirmed is not True:
-            raise PermissionError("须现场核对反馈、工作点与针尖状态。")
+            raise PermissionError("Verify feedback, setpoints and tip condition on the instrument.")
         run = self.get(run_id)
         if run["state"] not in {"running", "hardware_uncertain"}:
-            raise ValueError("该围栏任务无需人工解除。")
+            raise ValueError("This run does not require manual release.")
         if run["state"] == "running":
             start = next(e for e in run["events"] if e.get("stage") == "start")
             try:
                 if abs(psutil.Process(start["pid"]).create_time() - start["process_created"]) < .01:
-                    raise ValueError("执行程序仍在运行，请先在实验页停止。")
+                    raise ValueError("The run is still active. Stop it on the experiment page first.")
             except psutil.NoSuchProcess:
                 pass
         at = _now()
         with self.database.connect() as db:
             if db.execute("UPDATE corral_runs SET state='closed' WHERE id=? AND session_id=? AND state=?",
                           (run_id, self.session_id, run["state"])).rowcount != 1:
-                raise ValueError("任务状态已改变，请刷新记录。")
+                raise ValueError("Run state changed. Refresh the records.")
             db.execute("INSERT INTO corral_events(run_id,event_json) VALUES (?,?)",
                        (run_id, json.dumps({"at": at, "stage": "operator_checked"})))
             # The coarse position may have changed on the instrument during recovery.
@@ -120,7 +120,7 @@ class CorralStore:
                 query += " AND state=?"
                 values.append(expected_state)
             if db.execute(query, values).rowcount != 1:
-                raise ValueError("围栏任务不在本会话中，或步骤已执行。")
+                raise ValueError("Run belongs to another session or this step already ran.")
             db.execute("INSERT INTO corral_events(run_id,event_json) VALUES (?,?)",
                        (run_id, json.dumps({"at": _now(), **event}, ensure_ascii=False, allow_nan=False)))
 

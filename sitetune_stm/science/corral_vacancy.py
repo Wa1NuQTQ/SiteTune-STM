@@ -84,17 +84,17 @@ class CorralVacancy:
         workpoint = compare_imaging_workpoints(before.workpoint, after.workpoint)
         self.workpoint_status = workpoint["status"]
         if not corral_frames_compatible(before, after):
-            self.reason = "前后图的视野或采样不一致"
+            self.reason = "Scan fields or sampling differ"
             return
         if self.workpoint_status in {"mismatch", "feedback_inactive"}:
-            self.reason = "前后图的成像工作点或反馈状态不一致"
+            self.reason = "Imaging setpoints or feedback differ between scans"
             return
         tolerance_px = float(tolerance_px)
         if not math.isfinite(tolerance_px) or tolerance_px < 0:
-            raise ValueError("空位检查的允许位移必须是非负有限值")
+            raise ValueError("Vacancy drift limit must be finite and nonnegative")
         first, second = _frame(before), _frame(after)
         if first is None or second is None:
-            self.reason = "有效 Z 图或高度对比度不足"
+            self.reason = "Insufficient valid Z data or height contrast"
             return
         self.before, self.before_valid, self.before_span = first
         self.after, self.after_valid, self.after_span = second
@@ -116,7 +116,7 @@ class CorralVacancy:
         for target in self._targets:
             quad = np.asarray(target.corners, dtype=float)
             if quad.shape != (4, 2) or not np.isfinite(quad).all():
-                self.reason = "目标坐标无效"
+                self.reason = "Invalid target coordinates"
                 return
             center = quad.mean(axis=0)
             # Omit the bridge and its immediate surroundings from the registration evidence.
@@ -132,7 +132,7 @@ class CorralVacancy:
                     or hint.get("current_scan_id") != self._scans[1].id or shift.shape != (2,)
                     or not np.isfinite(shift).all() or hint.get("boundary_total", 0) < 3
                     or hint.get("boundary_confirmed", 0) < math.ceil(.8*hint["boundary_total"])):
-                raise ValueError("原位高度核对的围栏定位证据与本次前后图不一致")
+                raise ValueError("Corral registration does not belong to this scan pair")
             self.registration = dict(hint)
         else:
             self.registration = register_corral_translation(
@@ -164,39 +164,39 @@ class CorralVacancy:
         corners = np.asarray(molecule.corners, dtype=float)
         pickup = center if point is None else np.array((point.u, point.v), dtype=float)
         if not all(np.isfinite(p).all() for p in (center, ends, corners, pickup)):
-            return self._result("uncertain", "目标坐标无效")
+            return self._result("uncertain", "Invalid target coordinates")
         shift = np.asarray(self.registration["shift_px"])
         height, width = self.before.shape
         limits = np.array([width-1, height-1])
         corners_after = corners + shift
         if not all(np.all((quad >= 0) & (quad <= limits)) for quad in (corners, corners_after)):
-            return self._result("uncertain", "平移校正后，目标未完整落在前后图的共同视野内")
+            return self._result("uncertain", "Target partly outside the aligned overlap")
         axis = ends[1] - ends[0]
         half_length = float(np.linalg.norm(axis)/2)
         if half_length < 4:
-            return self._result("uncertain", "目标中段太短")
+            return self._result("uncertain", "Target midsection too short")
         axis /= 2 * half_length
         normal = np.array((-axis[1], axis[0]))
         half_width = float(np.max(np.abs((corners-center) @ normal)))
         if half_width < 2:
-            return self._result("uncertain", "目标中段太窄")
+            return self._result("uncertain", "Target midsection too narrow")
         # The profile follows the picked axis through the actual probe position.
         # Shared ends lie out of the measured middle, even for an end pickup.
         axial_offset = float((pickup-center) @ axis)
         cross_offset = float((pickup-center) @ normal)
         if abs(cross_offset) > half_width:
-            return self._result("uncertain", "实际落点偏离目标长轴")
+            return self._result("uncertain", "Pickup site off the long axis")
         center = center + cross_offset*normal
         # Only the residual registration error matters at the matched site.
         margin = math.ceil(self.registration["uncertainty_px"])
         if margin > .4 * half_length:
-            return self._result("uncertain", "背景配准的剩余误差相对分子长度过大，无法核对原位")
+            return self._result("uncertain", "Registration error too large relative to molecular length")
         radius = math.ceil(math.hypot(1.55*half_length, 2.15*half_width) + margin)
         cx, cy = center
         x0, x1 = max(0, math.floor(cx)-radius), min(width, math.ceil(cx)+radius+1)
         y0, y1 = max(0, math.floor(cy)-radius), min(height, math.ceil(cy)+radius+1)
         if not (x0 <= cx < x1 and y0 <= cy < y1):
-            return self._result("uncertain", "目标超出复扫视野")
+            return self._result("uncertain", "Target outside the rescan")
         yy, xx = np.ogrid[y0:y1, x0:x1]
         u = ((xx-cx)*axis[0] + (yy-cy)*axis[1])/half_length
         v = ((xx-cx)*normal[0] + (yy-cy)*normal[1])/half_width
@@ -208,7 +208,7 @@ class CorralVacancy:
         valid = first_valid & second_valid
         safe = cv2.erode(valid.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
         if min(np.count_nonzero(sides & valid & (v > 0)), np.count_nonzero(sides & valid & (v < 0))) < 8:
-            return self._result("uncertain", "目标中段或附近背景有无效像素或坏扫线")
+            return self._result("uncertain", "Bad lines or invalid pixels at the target or nearby background")
 
         # Compare bridge height against the two flanking pores, independently
         # in each frame so a uniform height offset does not look like loss.
@@ -238,13 +238,13 @@ class CorralVacancy:
 
         measured = (sample(safe.astype(np.float32)) >= .999).all(axis=0)
         if measured[middle].mean() < .85:
-            return self._result("uncertain", "目标中段的有效剖面不足")
+            return self._result("uncertain", "Too few valid profiles across the target")
         previous = np.median(sample(old), axis=0)
         current = np.median(sample(new), axis=0)
         upper = np.median(sample(upper_after), axis=0)
         contrast = float(np.percentile(previous[middle & measured], 75))
         if contrast < .15:
-            return self._result("uncertain", "提取前目标中段高出背景不明显")
+            return self._result("uncertain", "Target not clearly above background before pickup")
         bright = middle & measured & (previous >= .60*contrast)
         kept = bright & (upper >= .65*previous)
         dropped = bright & (upper <= .38*contrast) & (previous - upper >= .45*contrast)
@@ -263,11 +263,11 @@ class CorralVacancy:
         present = retained
         if retained and point is not None:
             if not pickup_near_molecule or not pickup_near.any() or measured[pickup_near].mean() < .85:
-                return self._result("uncertain", "分子中段仍在，但实际落点附近需要复核", **evidence)
+                return self._result("uncertain", "Midsection visible. Check the pickup site.", **evidence)
             lost_end = measured & pickup_near & (previous-current >= .45*contrast)
             present = _longest_run(lost_end)*step_nm < .10
         if present and not track_present:
-            return self._result("present", "目标原位的分子中段仍然可见", **evidence)
+            return self._result("present", "Molecular midsection still visible at the original site", **evidence)
         if run < .65*middle.sum():
             # The shaft may have shifted away from the original pickup. A fitted ridge is
             # only a candidate until another stable scan and current-frame detection agree.
@@ -280,9 +280,9 @@ class CorralVacancy:
                 if tracked is not None:
                     tracked["post_corners_px"] = (np.asarray(tracked["aligned_corners_px"]) + shift).tolist()
                     tracked["post_pickup_px"] = (np.asarray(tracked["tracked_pickup_px"]) + shift).tolist()
-                    return self._result("uncertain", "复扫显示完整亮脊偏离原落点，待核对同一分子及所选端",
+                    return self._result("uncertain", "Ridge shifted away from the original site. Verify the molecule and selected end.",
                                         retained_bridge=tracked, **evidence)
-            reason = "分子中段仍在，但实际落点附近需要复核" if retained else "中段没有足够长的连续降高"
+            reason = "Midsection visible. Check the pickup site." if retained else "Height drop too short along the midsection"
             return self._result("uncertain", reason, **evidence)
 
         # Resolved new height near the former bridge can be redeposited or
@@ -315,12 +315,12 @@ class CorralVacancy:
                     )
                 if rotation is None:
                     evidence.update(neighbor_rotations=rotations, unexplained_gain_px=int(areas[index]))
-                    return self._result("paused", "目标原位变暗，附近新增亮结构无法归属于已识别邻居的转动，请复核", **evidence)
+                    return self._result("paused", "Site darkened. New bright structure cannot be attributed to neighbor rotation. Review required.", **evidence)
                 rotations.append(rotation)
             evidence["neighbor_rotations"] = rotations
         neighborhood_area = (2*1.55*half_length) * (2*2.15*half_width)
         if np.count_nonzero(nearby) < .85 * neighborhood_area:
-            return self._result("uncertain", "目标原位变暗，但共同视野内可核对的邻域不足", **evidence)
+            return self._result("uncertain", "Site darkened. Too little shared neighborhood to verify.", **evidence)
         if rotations:
-            return self._result("removed", "目标中段已降至背景，邻近增亮与已配对邻居的转动相符，确认原位空缺", **evidence)
-        return self._result("removed", "沿分子朝向的高度连续降到邻近背景，确认原位空缺", **evidence)
+            return self._result("removed", "Midsection at background height. Brightening matches neighbor rotation. Site vacant.", **evidence)
+        return self._result("removed", "Axial height fell to background over a continuous interval. Site vacant.", **evidence)

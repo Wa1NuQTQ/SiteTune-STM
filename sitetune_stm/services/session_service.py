@@ -49,7 +49,7 @@ class SessionService:
         available = self.sessions.list()
         if available:
             return self.select(available[0].id)
-        return self.create(datetime.now().strftime("实验 %Y-%m-%d %H:%M"))
+        return self.create(datetime.now().strftime("Session %Y-%m-%d %H:%M"))
 
     def create(self, name: str) -> ExperimentSession:
         session = self.sessions.add(ExperimentSession(name=name.strip()))
@@ -88,7 +88,7 @@ class SessionService:
         available = self.sessions.list()
         if available:
             return self.select(available[0].id)
-        return self.create(datetime.now().strftime("实验 %Y-%m-%d %H:%M"))
+        return self.create(datetime.now().strftime("Session %Y-%m-%d %H:%M"))
 
     def current(self) -> ExperimentSession:
         if self.current_id is None:

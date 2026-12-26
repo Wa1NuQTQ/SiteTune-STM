@@ -44,36 +44,37 @@ class SampleMapPage(QWidget):
     record_requested = Signal(str)
     record_picked = Signal(str)
     selected_record_changed = Signal(str)
-    queue_changed = Signal(object)
 
-    def __init__(self, mode="modeling", *, plan_queue=True):
+    def __init__(self, mode="modeling"):
         super().__init__()
         self.mode = mode
-        self._plan_queue = plan_queue
         self._label_mode = False
         self._annotation_states = {}
         self.map = SampleMap()
         self.map.raise_selected = mode == "history"
         if mode == "experiment":
-            self.map.plot.setToolTip("单击已记录的格回看实验步骤。拖动平移，滚轮缩放。")
+            self.map.plot.setToolTip("Click a measured cell to review the run. Drag to pan and scroll to zoom.")
         self.position = QComboBox()
-        self.position.setAccessibleName("采集位置")
+        self.position.setAccessibleName("Acquisition site")
         self.position.setMinimumContentsLength(12)
         self.position.setMaximumWidth(300)
-        self.position.setToolTip("切换采集位置")
+        self.position.setToolTip("Switch site")
         self.layer = QTabBar()
-        self.layer.setAccessibleName("样本地图图层")
+        self.layer.setAccessibleName("Map layer")
         self.layer.setDrawBase(False)
         self.layer.setExpanding(False)
         self.layer.setUsesScrollButtons(False)
-        self.layer.addTab("施压前")
-        self.layer.addTab("施压后")
+        self.layer.addTab("Before")
+        self.layer.addTab("After")
         self.layer.setEnabled(False)
         self.layer.setVisible(mode == "history")
-        self.fit_button = QPushButton("全图")
+        self.fit_button = QPushButton("Fit")
         self.fit_button.clicked.connect(self.map.fit)
         toolbar = QHBoxLayout()
-        toolbar.addWidget(QLabel("样本地图"))
+        title = QLabel({"experiment": "Experiment map", "history": "Results map"}.get(mode, "Sample map"))
+        title.setObjectName("page_title")
+        toolbar.addWidget(title)
+        self.position.hide()
         toolbar.addWidget(self.position)
         toolbar.addWidget(self.layer)
         toolbar.addStretch()
@@ -82,23 +83,21 @@ class SampleMapPage(QWidget):
         self.status = QLabel()
         self.status.setObjectName("page_meta")
         self.status.setWordWrap(True)
-        self.label_action = QPushButton("标注此格")
-        self.label_action.setToolTip("选中地图上的局部格后开始标注，也可以双击格子")
+        self.label_action = QPushButton("Label cell")
+        self.label_action.setToolTip("Select a scanned cell to label it or double-click it on the map.")
         self.label_action.clicked.connect(self.annotate_selected)
         self.records = QComboBox()
-        self.records.setAccessibleName("本格操纵记录")
+        self.records.setAccessibleName("Runs for this cell")
         self.records.setMinimumContentsLength(12)
         self.records.setMaximumWidth(300)
-        self.history = QPushButton("回看实验" if mode == "experiment" else "查看记录")
-        self.toggle = QPushButton("移出队列")
-        self.select_all = QPushButton("全选")
-        self.clear_all = QPushButton("清空选择")
+        self.history = QPushButton("Replay" if mode == "experiment" else "View record")
         actions = QHBoxLayout()
         actions.addWidget(self.status, 1)
-        for control in (self.label_action, self.toggle, self.select_all, self.clear_all, self.records, self.history):
+        for control in (self.label_action, self.records, self.history):
             actions.addWidget(control)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
         layout.addLayout(toolbar)
         self.map_view = QStackedWidget()
         self.map_view.addWidget(self.map)
@@ -116,8 +115,6 @@ class SampleMapPage(QWidget):
         self._preview_cache: OrderedDict[str, MapPreview] = OrderedDict()
         self._targets = {}
         self._outcomes = {}
-        self._excluded = set()
-        self._eligible = {}
         self._offset = 0.6
         self._dirty = True
         self._index_loading = False
@@ -136,13 +133,14 @@ class SampleMapPage(QWidget):
         self.records.currentIndexChanged.connect(self._record_changed)
         self.records.activated.connect(self._show_record_frame)
         self.history.clicked.connect(lambda: self.record_requested.emit(self.records.currentData()))
-        self.toggle.clicked.connect(self._toggle_tile)
-        self.select_all.clicked.connect(lambda: self._select_eligible(True))
-        self.clear_all.clicked.connect(lambda: self._select_eligible(False))
         self._update_overlay()
-        self._show_map("此会话尚无扫描图")
+        self._show_map("No scans in this session")
 
     def _show_map(self, message=""):
+        if message == "No scans in this session":
+            message = {"history": "Completed runs will appear here.",
+                       "experiment": "Scan a sample to preview bias sites."}.get(
+                       self.mode, "Start a scan to map the sample.")
         self.empty_message.setText(message)
         self.map_view.setCurrentWidget(self.empty_message if message else self.map)
         self.fit_button.setVisible(not message)
@@ -256,7 +254,6 @@ class SampleMapPage(QWidget):
             self._shown_group = None
             self._targets = {}
             self._outcomes = {}
-            self._excluded.clear()
             self.clear_live_scan()
             with QSignalBlocker(self.position), QSignalBlocker(self.layer):
                 self.position.clear()
@@ -281,7 +278,7 @@ class SampleMapPage(QWidget):
         self.position.setEnabled(False)
         self.layer.setEnabled(False)
         if not self._visible and not self.map.has_live_scan:
-            self._show_map("正在读取地图…")
+            self._show_map("Loading map…")
 
         def ready(groups):
             if token != self._request:
@@ -299,6 +296,7 @@ class SampleMapPage(QWidget):
                     self.position.addItem(group.label, group.key)
                 if desired in self._groups:
                     self.position.setCurrentIndex(self.position.findData(desired))
+            self.position.setVisible(bool(groups))
             self.position.setEnabled(True)
             self.layer.setEnabled(True)
             self._load_layer()
@@ -337,14 +335,14 @@ class SampleMapPage(QWidget):
             self.position.setEnabled(False)
             self.layer.setEnabled(False)
             if not self.map.has_live_scan:
-                self._show_map(warnings[0] if warnings else "此会话尚无扫描图")
+                self._show_map(warnings[0] if warnings else "No scans in this session")
             return
         has_after = any(f.kind == "after" for f in group.frames)
         with QSignalBlocker(self.layer):
             if not has_after:
                 self.layer.setCurrentIndex(0)
             self.layer.setTabEnabled(1, has_after)
-        self.layer.setTabToolTip(1, "" if has_after else "此位置尚无施压后图")
+        self.layer.setTabToolTip(1, "" if has_after else "No post-sweep scans here")
         after = (self.mode == "history" or self._label_mode) and self.layer.currentIndex() == 1
         layer_key = (group.key, after)
         same_layer = layer_key == self._shown_layer
@@ -368,7 +366,7 @@ class SampleMapPage(QWidget):
                 try:
                     scan = repository.get(frame.scan_id)
                     if scan is None:
-                        raise ValueError("缺少扫描记录")
+                        raise ValueError("Missing scan")
                     images[frame.scan_id] = prepare_preview(scan)
                 except (OSError, KeyError, ValueError, RuntimeError) as error:
                     failures.append(f"{frame.scan_id} · {error}")
@@ -389,7 +387,7 @@ class SampleMapPage(QWidget):
             self._visible = {f.scan_id: f for f in frames if f.scan_id in self._images}
             for key in self.map.set_frames(self._visible.values(), self._images.get, fit=False):
                 self._visible.pop(key, None)
-                failures.append(f"{key} · 缺少 Z 图")
+                failures.append(f"{key} · Z image missing")
             self.map.set_planned(() if after else group.planned)
             if not self._label_mode:
                 self.map.set_points_nm(f.point_xy_nm for f in self._visible.values() if f.point_xy_nm)
@@ -409,24 +407,24 @@ class SampleMapPage(QWidget):
             self._apply_view()
             self._update_overlay()
             if self._missing_record:
-                self.status.setText(f"记录 {self._missing_record[:8]} 缺施压后图")
+                self.status.setText(f"Record {self._missing_record[:8]} has no post-sweep frame")
             elif not self._visible and after:
-                self.status.setText("此位置暂无施压后图")
+                self.status.setText("No after frames here")
             issues = failures + list(self.service.warnings)
             if issues:
-                self.status.setText(f"{self.status.text()} · {len(issues)} 条读取异常")
+                self.status.setText(f"{self.status.text()} · {len(issues)} read errors")
             self.status.setToolTip("\n".join(issues))
             if self._visible or (group.planned and not after) or self.map.has_live_scan:
                 self._show_map()
             elif failures:
-                self._show_map(f"此位置的图像读取失败 · {failures[0]}")
+                self._show_map(f"Cannot open scans at this site · {failures[0]}")
             else:
                 self._show_map(self.status.text())
         if len(cached) == len(frames):
             ready((cached, []))
         else:
             if not self._visible and not self.map.has_live_scan:
-                self._show_map("正在加载图像…")
+                self._show_map("Loading images…")
             run_in_thread(self, read, ready, lambda e: self._failed(token, e))
 
     def _failed(self, token, error):
@@ -436,9 +434,9 @@ class SampleMapPage(QWidget):
             self.position.setEnabled(True)
             self.layer.setEnabled(True)
             if self._visible or self.map.has_live_scan:
-                self.status.setText(f"地图更新失败 · {error}")
+                self.status.setText(f"Map update failed · {error}")
             else:
-                self._show_map(f"地图读取失败 · {error}")
+                self._show_map(f"Cannot load map · {error}")
 
     def _select_frame(self, scan_id):
         self._selected = self._visible.get(scan_id)
@@ -449,7 +447,7 @@ class SampleMapPage(QWidget):
                 group = self._groups.get(self._shown_group)
                 for record_id in self._selected.record_ids:
                     label = group.record_labels.get(record_id) if group else None
-                    self.records.addItem(label or f"记录 {record_id[:8]}", record_id)
+                    self.records.addItem(label or f"Record {record_id[:8]}", record_id)
         self._update_actions()
         self._record_changed()
 
@@ -467,7 +465,7 @@ class SampleMapPage(QWidget):
         self._apply_view()
         if self._missing_record:
             self.records.clear()
-            self.status.setText(f"记录 {record_id[:8]} 缺施压后图")
+            self.status.setText(f"Record {record_id[:8]} has no post-sweep frame")
             self._update_actions()
 
     def _record_changed(self):
@@ -516,124 +514,79 @@ class SampleMapPage(QWidget):
         if self.mode == "history" and self.records.currentData():
             self.record_requested.emit(self.records.currentData())
 
-    def _toggle_tile(self):
-        tile = self._selected.tile_scan_id if self._selected else None
-        if self._busy or tile not in self._eligible:
-            return
-        if tile in self._excluded:
-            self._excluded.remove(tile)
-        else:
-            self._excluded.add(tile)
-        self._update_overlay()
-
-    def _select_eligible(self, include):
-        if self._busy:
-            return
-        if include:
-            self._excluded.difference_update(self._eligible)
-        else:
-            self._excluded.update(self._eligible)
-        self._update_overlay()
+    def _molecule_overlays(self, cells):
+        axes, centers = [], []
+        for frame in cells:
+            cfg = frame.display_config
+            for target in self._targets.get(frame.scan_id, ()):
+                center = _nm(PixelPoint(target.x, target.y), cfg)
+                angle = math.radians(target.angle_deg)
+                dx = math.cos(angle) * cfg.size_x_nm / (cfg.pixels_x - 1)
+                dy = -math.sin(angle) * cfg.size_y_nm / (cfg.pixels_y - 1)
+                if cfg.direction.value == "backward":
+                    dx = -dx
+                length = 0.3 / math.hypot(dx, dy)
+                centers.append(center)
+                axes.append(((center[0] - length * dx, center[1] - length * dy),
+                             (center[0] + length * dx, center[1] + length * dy)))
+                if target.obb_corners_px:
+                    axes.extend(_obb_outline_nm(target.obb_corners_px, cfg))
+        return axes, centers
 
     def _update_overlay(self):
+        frames = self._visible.values()
+        cells = {f.tile_id: f for f in frames if f.kind == "tile"}.values()
         axes, centers, points, colors = [], [], [], {}
-        offline = 0
-        self._eligible = {}
-        latest = {}
-        for f in self._visible.values():
-            if f.kind == "tile":
-                latest[f.tile_id] = f
         if self._label_mode:
             for f in self._visible.values():
                 state = self._annotation_states.get(f.scan_id)
-                if state == "已完成":
+                if state == "Complete":
                     colors[f.scan_id] = "#50c890"
-                elif state == "草稿":
+                elif state == "Draft":
                     colors[f.scan_id] = "#be9ce8"
         if self.mode == "history":
             for f in self._visible.values():
                 if f.record_ids:
                     colors[f.scan_id] = RESULT_COLORS.get(self._outcomes.get(f.record_ids[0]), "#b7c3cc")
-        else:
-            if self.mode == "experiment":
-                colors.update((f.scan_id, "#ba9de6") for f in self._visible.values() if f.record_ids)
-            for f in latest.values() if self._plan_queue else ():
-                candidates = self._targets.get(f.scan_id, ())
-                if self.mode == "experiment" and (not candidates or f.attempted):
+        elif self.mode == "modeling" and not self._label_mode:
+            axes, centers = self._molecule_overlays(cells)
+        elif self.mode == "experiment":
+            # Never cover a measured site with a prediction or reuse previews for an actual sweep.
+            colors.update((f.scan_id, "#ba9de6") for f in frames if f.record_ids)
+            for cell in cells:
+                if cell.attempted or cell.record_ids or cell.point_xy_nm:
                     continue
-                cfg = f.display_config
-                if self.mode == "modeling":
-                    for target in candidates:
-                        center = _nm(PixelPoint(target.x, target.y), cfg)
-                        angle = math.radians(target.angle_deg)
-                        dx = math.cos(angle) * cfg.size_x_nm / max(cfg.pixels_x - 1, 1)
-                        dy = -math.sin(angle) * cfg.size_y_nm / max(cfg.pixels_y - 1, 1)
-                        if cfg.direction.value == "backward":
-                            dx = -dx
-                        length = 0.3 / math.hypot(dx, dy)
-                        centers.append(center)
-                        axes.append(((center[0]-length*dx, center[1]-length*dy),
-                                     (center[0]+length*dx, center[1]+length*dy)))
-                        if target.obb_corners_px:
-                            axes.extend(_obb_outline_nm(target.obb_corners_px, cfg))
-                    continue
-                chosen = closest_placement(candidates, self._offset)
-                if chosen is None:
-                    continue
-                target, point = chosen
-                if not f.acquired:
-                    points.append(_nm(point, cfg))
-                    offline += 1
-                else:
-                    self._eligible[f.scan_id] = target
-                    if f.scan_id not in self._excluded:
-                        points.append(_nm(point, cfg))
-                        colors[f.scan_id] = "#80d9ca"
-                    else:
-                        colors[f.scan_id] = "#708393"
+                chosen = closest_placement(self._targets.get(cell.scan_id, ()), self._offset)
+                if chosen is not None:
+                    points.append(_nm(chosen[1], cell.display_config))
         self.map.set_overlays(colors, axes, centers, points)
         if self.mode == "experiment":
-            selected = [target for key, target in self._eligible.items() if key not in self._excluded]
-            self.queue_changed.emit(tuple(selected))
             counts = []
-            if self._plan_queue and (self._eligible or not offline):
-                counts.append(f"已选 {len(selected)} / 可施压 {len(self._eligible)} 格")
-            if offline:
-                counts.append(f"离线预览 {offline} 格")
-            recorded = sum(bool(f.record_ids) for f in latest.values())
+            if points:
+                counts.append(f"Predicted sites (cyan) {len(points)}")
+            recorded = sum(bool(f.record_ids) for f in cells)
             if recorded:
-                counts.append(f"已记录 {recorded} 格")
-            elif not latest:
-                record_count = len({rid for frame in self._visible.values() for rid in frame.record_ids})
-                if record_count:
-                    counts.append(f"{record_count} 条操纵记录")
-            if not counts:
-                counts.append(f"{len(latest)} 个局部格" if latest else "等待本轮区域扫描")
-            self.status.setText(" · ".join(counts))
+                counts.append(f"Recorded cells {recorded}")
+            if any(f.point_xy_nm for f in frames):
+                counts.append("Measured sites (yellow)")
+            self.status.setText(" · ".join(counts) or f"Local cells {len(cells)}")
         else:
-            self.status.setText(f"{len(self._visible)} 幅扫描" if self._visible else "尚无扫描图")
+            self.status.setText(f"Scans {len(self._visible)}" if self._visible else "No scans yet")
         self._update_actions()
 
     def _update_actions(self):
-        tile = self._selected.tile_scan_id if self._selected else None
         annotation = self._selected.annotation_scan_id if self._selected else None
-        self.label_action.setVisible(self._label_mode)
+        self.label_action.setVisible(self._label_mode and bool(self._visible))
         self.label_action.setEnabled(bool(annotation) and not self._busy)
         if self._label_mode:
             ids = {f.annotation_scan_id for f in self._visible.values() if f.annotation_scan_id}
-            completed = sum(self._annotation_states.get(key) == "已完成" for key in ids)
-            status = f"已完成 {completed} / {len(ids)} 帧" if ids else "当前没有可标注的 7 × 7 nm 实扫图"
+            completed = sum(self._annotation_states.get(key) == "Complete" for key in ids)
+            status = f"Completed frames {completed}/{len(ids)}" if ids else "No acquired 7 × 7 nm cells to label"
             if annotation:
-                status += " · " + self._annotation_states.get(self._selected.scan_id, "待标注")
+                status += " · " + self._annotation_states.get(self._selected.scan_id, "Unlabeled")
             elif ids:
-                status += " · 请在地图选一张局部图，再点「标注此格」"
+                status += " · Double-click a cell to label"
             self.status.setText(status)
-        for button in (self.toggle, self.clear_all, self.select_all):
-            button.setVisible(self.mode == "experiment" and bool(self._eligible))
-        self.select_all.setEnabled(not self._busy and not self._excluded.isdisjoint(self._eligible))
-        self.clear_all.setEnabled(not self._busy and any(key not in self._excluded for key in self._eligible))
-        self.toggle.setEnabled(tile in self._eligible and not self._busy)
-        self.toggle.setText("加入队列" if tile in self._excluded else "移出队列")
         can_browse = self.mode in {"history", "experiment"} and self.records.count() > 0
         self.records.setVisible(can_browse and self.records.count() > 1)
         self.history.setVisible(self.mode == "history" or can_browse)

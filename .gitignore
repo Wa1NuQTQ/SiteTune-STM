@@ -67,6 +67,8 @@ Nanonis-Session.ini
 *.pt
 !/assets/molecule_obb.pt
 !/assets/yolo26n-obb.pt
+!/assets/double_tip_relaxed.pt
+!/assets/double_tip_strict.pt
 *.pth
 *.ckpt
 *.safetensors

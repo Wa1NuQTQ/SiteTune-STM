@@ -67,9 +67,9 @@ def review_target_appearance(reference, moving, bounds, reference_valid, moving_
     if not _features_agree(branches, model["gain"]):
         return None
     if dx or dy:
-        return "目标差异可由局部位移解释，结构变化待复核"
+        return "Local motion may explain the target difference. Review the structure."
     if abs(model["gain"]-1.) > MAX_BRANCH_GAIN_CHANGE or abs(model["offset"]) > .04*contrast:
-        return "目标形状匹配，但局部对比度变化，需复核"
+        return "Target shape matches but local contrast changed. Review required."
     return None
 
 

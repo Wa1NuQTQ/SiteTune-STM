@@ -53,7 +53,7 @@ class InferenceService:
     ) -> list[Molecule]:
         image = scan.channels[channel]
         if self.classifier is None:
-            raise RuntimeError("正式识别需要图像特征模型")
+            raise RuntimeError("Live detection requires a feature model")
         molecules = []
         for detection in self.detect(scan, channel):
             molecule = self._recognize_detection(image, detection)
@@ -80,7 +80,7 @@ class InferenceService:
     ) -> Iterator[tuple[int, Molecule]]:
         """Yield same-class targets in rank order, embedding current-model crops on demand."""
         if self.classifier is None:
-            raise RuntimeError("正式识别需要图像特征模型")
+            raise RuntimeError("Live detection requires a feature model")
         if not self.class_names:
             molecules = self.recognize(scan, channel)
             if detections_ready is not None:

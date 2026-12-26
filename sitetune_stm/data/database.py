@@ -354,7 +354,7 @@ class Database:
             return
 
         existing = connection.execute(
-            "SELECT id FROM sessions WHERE name = '歷史資料' ORDER BY created_at LIMIT 1"
+            "SELECT id FROM sessions WHERE name IN ('歷史資料', 'Legacy data') ORDER BY created_at LIMIT 1"
         ).fetchone()
         legacy_id = str(existing["id"]) if existing is not None else uuid4().hex
         if existing is None:
@@ -362,7 +362,7 @@ class Database:
             connection.execute(
                 """INSERT INTO sessions (id, name, created_at, updated_at)
                    VALUES (?, ?, ?, ?)""",
-                (legacy_id, "歷史資料", now, now),
+                (legacy_id, "Legacy data", now, now),
             )
         for table in tables:
             connection.execute(

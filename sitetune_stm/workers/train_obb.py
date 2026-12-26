@@ -9,6 +9,7 @@ from sitetune_stm.ai.molecule_obb import (
     _BATCH, _CATEGORY_FORMAT, _INPUT, _open_local_yolo, _training_schedule, _yolo_names,
     MoleculeOBBModel,
 )
+from sitetune_stm.data.molecule_rectangles import OBB_CHECKPOINT
 from sitetune_stm.workers.progress import append_progress
 
 
@@ -27,7 +28,7 @@ def fit(root: Path):
     weights = Path(job["weights"])
     base = _open_local_yolo(weights)
     if base.task != "obb":
-        raise ValueError("预训练权重不支持定向框，请提供 YOLO26n-OBB 权重。")
+        raise ValueError("Provide YOLO26n-OBB weights that support oriented boxes.")
 
     class LocalOBBFit(OBBTrainer):
         def get_dataset(self):
@@ -50,7 +51,7 @@ def fit(root: Path):
             nonlocal updates
             loss = float(self.loss.detach()) / self.batch_size
             if not math.isfinite(loss):
-                raise ValueError("YOLO 训练损失异常。")
+                raise ValueError("Invalid YOLO training loss.")
             super().optimizer_step()
             updates += 1
             if updates == 1 or updates % 10 == 0 or updates == total_updates:
@@ -69,13 +70,13 @@ def fit(root: Path):
     trainer.model = trainer.get_model(weights=base.model, cfg=base.model.yaml)
     trainer.train()
     if updates < job["min_updates"] or not trainer.last.is_file():
-        raise RuntimeError("YOLO 训练没有完成所设优化步数或生成最终权重。")
+        raise RuntimeError("Training ended before completing the required updates or saving final weights.")
     meta = {"format": _CATEGORY_FORMAT, "classes": classes, "padding": job["padding"], "optimizer_updates": updates,
             "epochs": epochs, "training_views": job["views"], "input_pixels": _INPUT,
             "corral_full_frame": job.get("corral_full_frame", False)}
-    result = root / "molecule_obb.pt"
+    result = root / OBB_CHECKPOINT
     if not strip_optimizer(trainer.last, str(result), updates={"sitetune_obb": meta}):
-        raise ValueError("无法保存 YOLO 分子模型。")
+        raise ValueError("Cannot save the YOLO molecular model.")
     MoleculeOBBModel(result)  # Verify the exact model package before delivering it.
 
 

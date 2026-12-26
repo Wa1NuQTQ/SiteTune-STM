@@ -16,9 +16,9 @@ def is_molecule_annotation_config(config: ScanConfig) -> bool:
             and abs(config.size_y_nm - 7.0) < .1)
 
 
-def validate_grid_frame(requested: ScanConfig, actual: ScanConfig, *, label: str = "九宫格") -> None:
+def validate_grid_frame(requested: ScanConfig, actual: ScanConfig, *, label: str = "3 × 3 grid") -> None:
     """Reject native clipping instead of manipulating an unintended frame."""
     for name in ("center_x", "center_y", "size_x", "size_y"):
         if not math.isclose(getattr(requested, name), getattr(actual, name),
                             rel_tol=1e-6, abs_tol=1e-12):
-            raise ValueError(f"{label}扫描范围读回与计划不一致，已停止操纵和换位；请检查原生扫描范围")
+            raise ValueError(f"{label} scan field differs from the plan. Manipulation and relocation stopped. Check Nanonis.")

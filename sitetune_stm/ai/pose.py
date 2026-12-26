@@ -29,13 +29,13 @@ def normalized_z(z: np.ndarray) -> np.ndarray:
     """Scale a full Z image without losing the contrast of meter-valued data."""
     raw = np.asarray(z, dtype=np.float64)
     if raw.shape != (PIXELS, PIXELS):
-        raise ValueError("分子模型需要 512 × 512 的原始 Z 图。")
+        raise ValueError("The molecular model needs a raw 512 × 512 Z scan.")
     valid = np.isfinite(raw)
     if not valid.any():
-        raise ValueError("Z 图不包含有效像素。")
+        raise ValueError("No valid Z pixels.")
     lo, hi = np.percentile(raw[valid], [2, 98])
     if hi <= lo:
-        raise ValueError("Z 图缺少有效对比度。")
+        raise ValueError("No usable Z contrast.")
     raw = np.where(valid, raw, (lo + hi) / 2)
     return np.clip((raw - lo) / (hi - lo), 0, 1).astype(np.float32)
 
@@ -51,13 +51,13 @@ def _layer(in_channels: int, out_channels: int, stride: int = 1, dilation: int =
 def _unit_contrast(z: np.ndarray) -> np.ndarray:
     raw = np.asarray(z, dtype=np.float64)
     if raw.shape != (PIXELS, PIXELS):
-        raise ValueError("分子模型需要 512 × 512 的原始 Z 图。")
+        raise ValueError("The molecular model needs a raw 512 × 512 Z scan.")
     valid = np.isfinite(raw)
     if not valid.any():
-        raise ValueError("Z 图不包含有效像素。")
+        raise ValueError("No valid Z pixels.")
     lo, hi = raw[valid].min(), raw[valid].max()
     if hi <= lo:
-        raise ValueError("Z 图缺少有效对比度。")
+        raise ValueError("No usable Z contrast.")
     return np.where(valid, (raw - lo) / (hi - lo), 0.5).astype(np.float32)
 
 
@@ -98,10 +98,10 @@ class _PoseNetwork(nn.Module):
         self.weights_hash = self._weights_hash(weights_dir)
         self.backbone = AutoModel.from_pretrained(weights_dir, local_files_only=True, trust_remote_code=False)
         if self.backbone.config.model_type != "dinov3_convnext":
-            raise ValueError("请选择 DINOv3 ConvNeXt-Tiny 权重目录。")
+            raise ValueError("Select the DINOv3 ConvNeXt-Tiny weights folder.")
         sizes = self.backbone.config.hidden_sizes
         if list(sizes[:2]) != [96, 192]:
-            raise ValueError("模型特征通道与 DINOv3 ConvNeXt-Tiny 不匹配。")
+            raise ValueError("Feature channels do not match DINOv3 ConvNeXt-Tiny.")
         self.backbone.requires_grad_(False).eval()
         processor = AutoImageProcessor.from_pretrained(weights_dir, local_files_only=True, trust_remote_code=False)
         self.register_buffer("mean", torch.tensor(processor.image_mean)[None, :, None, None], persistent=False)
@@ -143,7 +143,7 @@ class _PoseNetwork(nn.Module):
     def load_head(self, state: dict[str, torch.Tensor]) -> None:
         expected = {key for key in self.state_dict() if not key.startswith("backbone.")}
         if state.keys() != expected:
-            raise ValueError("模型文件与当前预测头的结构不匹配。")
+            raise ValueError("Checkpoint and prediction head differ.")
         self.load_state_dict(state, strict=False)
 
 
@@ -160,7 +160,7 @@ class MoleculeModel:
 
     @property
     def kind(self) -> str:
-        return "DINOv3 ConvNeXt-Tiny" if self._backend == DINO else "STM 中心与主轴"
+        return "DINOv3 ConvNeXt-Tiny" if self._backend == DINO else "STM center and axis"
 
     @property
     def ready(self) -> bool:
@@ -176,7 +176,7 @@ class MoleculeModel:
     def load(self, path: Path) -> None:
         payload = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(payload, dict) or payload.get("format") != MODEL_FORMAT:
-            raise ValueError("模型文件的格式或骨干网络不匹配。")
+            raise ValueError("Incompatible model format or backbone.")
         backend = payload.get("backend")
         stored_window = payload.get("window")
         window = PoseWindow(**stored_window) if stored_window is not None else None
@@ -185,19 +185,19 @@ class MoleculeModel:
             network.load_state_dict(payload["state"])
         elif backend == DINO:
             if self.weights_dir is None:
-                raise ValueError("加载旧版 DINOv3 模型需要本地权重目录。")
+                raise ValueError("This legacy DINOv3 model requires local weights.")
             network = _PoseNetwork(self.weights_dir)
             if payload.get("weights_hash") != network.weights_hash:
-                raise ValueError("当前 DINOv3 权重或预处理配置与训练时不一致。")
+                raise ValueError("DINOv3 weights or preprocessing differ from training.")
             network.load_head(payload["head"])
         else:
-            raise ValueError("模型骨干网络不匹配。")
+            raise ValueError("Incompatible backbone.")
         self._activate(network.to(self.device), backend, window)
 
     def predict(self, z: np.ndarray) -> list[PosePrediction]:
         with self._lock, torch.inference_mode():
             if self._net is None:
-                raise RuntimeError("请先保存标注并训练模型。")
+                raise RuntimeError("Save labels and train a model first.")
             backend, window = self._backend, self.annotation_window
             normalized = normalized_z(z) if backend == DINO else _model_view(_unit_contrast(z))
             image = torch.from_numpy(normalized)[None, None].to(self.device)

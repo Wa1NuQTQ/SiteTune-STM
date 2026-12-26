@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 
 def grid_label_path(directory: Path, scan_id: str) -> Path:
     if not isinstance(scan_id, str) or not scan_id:
-        raise ValueError("缺少扫描编号。")
+        raise ValueError("Missing scan ID.")
     return directory / (sha256(scan_id.encode()).hexdigest() + ".json")
 
 

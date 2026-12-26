@@ -53,7 +53,7 @@ class MoleculeDetector:
         if not 0.0 <= threshold <= 1.0:
             raise ValueError("confidence_threshold must be between 0 and 1")
         if image.ndim != 2 or not image.size:
-            raise ValueError("检测需要非空二维图像")
+            raise ValueError("Detection requires a nonempty 2D image")
         # Normalize once, matching training crops taken from a full scan.
         rgb = stm_to_rgb8(image)
         model = self._ensure_model()
@@ -109,6 +109,8 @@ class MoleculeDetector:
             return []
 
         boxes = results[0].boxes
+        if boxes is None:
+            raise ValueError("Select detection weights or a SiteTune-STM molecule_obb.pt checkpoint.")
         xyxy = _to_numpy(boxes.xyxy)
         confidence = _to_numpy(boxes.conf)
         class_indices = _to_numpy(boxes.cls)

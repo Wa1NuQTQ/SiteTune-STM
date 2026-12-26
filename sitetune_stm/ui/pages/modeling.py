@@ -9,7 +9,7 @@ from sitetune_stm.ui.pages.pose import PosePage
 
 class ModelingPage(QWidget):
     navigation_changed = Signal()
-    SECTIONS = (("scan", "样本扫描"), ("label", "分子标注与训练"))
+    SECTIONS = (("scan", "Sample scan"), ("label", "Label and train"))
 
     def __init__(self, map_page, scan_page, annotation_page):
         super().__init__()
@@ -25,15 +25,15 @@ class ModelingPage(QWidget):
         self.content.addWidget(map_page)
         self.content.addWidget(self.pose_page)
         self.content.addWidget(annotation_page)
-        self.back = QPushButton("返回地图")
+        self.back = QPushButton("Back to map")
         self.back.clicked.connect(self.show_map)
         self.grid_title = QLabel()
         self.grid_title.setObjectName("page_meta")
         self.pose_page.frame_caption_changed.connect(self.grid_title.setText)
         editor_header = QHBoxLayout()
         editor_header.addWidget(self.back)
-        editor_header.addWidget(self.grid_title)
-        editor_header.addStretch()
+        self.grid_title.setWordWrap(True)
+        editor_header.addWidget(self.grid_title, 1)
         self.back_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.back_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.back_shortcut.activated.connect(self.show_map)
@@ -43,11 +43,10 @@ class ModelingPage(QWidget):
         main.addLayout(editor_header)
         main.addWidget(self.pose_page.training_controls)
         main.addWidget(self.content, 1)
-        self.legacy_button = QPushButton("原有框标注与模型")
+        self.legacy_button = QPushButton("Legacy labels")
         self.legacy_button.hide()
         self.legacy_button.clicked.connect(self.show_legacy)
         self.pose_page.training_actions.insertWidget(2, self.legacy_button)
-        self.pose_page.training_controls.setProperty("surface", "inspector")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 10)

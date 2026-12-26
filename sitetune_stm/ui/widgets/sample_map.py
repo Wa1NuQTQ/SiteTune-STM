@@ -100,7 +100,7 @@ class SampleMap(QWidget):
         self.plot.setLabel("left", "Y", units="nm")
         for axis in ("bottom", "left"):
             self.plot.getAxis(axis).enableAutoSIPrefix(False)
-        self.plot.setToolTip("单击选图，双击放大。拖动平移，滚轮缩放。")
+        self.plot.setToolTip("Click to select. Double-click to zoom. Drag to pan and scroll to zoom.")
         self.plot.scene().sigMouseClicked.connect(self._click)
 
         self._images: dict[str, pg.ImageItem] = {}
@@ -113,6 +113,9 @@ class SampleMap(QWidget):
         self._centers = pg.ScatterPlotItem(symbol="+", size=8, pen=pg.mkPen("#8bdccc", width=1.5))
         self.plot.addItem(self._axes, ignoreBounds=True)
         self.plot.addItem(self._centers, ignoreBounds=True)
+        view = self.plot.getViewBox()
+        view.sigRangeChanged.connect(self._sync_molecular_detail)
+        view.sigResized.connect(self._sync_molecular_detail)
         self._planned: list[QGraphicsRectItem] = []
         self._order: list[str] = []
         self._pick_order: list[str] = []
@@ -210,6 +213,15 @@ class SampleMap(QWidget):
         else:
             self._preview_point.setData(x=[xy_nm[0]], y=[xy_nm[1]])
 
+    def _sync_molecular_detail(self):
+        # A 0.6 nm axis should be longer than its centre marker. Keep grid and site marks at any zoom.
+        view = self.plot.getViewBox()
+        left, right = view.viewRange()[0]
+        visible = view.width() * 0.6 >= (right - left) * 12
+        if visible != self._axes.isVisible():
+            self._axes.setVisible(visible)
+            self._centers.setVisible(visible)
+
     def set_overlays(self, colors, axes=(), centers=(), points=()):
         self._colors = colors
         for scan_id in self._outlines:
@@ -218,6 +230,7 @@ class SampleMap(QWidget):
         for a, b in axes:
             xx.extend((a[0], b[0], float("nan")))
             yy.extend((a[1], b[1], float("nan")))
+        self._sync_molecular_detail()
         self._axes.setData(xx, yy, connect="finite")
         self._centers.setData(x=[p[0] for p in centers], y=[p[1] for p in centers])
         self._preview_point.setData(x=[p[0] for p in points], y=[p[1] for p in points])

@@ -6,7 +6,6 @@ import re
 from tempfile import NamedTemporaryFile
 import tomllib
 
-from sitetune_stm.runtime import application_root
 from sitetune_stm.domain.values import finite_float, integer_at_least
 
 
@@ -50,7 +49,7 @@ class AppConfig:
             object.__setattr__(self, name, value)
 
         if len({self.port, self.iv_live_port, self.iv_stop_port}) != 3:
-            raise ValueError("测量、实时读取和停止控制必须使用三个不同的 TCP 端口")
+            raise ValueError("Measurement, live monitoring and Stop require three distinct TCP ports")
 
         for name in (
             "unknown_threshold",
@@ -159,12 +158,12 @@ def save_connection_version(path: Path, *, host: str, port: int, previous: int, 
     configured_host = connection.get("host", AppConfig.host)
     configured_port = integer_at_least(connection.get("port", AppConfig.port), "Nanonis port", 1)
     if not isinstance(configured_host, str) or (configured_host.strip(), configured_port) != (host, port):
-        raise ValueError("配置文件的连接地址与当前连接地址不同，请核对启动参数后重新打开软件。")
+        raise ValueError("Configured and active endpoints differ. Check the launch options and restart.")
     stored_build = integer_at_least(connection.get("version", AppConfig.nanonis_version), "RT Engine version", 1)
     if stored_build == build:
         return
     if stored_build != previous:
-        raise ValueError("配置文件的版本与本次启动时不同，请重新打开软件再核对。")
+        raise ValueError("The configured build changed. Restart and verify it again.")
     expected["connection"] = {**connection, "version": build}
 
     ending = "\r\n" if "\r\n" in source else "\n"
@@ -194,14 +193,14 @@ def save_connection_version(path: Path, *, host: str, port: int, previous: int, 
         except tomllib.TOMLDecodeError:
             continue
     else:
-        raise ValueError("无法只更新配置中的 RT Engine 版本，请检查配置文件的格式。")
+        raise ValueError("Cannot update only the RT Engine build. Check the configuration format.")
 
     with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
         staging = Path(file.name)
     try:
         staging.write_bytes(changed.encode("utf-8"))
         if (path.read_bytes() if path.exists() else None) != original:
-            raise ValueError("配置文件刚刚被修改，请重新打开软件再核对。")
+            raise ValueError("The configuration changed. Restart and verify it again.")
         staging.replace(path)
     finally:
         staging.unlink(missing_ok=True)

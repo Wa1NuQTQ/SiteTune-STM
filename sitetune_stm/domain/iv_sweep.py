@@ -57,11 +57,11 @@ class IVSweepConfig:
             raise ValueError("stop_on_jump must be a boolean")
         relative = finite_float(self.jump_min_relative, "jump_min_relative")
         if not 0 <= relative <= 1:
-            raise ValueError("最小突变幅度必须在 0～100% 内")
+            raise ValueError("Minimum jump must be between 0 and 100%")
         object.__setattr__(self, "jump_min_relative", relative)
         start_relative = finite_float(self.jump_min_start_relative, "jump_min_start_relative")
         if not 0 <= start_relative <= 1:
-            raise ValueError("电流突变停止阈值必须在 0～100% 内")
+            raise ValueError("Stop threshold must be between 0 and 100%")
         object.__setattr__(self, "jump_min_start_relative", start_relative)
         voltage_min, voltage_max = self.VOLTAGE_RANGE
         if not voltage_min <= self.v_min <= voltage_max:
@@ -195,38 +195,47 @@ class IVSweepRecord:
     reviewed_at: datetime | None = None
 
     @property
+    def height_warning(self) -> str:
+        # A stopped sweep can return to its initial *feedback-off* state.
+        # Only the separate height restoration verifies that feedback is back on.
+        preparation = (self.stage_workpoints or {}).get("iv_preparation") or {}
+        if preparation.get("tip_lift") is not None and not preparation.get("restoration"):
+            return "Z feedback and tip lift unverified. Check Nanonis before continuing."
+        return ""
+
+    @property
     def review_reasons(self) -> tuple[str, ...]:
         """Keep acquisition completion separate from evidence needing a person."""
         if self.status is IVSweepStatus.FAILED:
-            return (self.error or "测量失败，请核查设备与已保存数据",)
+            return (self.error or "Measurement failed. Check the instrument and saved data.",)
         if self.status is not IVSweepStatus.COMPLETE:
             return ()
         comparison = self.comparison
         if comparison is None:
-            return ("缺少前后图变化判断",)
+            return ("Missing before/after assessment",)
         reasons = []
         for label, state, reason in (
-            ("目标", comparison.target_change, comparison.target_reason),
-            ("目标外", comparison.outside_change, comparison.outside_reason),
+            ("Target", comparison.target_change, comparison.target_reason),
+            ("Outside target", comparison.outside_change, comparison.outside_reason),
         ):
             if state is ImageChangeOutcome.UNCERTAIN:
-                reasons.append(f"{label}无法判断" + (f" · {reason}" if reason else ""))
+                reasons.append(f"{label} uncertain" + (f" · {reason}" if reason else ""))
         if (comparison.target_change is None or comparison.outside_change is None
                 ) and comparison.outcome is ImageChangeOutcome.UNCERTAIN and not reasons:
-            reasons.append(comparison.reason or "图像证据不足")
+            reasons.append(comparison.reason or "Insufficient image evidence")
         if comparison.outside_change is ImageChangeOutcome.CHANGED:
-            reasons.append("目标外有变化" + (f" · {comparison.outside_reason}" if comparison.outside_reason else ""))
-        elif comparison.outside_change is None and comparison.reason.startswith(
-            ("目标外区域变化", "目标及周围区域变化")
-        ) and comparison.outcome is ImageChangeOutcome.CHANGED:
-            reasons.append("目标外有变化")
+            reasons.append("Other molecules changed" + (f" · {comparison.outside_reason}" if comparison.outside_reason else ""))
+        elif comparison.outside_change is None and comparison.legacy_location in (
+            ResultOutcome.OTHER_CHANGED, ResultOutcome.BOTH_CHANGED
+        ):
+            reasons.append("Other molecules changed")
         quality = comparison.scan_quality or {}
         if quality.get("before_requires_rescan") is True:
-            reasons.append("施压前图存在异常扫线，后扫不能补全原始证据")
+            reasons.append("Bad lines in the pre-scan cannot be recovered by rescanning")
         if quality.get("after_requires_rescan") is True:
-            reasons.append("复扫后仍检测到异常扫线")
+            reasons.append("Bad lines persist after rescanning")
         if quality.get("retry_post_scan") is True and not reasons:
-            reasons.append(comparison.reason or "复扫后仍有图像质量或比较异常")
+            reasons.append(comparison.reason or "Image or comparison error persists after rescanning")
         return tuple(dict.fromkeys(reasons))
 
     @property
@@ -239,10 +248,10 @@ class IVSweepRecord:
     @property
     def review_status_label(self) -> str:
         if self.needs_review:
-            return "待复核"
+            return "Needs review"
         if self.reviewed_at is not None or self.human_result is not None:
-            return "已复核"
-        return "无需复核" if self.status is IVSweepStatus.COMPLETE else "未完成"
+            return "Reviewed"
+        return "No review needed" if self.status is IVSweepStatus.COMPLETE else "Incomplete"
 
     def __post_init__(self) -> None:
         if self.reviewed_at is not None and (
@@ -384,7 +393,7 @@ class PreparedIVBatch:
         if any(not isinstance(target, PreparedIVTarget) for target in self.targets):
             raise ValueError("targets must contain only PreparedIVTarget records")
         if len(self.targets) > 1:
-            raise ValueError("每张 7×7 nm 图只允许操纵一次，计划最多包含一个目标")
+            raise ValueError("Only one target may be manipulated per 7 × 7 nm field")
         indices = tuple(target.index for target in self.targets)
         if len(indices) != len(set(indices)):
             raise ValueError("Prepared target indexes must be unique")

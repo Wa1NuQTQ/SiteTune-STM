@@ -21,7 +21,7 @@ from sitetune_stm.domain.values import integer_at_least
 from sitetune_stm.science.bias_point import MIN_POINT_SAMPLES, SUPPORTED_POINT_METHODS
 from sitetune_stm.services.training_service import TrainingService, _training_process_options
 from sitetune_stm.workers.launcher import worker_command
-from sitetune_stm.config import application_root
+from sitetune_stm.runtime import application_root
 
 if TYPE_CHECKING:
     from sitetune_stm.services.bias_point_service import BiasPointService
@@ -90,7 +90,7 @@ class PointLearningService:
         if (manifest.get("method") not in SUPPORTED_POINT_METHODS or manifest.get("class_id") != record["class_id"]
                 or manifest.get("fingerprint") != record["fingerprint"]
                 or manifest.get("checkpoint_sha256") != sha256_file(package/"point_head.pt")):
-            raise ValueError("点位模型包不完整或与训练数据不符")
+            raise ValueError("Site model incomplete or inconsistent with the training data")
         return manifest
 
     def _update(self, record: dict, state: str, **details) -> dict:
@@ -106,7 +106,7 @@ class PointLearningService:
         try:
             metadata = self._validate_package(record)
         except (OSError,ValueError,KeyError) as error:
-            return self._update(record, "failed", error=f"训练进程已结束：{error}")
+            return self._update(record, "failed", error=f"Training process ended · {error}")
         return self._update(record, "ready", metadata=metadata)
 
     def status(self, class_id: str) -> dict:
@@ -133,7 +133,7 @@ class PointLearningService:
         if record is None:
             return
         if record["id"] in self._active:
-            raise RuntimeError("请通过正在运行的训练任务停止")
+            raise RuntimeError("Stop training from the active job")
         try:
             if self._worker_alive(record):
                 process = psutil.Process(record["details"]["worker"]["pid"])
@@ -150,8 +150,8 @@ class PointLearningService:
         except psutil.NoSuchProcess:
             pass
         except psutil.Error as error:
-            raise RuntimeError(f"无法停止点位训练：{error}") from error
-        self._update(record,"failed",error="点位训练已停止")
+            raise RuntimeError(f"Cannot stop site training · {error}") from error
+        self._update(record,"failed",error="Site training stopped")
 
     def train(self, class_id: str, *, epochs: int = 160,
               progress_callback=None, cancel_event: threading.Event | None = None) -> dict:
@@ -160,16 +160,16 @@ class PointLearningService:
         record = None
         epochs = integer_at_least(epochs,"Point epochs",1)
         if epochs > 2000:
-            raise ValueError("点位训练轮数不能超过 2000")
+            raise ValueError("Site training supports up to 2,000 epochs")
         with self._lock:
             if self.active_training() is not None:
-                raise ValueError("已有点位训练正在运行")
+                raise ValueError("Site training is already running")
             scope = self.points._scope
             samples = self.training_labels(class_id)
             if len(samples) < MIN_POINT_SAMPLES:
-                raise ValueError(f"当前类别至少需要 {MIN_POINT_SAMPLES} 个有效人工施压点")
+                raise ValueError(f"This class requires at least {MIN_POINT_SAMPLES} valid manual sites")
             if self.scans is None:
-                raise ValueError("当前工作区未配置原始扫描数据")
+                raise ValueError("No raw scans configured for this workspace")
             fingerprint = self._labels_fingerprint(samples)
             run_id = uuid4().hex
             package = self.database.path.resolve().parent/"models"/(scope or "unscoped")/"points"/class_id/run_id
@@ -179,11 +179,11 @@ class PointLearningService:
                 try:
                     scan = self.scans.get(label["scan_id"])
                 except (OSError, GroupNotFoundError) as error:
-                    raise ValueError(f"点位示例的原始扫描文件无法读取：{label['scan_id']}；{error}") from error
+                    raise ValueError(f"Cannot read training scan {label['scan_id']} · {error}") from error
                 if scan is None:
-                    raise ValueError(f"当前会话缺少点位示例的扫描：{label['scan_id']}")
+                    raise ValueError(f"Session lacks the scan for site example {label['scan_id']}")
                 if scan.zarr_path is None or not scan.zarr_path.is_dir():
-                    raise ValueError("点位示例的原始扫描文件缺失")
+                    raise ValueError("Site training scan missing")
                 exported.append({"annotation_id":label["annotation_id"],"scan_id":label["scan_id"],
                     "class_id":class_id,"scan_path":str(scan.zarr_path.resolve()),
                     "channel":ANALYSIS_CHANNEL,"bbox":[label[k] for k in ("box_x","box_y","box_width","box_height")],
@@ -194,9 +194,9 @@ class PointLearningService:
             command = worker_command("train_points","--manifest",str(manifest_path),
                                      "--backbone",str(self.backbone_dir),"--output",str(package),"--epochs",str(epochs))
             if self.points._scope != scope or self.fingerprint(class_id) != fingerprint:
-                raise ValueError("点标注或会话已改变，请重新训练")
+                raise ValueError("Labels or session changed. Retrain.")
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("点位训练已停止")
+                raise RuntimeError("Site training stopped")
             try:
                 with self.database.connect() as connection:
                     # Serialize the short launch/registration interval across
@@ -206,7 +206,7 @@ class PointLearningService:
                         "SELECT 1 FROM bias_point_models WHERE session_id=? AND state='training' LIMIT 1",
                         (scope,),
                     ).fetchone() is not None:
-                        raise ValueError("已有点位训练正在运行")
+                        raise ValueError("Site training is already running")
                     with (package / "training.log").open("w", encoding="utf-8") as log:
                         process = subprocess.Popen(
                             command, cwd=application_root(), stdin=subprocess.DEVNULL,
@@ -228,15 +228,15 @@ class PointLearningService:
         try:
             while process.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("点位训练已停止")
+                    raise RuntimeError("Site training stopped")
                 offset = TrainingService._publish_training_progress(package,offset,progress_callback)
                 time.sleep(.2)
             TrainingService._publish_training_progress(package,offset,progress_callback)
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("点位训练已停止")
+                raise RuntimeError("Site training stopped")
             if process.returncode:
                 log = (package/"training.log").read_text(encoding="utf-8",errors="replace")[-2000:]
-                raise RuntimeError(f"点位训练失败（{process.returncode}）：{log}")
+                raise RuntimeError(f"Site training failed ({process.returncode}) · {log}")
             metadata = self._validate_package(record)
             self._update(record,"ready",metadata=metadata)
             return metadata
@@ -256,10 +256,10 @@ class PointLearningService:
         state = self.status(class_id)
         if state["state"] != "ready":
             messages = {
-                "missing": "先训练该类别的点位模型", "stale": "点标注已改变，请重新训练点位模型",
-                "training": "点位模型正在训练", "failed": "点位训练未完成，请重新训练",
+                "missing": "Train a site model for this class first", "stale": "Site labels changed. Retrain.",
+                "training": "Training site model", "failed": "Site training incomplete. Retrain.",
             }
-            raise ValueError(messages.get(state["state"], "点位模型不可用"))
+            raise ValueError(messages.get(state["state"], "Site model unavailable"))
         record = state["record"]
         predictor = self._predictors.get(record["id"])
         if predictor is None:
@@ -269,7 +269,7 @@ class PointLearningService:
             self._validate_package(record)
             predictor.validate_model()
         except (OSError, ValueError, KeyError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
-            raise ValueError(f"点位模型不可用，请重新训练：{error}") from error
+            raise ValueError(f"Site model unavailable. Retrain · {error}") from error
         return record
 
     def predict(self, class_id: str, image, bbox):
@@ -280,5 +280,5 @@ class PointLearningService:
         current = self.status(class_id)
         if (self.points._scope != record["session_id"] or self.fingerprint(class_id) != record["fingerprint"]
                 or current["state"] != "ready" or current["record"]["id"] != record["id"]):
-            raise ValueError("点位定义已改变，请重新预测")
+            raise ValueError("Site definition changed. Predict again.")
         return result

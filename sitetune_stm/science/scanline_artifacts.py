@@ -38,9 +38,9 @@ def scanline_artifact_evidence(image: np.ndarray, valid: np.ndarray | None = Non
     """
     raw = np.asarray(image)
     if raw.ndim != 2 or not np.isrealobj(raw) or not np.issubdtype(raw.dtype, np.number):
-        raise ValueError("异常扫线检查需要二维实数图像")
+        raise ValueError("Scan-line checks require a real 2D image")
     if valid is not None and (valid.shape != raw.shape or valid.dtype != np.bool_):
-        raise ValueError("异常扫线有效区域必须是与图像同尺寸的布尔矩阵")
+        raise ValueError("Use a boolean validity mask matching the image size")
     measured = np.isfinite(raw)
     if valid is not None:
         measured &= valid
@@ -65,13 +65,22 @@ def scanline_artifact_evidence(image: np.ndarray, valid: np.ndarray | None = Non
     max_width = max(4, min(8, round(.012 * height)))
     lines = []
     core = np.zeros(raw.shape, np.uint8)
-    for thickness in range(1, max_width + 1):
-        for y0 in range(2, height - thickness - 1):
+    # Every accepted scar needs this many same-sign, strong edges on both
+    # sides. Reject impossible rows in one pass before inspecting horizontal runs.
+    min_support = max(3, math.ceil(MIN_HARD_SUPPORT_FRACTION * min_length))
+    entering = leveled[2:] - 2 * leveled[1:-1] + leveled[:-2]
+    for thickness in range(1, min(max_width, height - 4) + 1):
+        shift = thickness + 1
+        above, below = entering[:-shift], curvature[shift:]
+        bright = (above > hard) & (below > hard)
+        dark = (above < -hard) & (below < -hard)
+        possible = (bright.sum(axis=1) >= min_support) | (dark.sum(axis=1) >= min_support)
+        for row in np.flatnonzero(possible):
+            y0 = int(row) + 2
             y1 = y0 + thickness
             upper, lower = leveled[y0 - 1], leveled[y1]
             support = measured[y0 - 2:y1 + 2].all(axis=0)
-            enter = leveled[y0] - 2 * upper + leveled[y0 - 2]
-            leave = leveled[y1 - 1] - 2 * lower + leveled[y1 + 1]
+            enter, leave = above[row], below[row]
             for sign in (-1, 1):
                 envelope = np.maximum(upper, lower) if sign > 0 else np.minimum(upper, lower)
                 excursion = sign * (leveled[y0:y1] - envelope)

@@ -50,7 +50,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(error))
     if args.command == "desktop":
         if args.version_evidence is not None and (args.actual_build is None or not args.version_evidence.strip()):
-            parser.error("请核实 About 中的真实版本，同时提供 --actual-build 和非空的 --version-evidence")
+            parser.error("Verify the build in About, then supply --actual-build and nonempty --version-evidence")
         from sitetune_stm.app import main as desktop_main
 
         return desktop_main(config=config, config_path=path, version_evidence=args.version_evidence)
@@ -59,9 +59,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if not args.operator_read_confirmed:
-            raise PermissionError("执行真机只读诊断前，操作人员须确认设备可读取：--operator-read-confirmed")
+            raise PermissionError("Confirm that the instrument is ready for read-only diagnostics using --operator-read-confirmed")
         if args.actual_build is None or not args.version_evidence or not args.version_evidence.strip():
-            raise PermissionError("请核实 About 中的真实版本，提供 --actual-build 和 --version-evidence")
+            raise PermissionError("Verify the build in About and supply --actual-build and --version-evidence")
         report = read_device_report(
             build_device_service(config), operator_read_confirmed=args.operator_read_confirmed,
             actual_build=args.actual_build, version_evidence=args.version_evidence,

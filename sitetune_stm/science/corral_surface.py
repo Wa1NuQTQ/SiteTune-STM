@@ -21,7 +21,7 @@ class CorralCleanSites:
         cfg = overview.config
         assembly = survey_assembly_mask(overview, source_config.size_x)
         if assembly is None:
-            raise ValueError("概览图缺少可区分的分子组装与裸金，请重扫概览")
+            raise ValueError("Cannot distinguish bare gold from the assembly. Rescan the overview.")
 
         # Work in the raw scan direction when finding artifacts, then orient for STM X/Y.
         z = subtract_plane(overview.channels[ANALYSIS_CHANNEL])

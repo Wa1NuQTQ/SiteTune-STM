@@ -74,7 +74,7 @@ class SessionRepository:
             connection.execute("BEGIN IMMEDIATE")
             if connection.execute("SELECT 1 FROM corral_runs WHERE session_id=? "
                                   "AND state IN ('running','hardware_uncertain') LIMIT 1", (session_id,)).fetchone():
-                raise ValueError("有围栏任务正在执行或需要现场核对，请先结束任务再删除会话。")
+                raise ValueError("Resolve the active or unverified corral run before deleting the session.")
             session = connection.execute(
                 "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
             ).fetchone()

@@ -2,7 +2,7 @@
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
-from sitetune_stm.domain.experiment import PhysicalPoint, PixelPoint
+from sitetune_stm.domain.experiment import PhysicalPoint
 from sitetune_stm.domain.iv_sweep import IVSweepStatus
 from sitetune_stm.science.coordinates import stm_to_pixel
 from sitetune_stm.science.iv_review import needle_points
@@ -57,11 +57,11 @@ class ArchivedSteps(QWidget):
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         head.addWidget(self.title, 1)
         self.frames = QComboBox()
-        self.frames.setAccessibleName("归档扫描帧")
+        self.frames.setAccessibleName("Archived frames")
         self.frames.currentIndexChanged.connect(self._draw_frame)
         head.addWidget(self.frames)
-        self.to_live = QPushButton("返回实时实验")
-        self.to_map = QPushButton("返回地图")
+        self.to_live = QPushButton("Follow live")
+        self.to_map = QPushButton("Back to map")
         head.addWidget(self.to_live)
         head.addWidget(self.to_map)
         layout.addLayout(head)
@@ -72,8 +72,8 @@ class ArchivedSteps(QWidget):
         layout.addWidget(self.summary)
         self.placement_legend = QLabel()
         self.placement_legend.setToolTip(
-            "中点和骨架箭头来自这次操纵保存的施压前定位；箭头表示正偏移方向。\n"
-            "后图标记原施压位置。旧记录只显示已保存的定位信息。")
+            "Center and axis from the saved pre-scan. The arrow shows the positive offset direction.\n"
+            "The after frame marks the original bias site. Older records show only the saved positions.")
         layout.addWidget(self.placement_legend)
         self.body = QStackedWidget()
         layout.addWidget(self.body, 1)
@@ -118,8 +118,8 @@ class ArchivedSteps(QWidget):
         r = self.view.sweep
         grid = r.grid_context or {}
         tile = grid.get("tile_id") or grid.get("cell_number")
-        prefix = f"格 {tile} · " if tile is not None and not grid.get("case_label") else ""
-        self.title.setText("回看 · " + prefix + label)
+        prefix = f"Cell {tile} · " if tile is not None and not grid.get("case_label") else ""
+        self.title.setText("Replay · " + prefix + label)
         self.title.setToolTip(f"{r.created_at.astimezone():%Y-%m-%d %H:%M:%S} · {r.id}")
         self.available = []
         if self.pre_frames:
@@ -139,12 +139,12 @@ class ArchivedSteps(QWidget):
         if self.available:
             self.show_step(self.available[-1])
         else:
-            self.summary.setText(r.error or r.stop_reason or "本次没有已归档的步骤")
+            self.summary.setText(r.error or r.stop_reason or "No archived steps")
 
     def _image(self, index, title, image, scan, box=None, *, placement_frame=None):
         panel, label, canvas = self.panes[index]
         panel.show()
-        label.setText(title if image is not None else f"{title} · 无已保存图像")
+        label.setText(title if image is not None else f"{title} · No image")
         canvas.clear()
         if image is not None:
             calibrated = scan is None or (scan.grid_context or {}).get("height_calibration") != "display_grayscale"
@@ -163,8 +163,7 @@ class ArchivedSteps(QWidget):
                     points = needle_points(r, {"Before": self.view.scans.get("Before"), "After": scan})
                 point = points.get(placement_frame)
                 geometry = r.bias_point_reference if placement_frame == "Before" else None
-                canvas.set_point_geometry(PixelPoint(*point) if point is not None else None,
-                                          geometry, point_size=8, show_offset=False)
+                canvas.set_review_point(point, geometry)
         return canvas
 
     def _update_placement_legend(self):
@@ -179,7 +178,7 @@ class ArchivedSteps(QWidget):
         key, scan = frames[index]
         side = int(self.key == "post")
         image = scan.channels.get("Z") if scan is not None else None
-        self._image(side, "施压后复扫" if side else "施压前扫描", image, scan,
+        self._image(side, "Post-scan" if side else "Pre-scan", image, scan,
                     placement_frame="After" if side else None)
         self.panes[side][1].setToolTip(key)
         self._update_placement_legend()
@@ -200,69 +199,69 @@ class ArchivedSteps(QWidget):
             with QSignalBlocker(self.frames):
                 self.frames.clear()
                 for index, (scan_id, _) in enumerate(frames, 1):
-                    self.frames.addItem(f"第 {index} 帧" + (" · 采用帧" if scan_id == chosen else ""))
+                    self.frames.addItem(f"Frame {index}" + (" · Used" if scan_id == chosen else ""))
                 self.frames.setCurrentIndex(len(frames)-1)
             self.frames.setVisible(len(frames) > 1)
             if key == "post":
-                self._image(0, "施压前", view.before, before, r.local_target_bbox)
+                self._image(0, "Before", view.before, before, r.local_target_bbox)
             self._draw_frame(len(frames)-1)
             if r.status in (IVSweepStatus.SKIPPED, IVSweepStatus.FAILED, IVSweepStatus.CANCELLED):
-                self.summary.setText(r.error or r.stop_reason or "本次实验已结束")
+                self.summary.setText(r.error or r.stop_reason or "Run ended")
         elif key == "selection":
             if r.local_target_bbox is not None:
-                self._image(0, "选定目标", view.before, before, r.local_target_bbox)
+                self._image(0, "Selected target", view.before, before, r.local_target_bbox)
             else:
-                self._image(0, "选定目标", view.coarse, view.scans.get("Coarse"), r.target_bbox)
-            self.summary.setText(grid.get("target_scope") or f"{r.target_class_name} · 检测置信度 {r.detection_confidence:.0%}")
+                self._image(0, "Selected target", view.coarse, view.scans.get("Coarse"), r.target_bbox)
+            self.summary.setText(grid.get("target_scope") or f"{r.target_class_name} · Confidence {r.detection_confidence:.0%}")
         elif key == "tip":
-            canvas = self._image(0, "施压位置", view.before, before, r.local_target_bbox)
+            canvas = self._image(0, "Bias site", view.before, before, r.local_target_bbox)
             info = []
-            if (point := view.needle_points.get("Before")) is not None and canvas.image is not None:
-                info.append("施压点（绿十字）")
+            if view.needle_points.get("Before") is not None and canvas.image is not None:
+                info.append("Bias site (green cross)")
             if r.physical_x is not None and r.acquisition_method != "ppt_replay":
-                info.append(f"设定 XY　{r.physical_x*1e9:.3f}, {r.physical_y*1e9:.3f} nm")
+                info.append(f"Commanded XY {r.physical_x*1e9:.3f}, {r.physical_y*1e9:.3f} nm")
             if r.tip_xy_readback_m is not None:
                 x, y = r.tip_xy_readback_m
-                info.append(f"实测 XY　{x*1e9:.3f}, {y*1e9:.3f} nm")
+                info.append(f"Measured XY {x*1e9:.3f}, {y*1e9:.3f} nm")
                 if before is not None and canvas.image is not None:
                     p = stm_to_pixel(PhysicalPoint(x, y), before.config)
                     if 0 <= p.u < before.config.pixels_x and 0 <= p.v < before.config.pixels_y:
                         canvas.set_selected_point(p.u, p.v, size=6)
             else:
-                info.append("无设备 XY 回读")
-            self.summary.setText("　·　".join(info))
+                info.append("No XY readback")
+            self.summary.setText(" · ".join(info))
         elif key == "iv":
             if not (r.points or r.live_points) and grid.get("source_curve_image"):
                 self.source_curve.load_from_archive(view.archive)
                 self.body.setCurrentWidget(self.source_curve)
-                self.summary.setText("归档曲线原图")
+                self.summary.setText("Archived curve")
             elif r.points or r.live_points:
                 self.body.setCurrentWidget(self.curve)
                 self.curve.set_record(r)
-                self.summary.setText(f"实时 {len(r.live_points)} 点　·　积分 {len(r.points)} 点"
-                                     + (f"　·　突变候选 {r.candidate_voltage_v:.4g} V" if r.candidate_voltage_v is not None else ""))
+                self.summary.setText(f"Live {len(r.live_points)} · Integrated {len(r.points)}"
+                                     + (f" · Jump candidate {r.candidate_voltage_v:.4g} V" if r.candidate_voltage_v is not None else ""))
             else:
                 self.body.setCurrentWidget(self.empty)
-                self.summary.setText(r.error or "谱测没有保存采样点")
+                self.summary.setText(r.error or "No samples recorded")
         elif key == "judgment":
             comp = r.comparison
             box = None if comp is not None and comp.molecule_mode else r.local_target_bbox
-            original = self._image(0, "施压前", view.before, before, box)
+            original = self._image(0, "Before", view.before, before, box)
             original.show_molecule_outlines(comp, "before")
             aligned = view.aligned_after is not None
             after = view.scans.get("After")
-            canvas = self._image(1, "施压后 · 已对齐" if aligned else "施压后",
+            canvas = self._image(1, "After · Aligned" if aligned else "After",
                                  view.aligned_after if aligned else view.after, after,
                                  box if aligned else None, placement_frame="Changes" if aligned else "After")
             canvas.show_molecule_outlines(comp, "after", aligned=aligned)
             if aligned and comp is not None and not comp.classification_mode:
                 for i, b in enumerate(comp.change_regions):
                     canvas.add_bbox(str(i), (b.x, b.y, b.width, b.height), "#d04444")
-            result = (comp.regional_summary or comp.reason) if comp is not None else "未归档自动判定"
+            result = (comp.regional_summary or comp.reason) if comp is not None else "No model assessment saved"
             if comp is not None:
                 self.summary.setToolTip(comp.molecule_pair_details or comp.reason)
             if r.human_result is not None:
                 label = comp.review_label(r.human_result) if comp else r.human_result.label
-                result += f"\n人工复核　{label}"
+                result += f"\nReview · {label}"
             self.summary.setText(result)
         self._update_placement_legend()

@@ -20,12 +20,14 @@ from PySide6.QtWidgets import (
 )
 
 from sitetune_stm.ai.corral_training import training_views
-from sitetune_stm.config import application_root
+from sitetune_stm.runtime import application_root
 from sitetune_stm.data.molecule_masks import MaskStore
-from sitetune_stm.data.molecule_rectangles import DBPE_MOLECULE_CLASSES, RectangleMark, RectangleStore, training_selection
+from sitetune_stm.data.molecule_rectangles import (
+    DBPE_MOLECULE_CLASSES, OBB_CHECKPOINT, RectangleMark, RectangleStore, training_selection,
+)
 from sitetune_stm.data.pose_store import PoseStore
 from sitetune_stm.domain.annotation import DEFAULT_CLASS_NAMES
-from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, MAP_PIXELS, Scan
+from sitetune_stm.domain.scan import ANALYSIS_CHANNEL, Scan
 from sitetune_stm.science.corral import CorralGeometry, SOURCE_NM
 from sitetune_stm.science.coordinates import box_center_axis
 from sitetune_stm.science.scan_grid import is_molecule_annotation_config
@@ -99,7 +101,7 @@ class PosePage(QWidget):
         self._outline_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         for item in (self._axes, self._dots, self._guide, self._outline_preview):
             item.setZValue(24)
-            self.canvas.plot.addItem(item, ignoreBounds=True)
+            item.setParentItem(self.canvas.image_item)
         self.overlay = pg.ImageItem(axisOrder="row-major")
         self.overlay.setZValue(4)
         self.overlay.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -112,8 +114,8 @@ class PosePage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         frame_bar = QHBoxLayout()
         self.frame_group = QButtonGroup(self)
-        self.before_button = QPushButton("施压前")
-        self.after_button = QPushButton("施压后")
+        self.before_button = QPushButton("Before")
+        self.after_button = QPushButton("After")
         for idx, button in enumerate((self.before_button, self.after_button)):
             button.setCheckable(True)
             button.setProperty("role", "frame_stage")
@@ -122,47 +124,46 @@ class PosePage(QWidget):
         self.before_button.setChecked(True)
         self.frame_group.idClicked.connect(self._stage_clicked)
         self.record_picker = QComboBox()
-        self.record_picker.setAccessibleName("本格标注图像来源")
+        self.record_picker.setAccessibleName("Source frame")
         self.record_picker.currentIndexChanged.connect(self._record_changed)
-        frame_bar.addWidget(self.record_picker)
-        frame_bar.addStretch()
-        layout.addLayout(frame_bar)
+        layout.addWidget(self.record_picker)
         self.category_picker = CategoryPicker(self)
         self.category_picker.picked.connect(self._change_category)
-        layout.addWidget(self.category_picker)
+        frame_bar.addWidget(self.category_picker, 1)
+        layout.addLayout(frame_bar)
         if self.corral:
             for control in (self.before_button, self.after_button, self.record_picker, self.category_picker):
                 control.hide()
         layout.addWidget(self.canvas, 1)
         self.instruction = QLabel()
         self.instruction.setWordWrap(True)
-        self.instruction.setToolTip("点击框内选中分子。按住 Shift 点击可在重叠处新建矩形。")
+        self.instruction.setToolTip("Click a box to select it. Shift-click to start a new box in an overlap.")
         layout.addWidget(self.instruction)
         self.editor_controls = QWidget()
         actions = QHBoxLayout(self.editor_controls)
         actions.setContentsMargins(0, 0, 0, 0)
-        self.legacy_overlay = QCheckBox("显示旧标注")
+        self.legacy_overlay = QCheckBox("Show old labels")
         self.legacy_overlay.setChecked(True)
         self.legacy_overlay.toggled.connect(self._render)
-        self.relabel_button = QPushButton("重新标注整格")
-        self.relabel_button.setToolTip("用矩形重新标出本格所有分子。完成后本格使用新矩形训练。")
+        self.relabel_button = QPushButton("Relabel cell")
+        self.relabel_button.setToolTip("Redraw every molecule as a rectangle. Finish the cell to train on the new boxes.")
         self.relabel_button.clicked.connect(self._begin_relabel)
-        self.preview = QPushButton("预测矩形")
+        self.preview = QPushButton("Predicted boxes")
         self.preview.setCheckable(True)
         self.preview.toggled.connect(self._preview)
-        self.preannotate_button = QPushButton("模型预标注")
-        self.preannotate_button.setToolTip("内置模型只建议 1 类框。请补齐漏检并删除误检，核对完成后才用于训练。")
+        self.preannotate_button = QPushButton("Auto-label")
+        self.preannotate_button.setToolTip("The built-in model proposes class 1 only. Add missed molecules and delete false detections before finishing.")
         self.preannotate_button.clicked.connect(lambda: self.propose_annotations(allow_bundled=True))
         self.preannotate_button.setVisible(self.corral)
-        self.redraw_button = QPushButton("重画")
+        self.redraw_button = QPushButton("Redraw")
         self.redraw_button.clicked.connect(self._redraw)
-        self.cancel_button = QPushButton("取消绘制")
+        self.cancel_button = QPushButton("Cancel drawing")
         self.cancel_button.clicked.connect(self.cancel_drawing)
-        self.undo_button = QPushButton("撤销")
+        self.undo_button = QPushButton("Undo")
         self.undo_button.clicked.connect(self.undo)
-        self.delete_button = QPushButton("删除选中")
+        self.delete_button = QPushButton("Delete selected")
         self.delete_button.clicked.connect(self.delete_selected)
-        self.complete_button = QPushButton("完成此格")
+        self.complete_button = QPushButton("Finish frame")
         self.complete_button.setProperty("role", "primary")
         self.complete_button.clicked.connect(self.complete_grid)
         for button in (self.legacy_overlay, self.relabel_button, self.preview, self.preannotate_button):
@@ -179,27 +180,30 @@ class PosePage(QWidget):
             shortcut.activated.connect(action)
 
         self.training_controls = QWidget()
+        self.training_controls.setProperty("surface", "inspector")
         training = QVBoxLayout(self.training_controls)
         training.setContentsMargins(10, 6, 10, 6)
         self.training_actions = QHBoxLayout()
+        self.training_actions.setSpacing(12)
         training.addLayout(self.training_actions)
         self.count_label = QLabel()
         self.summary = QLabel()
+        self.summary.setObjectName("page_meta")
         self.summary.setWordWrap(True)
         self.loss_plot = pg.PlotWidget()
         self.loss_plot.setBackground("white")
         self.loss_plot.setMenuEnabled(False)
         self.loss_plot.setMouseEnabled(False, False)
-        self.loss_plot.setLabel("left", "训练损失")
-        self.loss_plot.setLabel("bottom", "训练步")
+        self.loss_plot.setLabel("left", "Training loss")
+        self.loss_plot.setLabel("bottom", "Step")
         self.loss_plot.setMaximumHeight(145)
         self._loss = self.loss_plot.plot(pen=pg.mkPen("#276587", width=2))
         self._steps, self._losses = [], []
         self._clear_loss()
-        self.train_button = QPushButton("训练 YOLO 旋转框")
-        self.train_button.setToolTip("使用每个框都已分类的完成帧训练。")
+        self.train_button = QPushButton("Train YOLO oriented boxes")
+        self.train_button.setToolTip("Only finished frames with a class for every box are eligible.")
         self.train_button.setProperty("role", "primary")
-        self.stop_button = QPushButton("停止训练")
+        self.stop_button = QPushButton("Stop training")
         self.training_actions.addWidget(self.count_label)
         self.training_actions.addWidget(self.summary, 1)
         self.training_actions.addWidget(self.train_button)
@@ -222,7 +226,7 @@ class PosePage(QWidget):
         # Preserve the existing invalidation of models trained on this session's annotations.
         if any(store.active.exists() for store in (self.store, self.pose_store, self.mask_store) if store):
             return None
-        path = self.obb_weights.with_name("molecule_obb.pt")
+        path = self.obb_weights.with_name(OBB_CHECKPOINT)
         return path if path.is_file() else None
 
     @property
@@ -262,7 +266,7 @@ class PosePage(QWidget):
         changed = (self.store.root if self.store else None) != (store.root if store else None)
         if changed:
             if self._cancel is not None or self._proposal_token is not None:
-                raise RuntimeError("训练或模型预标注期间不能切换会话")
+                raise RuntimeError("Wait for training or labeling to finish before switching sessions.")
             self.preview.setChecked(False)
             self.store = store
             self.pose_store = PoseStore(model_dir) if store and not self.corral else None
@@ -307,7 +311,7 @@ class PosePage(QWidget):
                     try:
                         self._reference_obb_path = store.reference_checkpoint
                     except (ValueError, OSError) as error:
-                        self._show_training_error(f"无法使用参考模型 · {error}")
+                        self._show_training_error(f"Cannot use reference model · {error}")
         active = self._scans.get(self._scan_id)
         self._scans = {s.id: s for s in scans if self.can_open(s)}
         if not changed and self._source_id and active is not None:
@@ -323,13 +327,13 @@ class PosePage(QWidget):
         states = {}
         for key in self._scans.keys() | self._marks.keys():
             if key in self._completed:
-                states[key] = "已完成"
+                states[key] = "Complete"
             elif key in self._marks:
-                states[key] = "草稿"
+                states[key] = "Draft"
             elif key in self._legacy_pose or key in self._legacy_masks:
-                states[key] = "旧标注"
+                states[key] = "Legacy labels"
             else:
-                states[key] = "待标注"
+                states[key] = "Unlabeled"
         self.annotation_states_changed.emit(states)
 
     def _sync_training_state(self):
@@ -349,12 +353,12 @@ class PosePage(QWidget):
             if self.corral:
                 self._proposal_path = self._obb_path
             self._pose_path = self._mask_path = self._obb_path
-            self.summary.setText("YOLO 旋转框模型已就绪")
+            self.summary.setText("YOLO model ready")
             if self.corral:
                 origin = json.loads(self.store.active.read_text(encoding="utf-8")).get("origin")
                 if isinstance(origin, dict) and origin.get("kind") == "iv_review_class1_copy":
-                    self.summary.setText("I–V 复核模型副本 · 仅类别 1")
-                    self.summary.setToolTip("独立导入模型，围栏补标不会使其失效；重新训练后使用新训练的模型。")
+                    self.summary.setText("I–V review model copy · Class 1 only")
+                    self.summary.setToolTip("This independent model remains active while labels change. Retraining replaces it.")
             return
         if self.corral:
             self._pose_path = self._mask_path = None
@@ -372,8 +376,8 @@ class PosePage(QWidget):
         if errors:
             self._show_training_error(" · ".join(errors))
         else:
-            active = [name for name, path in zip(("定位", "边界"), paths) if path]
-            self.summary.setText("旧版" + "、".join(active) + "模型已就绪" if active else "")
+            active = [name for name, path in zip(("Locate", "Boundary"), paths) if path]
+            self.summary.setText(f"Legacy model · {', '.join(active)}" if active else "")
 
     def _show_training_error(self, message):
         detail = str(message)
@@ -401,7 +405,7 @@ class PosePage(QWidget):
         options = [(label, (record_id, before, after))
                    for record_id, label, before, after in pairs if before or after]
         if source and not any(source in ids[1:] for _, ids in options):
-            options.append(("建模原图", (None, source, None)))
+            options.append(("Source frame", (None, source, None)))
         previous = [(self.record_picker.itemText(i), self.record_picker.itemData(i))
                     for i in range(self.record_picker.count())]
         if not reset and options == previous:
@@ -480,14 +484,14 @@ class PosePage(QWidget):
             self._frame_error = str(error)
         if scan is None:
             self.canvas.clear()
-            self._frame_error = self._frame_error or "本帧原图缺失或不支持标注"
+            self._frame_error = self._frame_error or "Source frame missing or unsupported"
             self.frame_caption_changed.emit(self._frame_error)
         else:
             self._scan_id = scan.id
             context = scan.grid_context or {}
-            role = self.frame_group.button(stage).text() if pair[0] else "建模原图"
+            role = self.frame_group.button(stage).text() if pair[0] else "Source frame"
             if self.corral:
-                role = "20 nm 局部图"
+                role = "20 nm scan"
             source = context.get("source_scan") or scan.id[:8]
             record = self.record_picker.currentText() if pair[0] else context.get("tile_id", "")
             self.frame_caption_changed.emit(" · ".join(filter(None, (record, role, str(source),
@@ -539,7 +543,7 @@ class PosePage(QWidget):
             if bundled:
                 # The bundled I–V predictor is a manual starting point only. It
                 # never becomes a session checkpoint or enables a pickup plan.
-                path = self.obb_weights.with_name("molecule_obb.pt")
+                path = self.obb_weights.with_name(OBB_CHECKPOINT)
                 if not allow_bundled or not path.is_file():
                     return False
         except (ValueError, OSError) as error:
@@ -556,13 +560,13 @@ class PosePage(QWidget):
             from sitetune_stm.services.model_package import load_molecule_geometry
 
             if cancel.is_set():
-                raise InterruptedError("预标注已取消")
+                raise InterruptedError("Auto-labeling canceled")
             model = load_molecule_geometry(path)
             # Reuse the same physical windows, ownership and deduplication as
             # corral planning; raw coordinates always refer to this full frame.
             boxes = CorralGeometry(model).tiles.inspect(image, category="1" if bundled else None)
             if cancel.is_set():
-                raise InterruptedError("预标注已取消")
+                raise InterruptedError("Auto-labeling canceled")
             height, width = image.shape
             marks = []
             for index, (corners, _) in enumerate(boxes):
@@ -602,9 +606,9 @@ class PosePage(QWidget):
                 self.busy_changed.emit(False)
             if same_frame:
                 if cancel.is_set() or isinstance(error, InterruptedError):
-                    self.instruction.setText("模型预标注已取消，可手工标注或重试。")
+                    self.instruction.setText("Auto-labeling canceled. Label manually or retry.")
                 elif error is not None:
-                    self.instruction.setText(f"模型预标注失败 · {error}")
+                    self.instruction.setText(f"Auto-labeling failed · {error}")
 
         run_in_thread(self, infer, lambda marks: finish(marks), lambda error: finish(error=error))
         return True
@@ -629,7 +633,7 @@ class PosePage(QWidget):
             else:
                 self.store.save_grid(key, marks, complete=complete)
         except (ValueError, OSError) as error:
-            self.instruction.setText(f"保存失败 · {error}")
+            self.instruction.setText(f"Save failed · {error}")
             return False
         if remember:
             self._undo.setdefault(key, []).append((previous, was_complete, was_proposal))
@@ -705,7 +709,7 @@ class PosePage(QWidget):
         if self.corral:
             height, width = self._scans[self._scan_id].channels[ANALYSIS_CHANNEL].shape
             if any(not (0 <= x <= width - 1 and 0 <= y <= height - 1) for x, y in mark.corners):
-                raise ValueError("只标注完整落在局部图内的分子")
+                raise ValueError("Label only molecules fully inside the cell")
         return mark
 
     @staticmethod
@@ -741,7 +745,7 @@ class PosePage(QWidget):
             drawing = self._drawings[key] = _Drawing(category=self._new_category)
         if (len(drawing.points) == 1
                 and hypot(point[0] - drawing.points[0][0], point[1] - drawing.points[0][1]) < 1):
-            self.instruction.setText("主轴端点距中心至少 1 像素")
+            self.instruction.setText("Place the axis end at least 1 px from the center")
             return
         if len(drawing.points) == 2:
             try:
@@ -822,7 +826,7 @@ class PosePage(QWidget):
         item.setPen(pen)
         item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         item.setZValue(14 if legacy else 20)
-        self.canvas.plot.addItem(item, ignoreBounds=True)
+        item.setParentItem(self.canvas.image_item)
         self._shapes.append(item)
 
     def _render(self):
@@ -831,7 +835,7 @@ class PosePage(QWidget):
         self._axes.clear()
         self._dots.clear()
         for shape in self._shapes:
-            self.canvas.plot.removeItem(shape)
+            self.canvas.plot.scene().removeItem(shape)
         self._shapes.clear()
         key = self._scan_id
         xx, yy, centers = [], [], []
@@ -885,7 +889,7 @@ class PosePage(QWidget):
                       and (not self._device_busy or self._allow_annotation))
         self.before_button.setEnabled(bool(can_switch and pair and pair[1]))
         self.after_button.setEnabled(bool(can_switch and pair and pair[2]))
-        self.after_button.setToolTip("" if pair and pair[2] else "本图没有对应的施压后复扫")
+        self.after_button.setToolTip("" if pair and pair[2] else "No post-sweep frame for this scan")
         self.record_picker.setVisible(not self.corral and self.record_picker.count() > 1)
         self.record_picker.setEnabled(can_switch)
         old = key in self._legacy_pose or key in self._legacy_masks
@@ -899,31 +903,30 @@ class PosePage(QWidget):
         self.cancel_button.setEnabled(can_draw)
         unclassified = sum(mark.category is None for mark in self._marks.get(key, ()))
         self.complete_button.setEnabled(can_draw and drawing is None and not unclassified and key not in self._completed)
-        self.complete_button.setToolTip(f"还有 {unclassified} 个框需要选择类别" if unclassified else "")
-        self.complete_button.setText("本帧已完成" if key in self._completed else
-                                     "核对完成本帧" if key in self._proposal_drafts else "完成本帧")
+        self.complete_button.setToolTip(f"Unclassified boxes · {unclassified}" if unclassified else "")
+        self.complete_button.setText("Frame complete" if key in self._completed else
+                                     "Verify frame" if key in self._proposal_drafts else "Finish frame")
         self.legacy_overlay.setVisible(old)
         self.legacy_overlay.setEnabled(not self.preview.isChecked())
         self.relabel_button.setVisible(readonly and standard_grid)
         self.relabel_button.setEnabled(editable and readonly and standard_grid and not self.preview.isChecked())
         default_path = self.default_checkpoint
         if not self.preview.isChecked():
-            caption = "预测矩形"
+            caption = "Predicted boxes"
             if not self._obb_path:
                 if self._reference_obb_path:
-                    caption = "参考模型预览"
+                    caption = "Reference model"
                 elif self.mask_checkpoint:
-                    caption = "旧模型掩码"
+                    caption = "Legacy masks"
                 elif default_path:
-                    caption = "默认模型预览"
+                    caption = "Built-in model"
             self.preview.setText(caption)
         self.preview.setEnabled(not self.corral and editable and key is not None
                                 and bool(self._obb_path or self._reference_obb_path or self.mask_checkpoint or default_path)
                                 and drawing is None)
         if self.corral:
             bundled = self._proposal_path is None
-            self.preannotate_button.setText("用内置模型预标注" if bundled else "模型预标注")
-            available = not bundled or self.obb_weights.with_name("molecule_obb.pt").is_file()
+            available = not bundled or self.obb_weights.with_name(OBB_CHECKPOINT).is_file()
             self.preannotate_button.setEnabled(available and editable and not self._device_busy
                                                and standard_grid and key not in self._marks
                                                and key not in self._completed and drawing is None)
@@ -931,57 +934,57 @@ class PosePage(QWidget):
             if self._read_error:
                 instruction = self._read_error
             elif self._proposal_token is not None:
-                instruction = ("正在取消模型预标注…" if self._proposal_cancel.is_set()
-                               else "正在生成模型预标注…")
+                instruction = ("Canceling auto-labeling…" if self._proposal_cancel.is_set()
+                               else "Detecting molecules…")
             elif self._frame_error:
                 instruction = self._frame_error
             elif not key:
-                instruction = "选择一张 20 nm 局部实扫图" if self.corral else "双击地图上的局部扫描格开始标注"
+                instruction = "Select an acquired 20 nm cell" if self.corral else "Double-click a scanned cell to label it"
             elif readonly:
-                instruction = f"历史标注 · {len(self._legacy_pose.get(key, ()))} 个主轴，{len(self._legacy_masks.get(key, ()))} 个椭圆"
+                instruction = f"Legacy labels · {len(self._legacy_pose.get(key, ()))} axes, {len(self._legacy_masks.get(key, ()))} ellipses"
                 if standard_grid and key not in self._legacy_masks:
-                    instruction += " · 需要重新标出整格矩形才可训练"
+                    instruction += " · Redraw the full cell with boxes before training"
                 elif standard_grid:
-                    instruction += " · 重新标注时需画出本格所有分子"
+                    instruction += " · Include every molecule in this cell"
             elif drawing and len(drawing.points) == 2:
-                instruction = "点击矩形侧边确定宽度，保存这个分子"
+                instruction = "Click the side to set the width and save"
             elif drawing and drawing.points:
-                instruction = "点击分子长轴的一端，确定朝向和长度"
+                instruction = "Click one end to set the axis and length"
             elif drawing:
-                instruction = "点击新的分子中心"
+                instruction = "Click a new center"
             elif selected:
-                instruction = "已选中矩形 · 可重画或删除" if self.corral else "已选中矩形 · 可选类别、重画或删除"
+                instruction = "Box selected · Redraw or delete" if self.corral else "Box selected · Change class, redraw or delete"
                 if self._marks[key][self._selected].proposal_index is not None:
-                    instruction += " · 源自 YOLO 预测"
+                    instruction += " · YOLO suggestion"
             else:
                 count = len(self._marks.get(key, ()))
-                instruction = f"点击分子中心 · 本帧 {count} 个矩形"
+                instruction = f"Click a center · Boxes {count}"
                 if unclassified:
-                    instruction += f" · {unclassified} 个框待分类"
+                    instruction += f" · Unclassified {unclassified}"
                 if key not in self._completed and any(m.proposal_index is not None for m in self._marks.get(key, ())):
-                    instruction += " · 虚线框待核对，补齐漏检后点「核对完成本帧」"
+                    instruction += " · Check dashed boxes and add missing molecules before verifying"
                 if old and key not in self._completed:
-                    instruction += " · 标完本格所有分子后点完成"
+                    instruction += " · Finish after labeling all molecules"
             self.instruction.setText(instruction)
-        counts = f"已完成标注 · {self._completed_frames} 帧"
+        counts = f"Completed frames {self._completed_frames}"
         if self._training_grids != self._completed_frames:
-            counts += f" · 可训练 {self._training_grids} 帧"
-        counts += f" · 可训练分子 {self._training_marks} 个"
+            counts += f" · Trainable {self._training_grids}"
+        counts += f" · Molecules {self._training_marks}"
         drafts = sum(1 for scan_id, marks in self._marks.items() if marks and scan_id not in self._completed)
         if drafts:
-            counts += f"   草稿 · {drafts} 帧"
+            counts += f" · Drafts {drafts}"
         self.count_label.setText(counts)
-        hint = ("标完整格分子后点「完成本帧」。训练只用完成的局部图。" if self.corral else
-                "I–V 训练使用 1 类完整分子和 2 类脱溴分子。当前已标：" + ("、".join(self._training_classes) or "暂无"))
+        hint = ("Label all molecules, then finish the frame. Only completed frames enter training." if self.corral else
+                "I–V uses class 1 for intact molecules and class 2 for debrominated appearance. Labels · " + (", ".join(self._training_classes) or "None"))
         self.count_label.setToolTip(hint)
         self.train_button.setToolTip(hint)
-        self.train_button.setText("训练围栏定位" if self.corral else "训练定位与类别")
+        self.train_button.setText("Train detector" if self.corral else "Train model")
         self.train_button.setEnabled(editable and not self._device_busy and self._training_marks > 0
                                      and not (self._editing_grid and drawing))
         pending_model = self._proposal_token is not None
         self.train_button.setVisible(self._cancel is None and not pending_model)
         self.stop_button.setVisible(self._cancel is not None or pending_model)
-        self.stop_button.setText("停止预标注" if pending_model else "停止训练")
+        self.stop_button.setText("Stop labeling" if pending_model else "Stop training")
         self.stop_button.setEnabled((self._cancel is not None and not self._cancel.is_set())
                                     or (pending_model and not self._proposal_cancel.is_set()))
 
@@ -992,17 +995,17 @@ class PosePage(QWidget):
         try:
             saved, fingerprint = store.training_snapshot(classes=self._training_scope)
             if not any(saved.values()):
-                raise ValueError("请先完成至少一帧含有分子的矩形标注")
+                raise ValueError("Finish at least one frame containing labeled molecules")
             examples = []
             for key, marks in saved.items():
                 frame = self._get_frame(key)
                 if frame is None:
-                    raise ValueError(f"已完成帧 {key[:8]} 缺少可用原图")
+                    raise ValueError(f"Frame {key[:8]} has no usable source image")
                 examples.append((frame.channels[ANALYSIS_CHANNEL], marks))
             path = store.new_checkpoint()
             weights = self.obb_weights
             if not weights.is_file():
-                raise ValueError(f"缺少 YOLO26n-OBB 初始权重 · {weights}")
+                raise ValueError(f"YOLO26n-OBB weights missing · {weights}")
         except (ValueError, OSError, KeyError) as error:
             self._show_training_error(error)
             return
@@ -1011,7 +1014,7 @@ class PosePage(QWidget):
         cancel = self._cancel = Event()
         self._clear_loss()
         self.summary.setToolTip("")
-        self.summary.setText("正在准备 YOLO26n-OBB 训练")
+        self.summary.setText("Preparing YOLO26n-OBB training")
         self._refresh_controls()
         self.busy_changed.emit(True)
 
@@ -1022,7 +1025,7 @@ class PosePage(QWidget):
             if self.corral:
                 data, corral_full_frame = training_views(examples, cancel=cancel)
                 if corral_full_frame:
-                    self.progress.emit("小窗裁切会遗漏分子，使用完整 20 nm 实扫图训练")
+                    self.progress.emit("Using full 20 nm scans to avoid cutting off molecules")
             train_obb(data, path, cancel, self.progress.emit, weights=weights, on_loss=self.loss_changed.emit,
                       corral_full_frame=corral_full_frame, training_classes=self._training_scope)
             if not cancel.is_set():
@@ -1034,21 +1037,21 @@ class PosePage(QWidget):
             published = False
             try:
                 if cancel.is_set() or isinstance(error, InterruptedError):
-                    self.summary.setText("训练已停止")
+                    self.summary.setText("Training stopped")
                 elif error is not None:
-                    self._show_training_error(f"训练失败 · {error}")
+                    self._show_training_error(f"Training failed · {error}")
                 elif store is self.store:
                     store.publish(path, fingerprint, classes=self._training_scope)
                     published = True
                     self._sync_training_state()
             except (OSError, ValueError) as exc:
-                self._show_training_error(f"启用模型失败 · {exc}")
+                self._show_training_error(f"Cannot activate model · {exc}")
             finally:
                 if not published and path.is_file():
                     try:
                         path.unlink()
                     except OSError:
-                        logging.getLogger(__name__).warning("无法清理未启用的训练结果 %s", path, exc_info=True)
+                        logging.getLogger(__name__).warning("Cannot remove unused training output %s", path, exc_info=True)
                 self._cancel = None
                 self._refresh_controls()
                 self.busy_changed.emit(False)
@@ -1062,7 +1065,7 @@ class PosePage(QWidget):
             self._refresh_controls()
         if self._cancel is not None:
             self._cancel.set()
-            self.summary.setText("正在停止训练")
+            self.summary.setText("Stopping training")
             self._refresh_controls()
 
     def _clear_loss(self) -> None:
@@ -1088,16 +1091,16 @@ class PosePage(QWidget):
         self._preview_token = token = object() if checked else None
         self.overlay.clear()
         for item in self._prediction_boxes:
-            self.canvas.plot.removeItem(item)
+            self.canvas.plot.scene().removeItem(item)
         self._prediction_boxes.clear()
         self._render()
         path = self._obb_path or self._reference_obb_path or self.mask_checkpoint or self.default_checkpoint
         if not checked or self._scan_id not in self._scans or path is None:
             return
-        self.preview.setText("返回标注")
-        is_obb = path.name == "molecule_obb.pt"
+        self.preview.setText("Back to labels")
+        is_obb = path.name == OBB_CHECKPOINT
         image = self._scans[self._scan_id].channels[ANALYSIS_CHANNEL]
-        self.instruction.setText("正在识别分子…")
+        self.instruction.setText("Detecting molecules…")
 
         def infer():
             from sitetune_stm.services.model_package import load_molecule_geometry
@@ -1122,13 +1125,13 @@ class PosePage(QWidget):
                     coords = np.vstack(lines)
                     item = pg.PlotDataItem(coords[:, 0], coords[:, 1], pen=pg.mkPen(color, width=2), connect="finite")
                     item.setZValue(24)
-                    self.canvas.plot.addItem(item, ignoreBounds=True)
+                    item.setParentItem(self.canvas.image_item)
                     self._prediction_boxes.append(item)
-                caption = f"YOLO 预测 · {len(predictions)} 个旋转框"
+                caption = f"Detected boxes · {len(predictions)}"
                 if path == self._reference_obb_path:
-                    caption = "参考模型 · " + caption
+                    caption = "Reference model · " + caption
                 if counts:
-                    caption += " · " + "，".join(f"{name}（{n}）" for name, n in counts.items())
+                    caption += " · " + ", ".join(f"{name} ({n})" for name, n in counts.items())
                 self.instruction.setText(caption)
             else:
                 layer = np.zeros((*image.shape, 4), dtype=np.uint8)
@@ -1136,10 +1139,10 @@ class PosePage(QWidget):
                 for index, instance in enumerate(predictions):
                     layer[instance.mask] = (*colors[index % len(colors)], 130)
                 self.overlay.setImage(layer, autoLevels=False)
-                self.instruction.setText(f"旧模型预测 · {len(predictions)} 个分子掩码")
+                self.instruction.setText(f"Legacy model · {len(predictions)} masks")
 
         def failed(error):
             if self._preview_token is token:
-                self.instruction.setText(f"预测失败 · {error}")
+                self.instruction.setText(f"Prediction failed · {error}")
 
         run_in_thread(self, infer, ready, failed)

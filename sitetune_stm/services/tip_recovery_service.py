@@ -15,7 +15,8 @@ from sitetune_stm.domain.serialization import diagnostic_value
 from sitetune_stm.domain.tip_recovery import CleanRecipe
 from sitetune_stm.domain.workpoint import Workpoint, imaging_readback
 from sitetune_stm.science.corral_surface import CLEAN_SITE_POLICY, CorralCleanSites
-from sitetune_stm.services.scan_service import ScanService, persistent_tip_problem
+from sitetune_stm.services.frame_quality import persistent_tip_problem
+from sitetune_stm.services.scan_service import ScanService
 from sitetune_stm.services.tip_contact import TipContact
 
 
@@ -40,19 +41,19 @@ class TipRecoveryService:
             ).fetchone()
         if row is not None:
             raise RuntimeError(
-                f"针尖恢复记录 {row['id']} 尚未核实（{row['state']}）；"
-                "请先人工检查设备，已阻止新的自动恢复和操纵"
+                f"Tip recovery {row['id']} unverified ({row['state']}). "
+                "Check the instrument. Automated cleaning and manipulation are blocked."
             )
         unknown = self.nanonis_service.tip_shaper_unknown
         if unknown is not None:
-            raise TipShaperExecutionUnknown("针尖操作结束状态尚未核实", unknown)
+            raise TipShaperExecutionUnknown("Tip operation end state unverified", unknown)
 
     def recover(self, recipe: CleanRecipe, pair: tuple[Scan, Scan], overview: Scan, *,
                 protected, authorize, cancel_event, trigger, progress=None):
         self.assert_ready()
         self._check_cancel(cancel_event)
         if type(recipe) is not CleanRecipe or len(pair) != 2 or not persistent_tip_problem(*pair):
-            raise PermissionError("未得到连续两帧异常证据或未授权裸金清针")
+            raise PermissionError("Two consecutive faulty frames or cleaning authorization missing")
         last = pair[-1]
         coordinate = self.nanonis_service.corral_coordinate_id
         ctx = (overview.grid_context or {}) if overview is not None else {}
@@ -61,24 +62,24 @@ class TipRecoveryService:
                 or (overview.stability or {}).get("adopted") is not True
                 or (overview.preparation or {}).get("frame_quality")
                 or any((frame.grid_context or {}).get("coordinate_id") != coordinate for frame in pair)):
-            raise ValueError("缺少本次连接的有效裸金概览，已停止，请重扫概览")
+            raise ValueError("No valid bare gold overview for this connection. Stop and rescan the overview.")
         session_id = self.repository.session_id
         store = CorralStore(self.repository.database, session_id)
         started = datetime.fromisoformat(ctx["overview_started_at"])
         store.assert_coordinate_current(started)
         for frame in (overview, *pair):
             if self.repository.get(frame.id) is None:
-                raise ValueError("概览或复扫已不在本会话，不能清针")
+                raise ValueError("Overview or rescan outside this session. Cleaning blocked.")
         sites = CorralCleanSites(overview, last.config, store.used_clean_sites(coordinate))
         for config in protected:
             sites.exclude_scan_field(config)
         xy = sites.next_site()
         if xy is None:
-            raise ValueError("概览内没有满足间距的未用裸金点，已停止，请扩大概览")
+            raise ValueError("No unused bare gold site satisfies the spacing. Acquire a larger overview.")
         workpoint = imaging_readback(last.workpoint)
         imaging = Workpoint(workpoint["bias_v"], workpoint["setpoint_a"])
         if not workpoint.get("z_feedback") or not imaging.resolved:
-            raise ValueError("无法核实原区成像工作点")
+            raise ValueError("Cannot verify imaging setpoints in the original area")
         evidence = {"id": uuid4().hex, "created_at": self._now(), "method": "bare_gold",
                     "session_id": session_id, "coordinate_id": coordinate,
                     "overview_id": overview.id, "xy_m": list(xy), "plan": asdict(recipe),
@@ -90,10 +91,10 @@ class TipRecoveryService:
         in_contact = False
         try:
             if progress:
-                progress(f"裸金清针 · X {xy[0]*1e9:.2f} nm · Y {xy[1]*1e9:.2f} nm")
+                progress(f"Bare gold cleaning · X {xy[0]*1e9:.2f} nm · Y {xy[1]*1e9:.2f} nm")
             store.assert_coordinate_current(started)
             if coordinate != self.nanonis_service.corral_coordinate_id or session_id != self.repository.session_id:
-                raise ValueError("清针前会话或坐标已改变")
+                raise ValueError("Session or coordinates changed before cleaning")
             contact = TipContact(self.nanonis_service)
             state = contact.ready(last, imaging)
             self._check_cancel(cancel_event)
@@ -104,7 +105,7 @@ class TipRecoveryService:
             evidence["readback"] = response
             self.scan_service.tip_epoch = evidence["tip_epoch"] = evidence["id"]
             if response["depth_confirmed"] is not True:
-                raise ValueError("清针高度未确认，已恢复反馈，暂停后续实验")
+                raise ValueError("Cleaning height unconfirmed. Feedback restored. Run paused.")
             self._write(evidence, "verified")
             return evidence
         except Exception as error:
@@ -121,13 +122,13 @@ class TipRecoveryService:
     def _approve(authorize, action, payload, cancel_event) -> None:
         TipRecoveryService._check_cancel(cancel_event)
         if authorize(action, deepcopy(payload)) is not True:
-            raise PermissionError(f"未授权针尖恢复操作：{action}")
+            raise PermissionError(f"Unauthorized tip recovery action · {action}")
         TipRecoveryService._check_cancel(cancel_event)
 
     @staticmethod
     def _check_cancel(cancel_event) -> None:
         if cancel_event.is_set():
-            raise CancelledError("已取消裸金清针")
+            raise CancelledError("Bare gold cleaning canceled")
 
     @staticmethod
     def _now() -> str:
@@ -146,7 +147,7 @@ class TipRecoveryService:
                 _TERMINAL_STATES,
             ).fetchone()
             if pending is not None:
-                raise RuntimeError(f"针尖恢复记录 {pending['id']} 尚未核实，未启动新的恢复")
+                raise RuntimeError(f"Recovery record {pending['id']} unverified. No new recovery started.")
             evidence["state"] = "pending"
             connection.execute(
                 "INSERT INTO tip_recovery_events(id, session_id, created_at, state, evidence_json) "
@@ -164,7 +165,7 @@ class TipRecoveryService:
                 (state, self._json(evidence), evidence["id"]),
             )
             if cursor.rowcount != 1:
-                raise RuntimeError("针尖恢复记录丢失，已停止后续操作")
+                raise RuntimeError("Recovery record lost. Further actions stopped.")
 
     def _record_failure(self, evidence, state, error) -> None:
         evidence["error"] = f"{type(error).__name__}: {error}"
@@ -175,7 +176,7 @@ class TipRecoveryService:
         except Exception as journal_error:
             # Keep the original failure and leave the earlier pending/executing
             # row blocking. A journal error must never permit a retry.
-            error.add_note(f"恢复记录更新失败：{type(journal_error).__name__}: {journal_error}")
+            error.add_note(f"Cannot update recovery record {type(journal_error).__name__} · {journal_error}")
             self.nanonis_service.restore_tip_shaper_unknown({
                 "id": evidence["id"], "state": "unknown", "error": evidence["error"],
                 "journal_error": f"{type(journal_error).__name__}: {journal_error}",

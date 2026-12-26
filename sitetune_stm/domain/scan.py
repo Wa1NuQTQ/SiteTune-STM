@@ -20,6 +20,7 @@ from sitetune_stm.domain.values import (
 ANALYSIS_CHANNEL = "Z"
 MAP_PIXELS = 512
 MAX_SCAN_FRAMES = 5
+TIP_PROFILES = ("relaxed", "strict")
 
 
 @dataclass(frozen=True)
@@ -30,19 +31,22 @@ class ScanSettings:
     overview_s: float = 210.
     local_s: float = 105.
     max_frames: int = MAX_SCAN_FRAMES
+    tip_profile: str = TIP_PROFILES[0]
 
     def __post_init__(self):
-        if finite_float(self.tolerance_px, "允许位移") < 0:
-            raise ValueError("允许位移不能为负")
+        if self.tip_profile not in TIP_PROFILES:
+            raise ValueError("Select the relaxed or strict double-tip model")
+        if finite_float(self.tolerance_px, "Drift limit") < 0:
+            raise ValueError("Drift limit must be nonnegative")
         for value in (self.overview_s, self.local_s):
-            if finite_float(value, "单帧用时") <= 0:
-                raise ValueError("单帧用时须大于零")
-        if integer_at_least(self.max_frames, "每批帧数", 2) > MAX_SCAN_FRAMES:
-            raise ValueError(f"每批最多 {MAX_SCAN_FRAMES} 帧")
+            if finite_float(value, "Frame duration") <= 0:
+                raise ValueError("Frame duration must be positive")
+        if integer_at_least(self.max_frames, "Frame count", 2) > MAX_SCAN_FRAMES:
+            raise ValueError(f"Up to {MAX_SCAN_FRAMES} frames per batch")
 
     def validate_timeout(self, timeout_ms):
         if max(self.overview_s, self.local_s) * 1000 > timeout_ms:
-            raise ValueError(f"单帧用时超过设备超时 {timeout_ms / 1000:g} 秒")
+            raise ValueError(f"Frame duration exceeds the {timeout_ms / 1000:g} s instrument timeout")
 
 
 class ScanDirection(str, Enum):
